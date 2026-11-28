@@ -1,37 +1,19 @@
 using System;
 using System.Collections.Generic;
-using Retro96.Drawing;
 using System.Globalization;
 using System.Linq;
+using Retro96.Drawing;
 using Retro96.Engine.Css;
 using Retro96.Engine.Dom;
 
 namespace Retro96.Engine.Layout;
 
 /// <summary>
-/// Implements the 1996 auto table layout algorithm (pre-CSS2.1 table-layout).
-///
-/// Column sizing uses SkiaSharp text measurement (via InlineLayout's font
-/// cache) instead of character-count estimates, so proportional fonts size
-/// columns the way Netscape did.  The table's own width is shrink-to-fit by
-/// default: preferred content width, capped at the available width, floored
-/// at the minimum width — a table only overflows its container (horizontal
-/// scroll) when even its minimum does not fit.
-///
-/// All sizes follow the engine box model: tableBox.Width/Height are CONTENT
-/// dimensions; the border/frame lives in the Border* fields and BorderRect.
-/// The BORDER attribute and WIDTH/HEIGHT attributes describe the border box.
-///
-/// Height runs in two phases: phase A lays out every cell's content and
-/// collects natural row heights (distributing ROWSPAN cell heights across
-/// their spanned rows); phase B places rows at their final Y, stretches
-/// cells to their row height, and applies VALIGN (default middle, per
-/// HTML 3.2) to the cell content.
+/// Implements the 1996 auto table layout algorithm (pre-CSS2.1 table-layout)
+/// alongside CSS2 table-layout: fixed, border-collapse, and caption-side.
 /// </summary>
 public static class TableLayout
 {
-    // FIX: read ONCE — Environment.GetEnvironmentVariable is a native call
-    // and used to run per CELL in MeasureCellMin and per table in Layout.
     private static readonly string? TableDbg = Environment.GetEnvironmentVariable("TABLEDBG");
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -45,11 +27,8 @@ public static class TableLayout
     {
         if (tableBox?.Element == null) return;
 
-        // A floated table must inherit the parent float exclusions without
-        // mutating the same shared flow state.  Reusing the same FloatContext
-        // object across table internals causes the table's nested cell floats to
-        // leak into the surrounding block flow and can collapse the exclusion
-        // band before the next anonymous/block container is laid out.
+        // Clone inherited floats so nested cell floats do not leak out into
+        // the surrounding block formatting context.
         var floats = inheritedFloats?.Clone() ?? new FloatContext();
 
         var tableElem = tableBox.Element;
@@ -58,29 +37,18 @@ public static class TableLayout
         var tableStyle = tableElem.Style;
         bool isCssTable = !tableElem.TagName.Equals("table", StringComparison.OrdinalIgnoreCase);
 
-        // The table's own margins come out of the available width —
-        // previously a <table align=left hspace=…> could overflow its band.
         float avail = Math.Max(0f, availableWidth - tableBox.MarginLeft - tableBox.MarginRight);
 
         // ── Table-level attributes ────────────────────────────────────────────
-        float? tableWidthAttr = ResolveWidth(tableElem, "width", avail);
-        // Authored CSS width on the table: percentages set a border-box target
-        // for both auto and fixed layout; auto pixel widths retain the
-        // historical intrinsic sizing behaviour.
         float? cssWidthPx = tableStyle?.Width is > 0f ? tableStyle.Width : null;
         float? cssWidthPercent = tableStyle?.WidthPercent;
 
-        // ── CSS2 border-collapse / border-spacing (Task 9) ─────────
-        // Collapse: the shared-edge model — no spacing at all, and cell
-        // borders merge at shared edges (see the cell border pass below).
-        // Separate: CSS border-spacing when authored (a stored 0 is
-        // indistinguishable from "not authored", so an authored
-        // border-spacing: 0 alone falls back to the attribute default —
-        // documented limitation), else the NN CELLSPACING attribute.
+        // ── CSS2 border-collapse / border-spacing ─────────────────────────────
         bool collapsed = tableStyle?.BorderCollapse == BorderCollapseValue.Collapse;
         float attrSpacing = isCssTable
             ? 0f
             : Math.Max(0f, GetPx(tableElem, "cellspacing", 2f));   // NN default 2
+
         float cellSpacingX, cellSpacingY;
         if (collapsed)
         {
@@ -97,6 +65,7 @@ public static class TableLayout
         {
             cellSpacingX = cellSpacingY = attrSpacing;
         }
+
         float cellPadding = isCssTable
             ? 0f
             : Math.Max(0f, GetPx(tableElem, "cellpadding", 1f));   // NN default 1
@@ -108,17 +77,10 @@ public static class TableLayout
         float tableFrameWidth = tableFrameLeft + tableFrameRight;
         float tableFrameHeight = tableFrameTop + tableFrameBottom;
 
-        // table-layout: fixed — column widths come from <col>/<colgroup> and
-        // first-row cell widths ONLY; content never influences the columns
-        // and the remaining space splits equally.  Requires an authored
-        // table width (CSS or attribute) to distribute.
-        bool fixedLayout = tableStyle?.TableLayout == TableLayoutValue.Fixed &&
-                           (tableWidthAttr.HasValue || cssWidthPx.HasValue || cssWidthPercent.HasValue);
-
         // ── Build the logical cell grid ───────────────────────────────────────
         var rows = BuildRowList(tableBox);
 
-        // ── Caption (laid out at the final table width, top by default) ──────
+        // ── Caption partitioning ──────────────────────────────────────────────
         var captions = tableBox.Children.Where(c => c.BoxType == BoxType.TableCaption).ToList();
         var topCaptions = captions.Where(c => GetCaptionSide(c) == CaptionSideValue.Top).ToList();
         var bottomCaptions = captions.Where(c => GetCaptionSide(c) == CaptionSideValue.Bottom).ToList();
@@ -131,36 +93,43 @@ public static class TableLayout
                 : MeasureCellPref(captionBox,
                     captionBox.PaddingLeft + captionBox.PaddingRight +
                     captionBox.BorderLeft + captionBox.BorderRight, 0f);
+
         float SideCaptionOuterWidth(LayoutBox captionBox) =>
             Math.Max(1f, SideCaptionContentWidth(captionBox)) +
             captionBox.PaddingLeft + captionBox.PaddingRight +
             captionBox.BorderLeft + captionBox.BorderRight +
             captionBox.MarginLeft + captionBox.MarginRight;
+
         float leftCaptionWidth = leftCaptions.Sum(SideCaptionOuterWidth);
         float rightCaptionWidth = rightCaptions.Sum(SideCaptionOuterWidth);
         float tableAvail = Math.Max(0f, avail - leftCaptionWidth - rightCaptionWidth);
-        tableWidthAttr = ResolveWidth(tableElem, "width", tableAvail);
+        float? tableWidthAttr = ResolveWidth(tableElem, "width", tableAvail);
+
+        bool fixedLayout = tableStyle?.TableLayout == TableLayoutValue.Fixed &&
+                           (tableWidthAttr.HasValue || cssWidthPx.HasValue || cssWidthPercent.HasValue);
 
         int colCount = 0;
         foreach (var row in rows)
             foreach (var cell in row.Cells)
                 colCount = Math.Max(colCount, cell.ColEnd);
 
-        // FIX: a table with a caption but no cells (or no rows) used to
-        // return before the caption was ever laid out — it vanished.
+        // Handle tables that contain captions but zero cells/columns.
         if (colCount == 0)
         {
             if (captions.Count > 0)
             {
                 float captionY = tableBox.Y;
+                float emptyCapOuterW = Math.Max(1f, avail);
                 foreach (var caption in captions)
                 {
                     caption.X = tableBox.X;
                     caption.Y = captionY;
-                    caption.Width = Math.Max(1f, avail);
-                    LayoutCellContent(caption, avail, null, floats);
-                    float captionHeight = CaptionOuterHeight(caption);
-                    captionY += captionHeight;
+                    caption.Width = Math.Max(0f, emptyCapOuterW
+                        - caption.PaddingLeft - caption.PaddingRight
+                        - caption.BorderLeft - caption.BorderRight);
+                    LayoutCellContent(caption, emptyCapOuterW, null, floats);
+                    AlignCaptionBox(caption, tableBox.X, emptyCapOuterW, 0f, 0f);
+                    captionY += CaptionOuterHeight(caption);
                 }
                 tableBox.Height = Math.Max(0f, captionY - tableBox.Y);
                 tableBox.TableGridTopInset = tableBox.Height +
@@ -182,12 +151,6 @@ public static class TableLayout
         var minW = new float[colCount];
         var prefW = new float[colCount];
 
-        // Percentage cell widths describe a share of the TABLE's own
-        // column space, not of the raw containing width: when the table
-        // carries a WIDTH (e.g. width="100%" of its container, or
-        // width=760), 25% + 75% cells must sum to exactly that table,
-        // not to table + padding.  Resolve against the spec'd inner
-        // width when there is one, else against the available width.
         float spacing0 = cellSpacingX * (colCount + 1);
         float chrome0 = tableFrameWidth;
         float specifiedTableWidth = tableWidthAttr
@@ -217,10 +180,6 @@ public static class TableLayout
                     horizontalPadding, horizontalBorders);
                 if (expl.HasValue)
                 {
-                    // An explicit WIDTH is a hard constraint in the 1996
-                    // algorithm (Netscape pinned such columns and let only
-                    // auto columns flex): the column takes at least the
-                    // spec'd size and PREF no longer drags it wider.
                     minC = Math.Max(minC, expl.Value);
                     prefC = minC;
                 }
@@ -233,19 +192,7 @@ public static class TableLayout
             }
         }
 
-        // Pass 2 — colspan cells only add the *deficit* their content creates
-        // across the columns they span.  Do not divide the whole spanning-cell
-        // width into every column: doing that manufactures width for columns
-        // that have no single-column content.
-        //
-        // This matters for real-world markup such as:
-        //   <tr><td colspan="3">header</td></tr>
-        //   <tr><td><table width="100%">...</table></td></tr>
-        //
-        // Chromium collapses the otherwise-unused second and third columns, so
-        // the one-cell row fills the table.  The old code gave columns 2 and 3
-        // a permanent share of the header's intrinsic width, leaving a blank
-        // block on the right.
+        // Pass 2 — colspan cells add only their deficit across spanned columns
         foreach (var row in rows)
         {
             foreach (var cell in row.Cells)
@@ -264,7 +211,6 @@ public static class TableLayout
                     horizontalPadding, horizontalBorders);
                 if (expl.HasValue)
                 {
-                    // Pinned colspan width (same rule as pass 1).
                     minC = Math.Max(minC, expl.Value);
                     prefC = minC;
                 }
@@ -273,8 +219,6 @@ public static class TableLayout
                 int eff = end - cell.Col;
                 if (eff <= 0) continue;
 
-                // colW includes the cell's own horizontal chrome, while the
-                // table grid adds cellspacing only *between* spanned columns.
                 float interColumnSpacing = cellSpacingX * (eff - 1);
 
                 float minSum = 0f;
@@ -295,12 +239,8 @@ public static class TableLayout
             }
         }
 
-        ApplyAutoColumnWidthHints(tableElem, minW, prefW, tableAvail);
+        ApplyAutoColumnWidthHints(tableElem, minW, prefW, percentBase);
 
-        // Give an intrinsic colspan deficit to columns that already have
-        // intrinsic width.  If every column is otherwise empty, keep the
-        // width in the first column; the cell itself still spans the entire
-        // grid, while this avoids inventing equal-width empty columns.
         static void DistributeColspanDeficit(float[] widths, int start, int end, float deficit)
         {
             float sum = 0f;
@@ -317,11 +257,10 @@ public static class TableLayout
                 widths[c] += deficit * (widths[c] / sum);
         }
 
-        // minW ≤ prefW
         for (int c = 0; c < colCount; c++)
             prefW[c] = Math.Max(prefW[c], minW[c]);
 
-        // ── Table width (border-box target) ──────────────────────────
+        // ── Table width (border-box target) ──────────────────────────────────
         float spacing = cellSpacingX * (colCount + 1);
         float chromeW = tableFrameWidth;
         float totalMin = minW.Sum() + spacing + chromeW;
@@ -331,20 +270,15 @@ public static class TableLayout
         if (tableWidthAttr.HasValue)
             tableW = Math.Max(1f, tableWidthAttr.Value);
         else if (cssWidthPercent is { } cssPct)
-            tableW = Math.Max(1f, tableAvail * cssPct / 100f);   // CSS % width = border box
+            tableW = Math.Max(1f, tableAvail * cssPct / 100f);
         else if (cssWidthPx is { } cssPx)
-            tableW = Math.Max(Math.Max(1f, cssPx), totalMin); // CSS px width is a minimum
+            tableW = Math.Max(Math.Max(1f, cssPx), totalMin);
         else
         {
-            // Shrink-to-fit: preferred width capped at the available width,
-            // floored at the minimum.  Only when even the minimum overflows
-            // does the table grow past its container (horizontal scroll).
             tableW = Math.Min(totalPref, tableAvail);
             tableW = Math.Max(tableW, totalMin);
         }
 
-        // TABLEDBG=1 — width-pass trace for tables that overflow their
-        // container (or any table when TABLEDBG=2).
         if ((TableDbg == "1" && tableW > tableAvail + 4f) || TableDbg == "2")
         {
             Console.WriteLine(
@@ -354,21 +288,23 @@ public static class TableLayout
                 Console.WriteLine($"[tabledbg]   col {c}: min={minW[c]:0.#} pref={prefW[c]:0.#}");
         }
 
-        float innerW = tableW - spacing - chromeW;
+        float innerW = Math.Max(0f, tableW - spacing - chromeW);
 
         float[] colW;
         if (fixedLayout)
         {
-            // table-layout: fixed — explicit col/colgroup widths plus
-            // first-row cell widths ONLY; the remaining space splits
-            // equally.  Content-based auto sizing (minW/prefW measured
-            // above) is deliberately ignored.
             colW = BuildFixedColumns(tableElem, rows, colCount, innerW);
+            float fixedSum = colW.Sum();
+            if (fixedSum > innerW + 0.5f)
+            {
+                innerW = fixedSum;
+                tableW = innerW + spacing + chromeW;
+            }
         }
         else if (tableW <= totalMin + 0.5f)
         {
             colW = (float[])minW.Clone();
-            float availableColumns = Math.Max(0f, innerW);
+            float availableColumns = innerW;
             float minimumColumns = colW.Sum();
             if (minimumColumns > availableColumns + 0.5f && minimumColumns > 0f)
             {
@@ -382,32 +318,12 @@ public static class TableLayout
             colW = (float[])prefW.Clone();
             float surplus = innerW - prefW.Sum();
             float totalP = prefW.Sum();
-            if (surplus > 0 && totalP > 0)
+            if (surplus > 0f && totalP > 0f)
                 for (int c = 0; c < colCount; c++)
                     colW[c] += surplus * (prefW[c] / totalP);
         }
         else
         {
-            // Between min and pref: every column starts at its own minimum,
-            // then the leftover width (tableW's slack over totalMin) is
-            // handed out among columns in proportion to EACH COLUMN'S OWN
-            // pref-minus-min spread — not a single global ratio applied to
-            // every column alike.
-            //
-            // BUG FIX: the old code picked one ratio t = (tableW - totalMin)
-            // / (totalPref - totalMin) and applied it to every column, so a
-            // single wide column (a long word dominating totalPref) dragged
-            // t toward 0 and squeezed every OTHER column back to its bare
-            // minimum too — even columns that had plenty of slack of their
-            // own and would have fit near their preferred width. That's why
-            // short-text columns were wrapping/crowding despite visible
-            // spare room in the row: the deficit was being paid by the whole
-            // table, not by the column that actually caused it. Handing out
-            // the same total leftover width per-column, weighted by that
-            // column's own spread, matches what Chromium's auto-table
-            // algorithm does and keeps small columns near their preferred
-            // (unwrapped) width whenever the wide column is the only one
-            // under pressure.
             float leftover = Math.Max(0f, tableW - totalMin);
             float totalSpread = 0f;
             for (int c = 0; c < colCount; c++)
@@ -422,11 +338,9 @@ public static class TableLayout
             }
         }
 
-        // Content width per the engine box model — the frame lives in Border*
         tableBox.X += leftCaptionWidth;
         tableBox.Width = Math.Max(0f, tableW - chromeW);
 
-        // Column X offsets (relative to the table's border-box origin)
         var colX = new float[colCount];
         {
             float x = tableFrameLeft + cellSpacingX;
@@ -445,31 +359,37 @@ public static class TableLayout
         var rowH = new float[nRows];
         var rowSpanCells = new List<(int StartRow, int RowSpan, float OuterHeight)>();
 
-        // Top caption is laid out at the final width before rows are placed.
-        // The caption needs a real Y BEFORE its content lays out.
         float topCaptionH = 0f, bottomCaptionH = 0f;
-        float capW = Math.Max(1f, tableW - tableFrameWidth);
+        float capOuterW = Math.Max(1f, tableW - tableFrameWidth);
         foreach (var captionBox in topCaptions)
         {
             captionBox.X = tableBox.X + tableFrameLeft;
             captionBox.Y = tableBox.Y + topCaptionH;
-            captionBox.Width = capW;
-            LayoutCellContent(captionBox, capW, null);
+            captionBox.Width = Math.Max(0f, capOuterW
+                - captionBox.PaddingLeft - captionBox.PaddingRight
+                - captionBox.BorderLeft - captionBox.BorderRight);
+            LayoutCellContent(captionBox, capOuterW, null);
             topCaptionH += CaptionOuterHeight(captionBox);
         }
         foreach (var captionBox in bottomCaptions)
         {
             captionBox.X = tableBox.X + tableFrameLeft;
             captionBox.Y = tableBox.Y;
-            captionBox.Width = capW;
-            LayoutCellContent(captionBox, capW, null);
+            captionBox.Width = Math.Max(0f, capOuterW
+                - captionBox.PaddingLeft - captionBox.PaddingRight
+                - captionBox.BorderLeft - captionBox.BorderRight);
+            LayoutCellContent(captionBox, capOuterW, null);
             bottomCaptionH += CaptionOuterHeight(captionBox);
         }
         foreach (var captionBox in leftCaptions.Concat(rightCaptions))
         {
-            captionBox.Width = Math.Max(1f, SideCaptionContentWidth(captionBox));
+            float sideContentW = Math.Max(1f, SideCaptionContentWidth(captionBox));
+            float sideOuterW = sideContentW
+                + captionBox.PaddingLeft + captionBox.PaddingRight
+                + captionBox.BorderLeft + captionBox.BorderRight;
+            captionBox.Width = sideContentW;
             captionBox.Y = tableBox.Y;
-            LayoutCellContent(captionBox, captionBox.Width, null);
+            LayoutCellContent(captionBox, sideOuterW, null);
         }
 
         float gridTop = tableBox.Y + topCaptionH + tableFrameTop + cellSpacingY;
@@ -490,8 +410,6 @@ public static class TableLayout
                     cellW += colW[c];
                 cellW += cellSpacingX * (end - cell.Col - 1);
 
-                // Keep CSS borders declared on the cell. The table border is
-                // only the fallback for cells without their own CSS border.
                 var cellPaddingSides = ResolveCellPadding(box, cellPadding);
                 var cellBorders = ResolveCellBorderWidths(box, borderWidth);
                 float cellBorderLeft = cellBorders.Left;
@@ -501,17 +419,12 @@ public static class TableLayout
 
                 if (collapsed)
                 {
-                    // border-collapse: collapse (Task 9) — the era
-                    // approximation: each shared edge is drawn ONCE, by the
-                    // cell on its LEADING side.  Left/top borders always
-                    // paint; right borders only survive on the grid boundary.
-                    // Bottom borders remain on each row so authored horizontal
-                    // rules (including the header separator) are not discarded.
-                    // No border
-                    // width comparison/conflict resolution (the leading
-                    // cell's border wins — documented simplification).
+                    // Deduplicate shared edges in collapsed border mode:
+                    // keep leading (left/top) borders on first row/column and
+                    // suppress interior right/top borders to prevent double-thick lines.
                     bool atRightGridEdge = cell.ColEnd >= colCount;
                     if (!atRightGridEdge) cellBorderRight = 0f;
+                    if (r > 0) cellBorderTop = 0f;
                 }
 
                 box.X = tableBox.X + colX[cell.Col];
@@ -527,12 +440,10 @@ public static class TableLayout
                 box.BorderTop = cellBorderTop;
                 box.BorderBottom = cellBorderBottom;
 
-                // Row-level ALIGN inherits into cells that don't set their own
                 var styleOverride = InheritRowAlign(box, row.RowBox?.Element);
 
                 LayoutCellContent(box, cellW, styleOverride, floats);
 
-                // Explicit <td height=N> (pixels)
                 float hAttr = GetPx(box.Element, "height", 0f);
                 if (hAttr > 0f)
                     box.Height = Math.Max(box.Height, hAttr - box.PaddingTop - box.PaddingBottom
@@ -544,23 +455,21 @@ public static class TableLayout
                 float outerCellH = box.Height + box.PaddingTop + box.PaddingBottom
                                              + cellBorderTop + cellBorderBottom;
 
-                // ROWSPAN cells do NOT dump their whole height on the first
-                // spanned row — the requirement is distributed after the loop.
                 if (cell.RowSpan > 1)
                     rowSpanCells.Add((cell.RowIndex, cell.RowSpan, outerCellH));
                 else
                     rowH[r] = Math.Max(rowH[r], outerCellH);
             }
 
-            // Minimum row height from <tr height=N>
             float trH = GetPx(row.RowBox?.Element, "height", 0f);
             if (trH > 0f) rowH[r] = Math.Max(rowH[r], trH);
+            float trCssH = row.RowBox?.Element?.Style?.Height ?? 0f;
+            if (trCssH > 0f) rowH[r] = Math.Max(rowH[r], trCssH);
 
             provisionalY += rowH[r] + cellSpacingY;
         }
 
-        // Distribute rowspan cell heights across their spanned rows so each
-        // spanned row grows by (deficit / spanRows) — the Netscape behaviour.
+        // Distribute rowspan cell heights across their spanned rows
         foreach (var (startRow, rowSpan, outerH) in rowSpanCells)
         {
             int end = Math.Min(startRow + rowSpan, nRows) - 1;
@@ -578,7 +487,7 @@ public static class TableLayout
             }
         }
 
-        // ── Table HEIGHT attribute — distribute surplus evenly over rows ────
+        // Table HEIGHT attribute — distribute surplus evenly over rows
         float naturalGrid = nRows > 0
             ? rowH.Sum() + cellSpacingY * (nRows - 1)
             : 0f;
@@ -610,20 +519,13 @@ public static class TableLayout
             foreach (var cell in row.Cells)
             {
                 var box = cell.Box;
-                if (cell.Col >= colCount) continue;   // out-of-grid stray: no position
+                if (cell.Col >= colCount) continue;
 
-                // Shift the cell (and its content tree) from its provisional Y
-                // to the final row Y — needed when height distribution moved
-                // rows around.
                 float dy = y - box.Y;
                 if (Math.Abs(dy) > 0.5f)
                     OffsetChildren(box, 0f, dy);
                 box.Y = y;
 
-                // Vertical extent this cell must fill:
-                //   rowspan 1  → this row's height
-                //   rowspan N  → sum of the spanned rows' heights + the
-                //                cellspacing between them
                 int endRow = Math.Min(cell.RowIndex + cell.RowSpan, nRows) - 1;
                 float spanH = 0f;
                 for (int k = cell.RowIndex; k <= endRow; k++)
@@ -634,15 +536,10 @@ public static class TableLayout
                 float contentH = Math.Max(0f, outerH - box.PaddingTop - box.PaddingBottom
                                                     - box.BorderTop - box.BorderBottom);
 
-                // Content extent BEFORE stretching — the VALIGN slack
-                // comes from the difference between this and the final height.
                 float contentExtent = box.Height;
                 if (box.Height < contentH)
                     box.Height = contentH;
 
-                // VALIGN — cell attribute beats the row's; default MIDDLE
-                // (HTML 3.2 / Netscape behaviour — the reason every 1996
-                // layout table writes valign=top explicitly).
                 string vAlign = ResolveVAlign(box.Element, row.RowBox?.Element);
                 if (vAlign != "top")
                 {
@@ -650,8 +547,8 @@ public static class TableLayout
                     float shift = vAlign switch
                     {
                         "bottom" => slack,
-                        "baseline" => 0f,       // baseline ≈ top for block content
-                        _ => slack / 2f   // middle
+                        "baseline" => 0f,
+                        _ => slack / 2f
                     };
                     if (shift > 0.5f)
                         OffsetChildren(box, 0f, shift);
@@ -670,22 +567,9 @@ public static class TableLayout
             captionBox.Y = bottomCaptionY;
             bottomCaptionY += CaptionOuterHeight(captionBox);
         }
+
         foreach (var captionBox in topCaptions.Concat(bottomCaptions))
-        {
-            string capAlign = captionBox.Element?.GetAttrOrDefault("align", "").Trim().ToLowerInvariant() ?? "";
-            float outerW = captionBox.Width + captionBox.PaddingLeft + captionBox.PaddingRight
-                + captionBox.BorderLeft + captionBox.BorderRight;
-            float newX = capAlign switch
-            {
-                "left" => tableBox.X + tableFrameLeft,
-                "right" => tableBox.X + tableW - tableFrameRight - outerW,
-                _ => tableBox.X + (tableW - outerW) / 2f
-            };
-            float dx = newX - captionBox.X;
-            if (Math.Abs(dx) > 0.5f)
-                OffsetChildren(captionBox, dx, 0f);
-            captionBox.X = newX;
-        }
+            AlignCaptionBox(captionBox, tableBox.X, tableW, tableFrameLeft, tableFrameRight);
 
         float gridTopY = tableBox.Y + topCaptionH + tableFrameTop + cellSpacingY;
         float gridHeight = Math.Max(0f, y - gridTopY);
@@ -709,8 +593,6 @@ public static class TableLayout
             }
         }
 
-        // Total height: caption(s) + grid + trailing spacing + bottom border,
-        // minus the borders — Height is the CONTENT height per the box model.
         float borderBoxH = (y + cellSpacingY + bottomCaptionH) - tableBox.Y + tableFrameBottom;
         tableBox.Height = Math.Max(0f, borderBoxH - tableFrameHeight);
         tableBox.TableGridTopInset = topCaptionH;
@@ -719,13 +601,27 @@ public static class TableLayout
             : 0f;
     }
 
+    private static void AlignCaptionBox(
+        LayoutBox captionBox, float tableX, float tableW,
+        float tableFrameLeft, float tableFrameRight)
+    {
+        string capAlign = captionBox.Element?.GetAttrOrDefault("align", "").Trim().ToLowerInvariant() ?? "";
+        float outerW = captionBox.Width + captionBox.PaddingLeft + captionBox.PaddingRight
+            + captionBox.BorderLeft + captionBox.BorderRight;
+        float newX = capAlign switch
+        {
+            "left" => tableX + tableFrameLeft,
+            "right" => tableX + tableW - tableFrameRight - outerW,
+            _ => tableX + (tableW - outerW) / 2f
+        };
+        float dx = newX - captionBox.X;
+        if (Math.Abs(dx) > 0.5f)
+            OffsetChildren(captionBox, dx, 0f);
+        captionBox.X = newX;
+    }
+
     /// <summary>
-    /// table-layout: fixed column distribution (Task 9).  Column widths come
-    /// from (in order of precedence) <c>&lt;col width&gt;</c> (span-aware,
-    /// incl. colgroup wrappers) and first-row cell widths (HTML attribute or
-    /// authored CSS pixel width; a colspan cell divides its width evenly
-    /// across the spanned columns).  Columns with no specification split the
-    /// remaining inner width EQUALLY — content never influences the columns.
+    /// table-layout: fixed column distribution (CSS 2.1 §17.5.2.1).
     /// </summary>
     private static float[] BuildFixedColumns(DomElement tableElem, List<RowEntry> rows,
         int colCount, float innerWidth)
@@ -734,11 +630,20 @@ public static class TableLayout
         var specified = new bool[colCount];
         int nextColumn = 0;
 
+        float? ResolveColSpecWidth(DomElement el)
+        {
+            var style = el.Style;
+            if (style?.Width is { } cssW && cssW > 0f) return cssW;
+            if (style?.WidthPercent is { } cssPct && cssPct > 0f)
+                return Math.Max(0f, innerWidth * cssPct / 100f);
+            return ResolveWidth(el, "width", innerWidth);
+        }
+
         void ApplyColWidth(DomElement col)
         {
-            int span = Math.Clamp(col.GetAttrInt("span", 1), 1,
-                Math.Max(1, colCount - nextColumn));
-            float? w = ResolveWidth(col, "width", innerWidth);
+            if (nextColumn >= colCount) return;
+            int span = Math.Clamp(col.GetAttrInt("span", 1), 1, colCount - nextColumn);
+            float? w = ResolveColSpecWidth(col);
             if (w.HasValue)
             {
                 float per = Math.Max(0f, w.Value / span);
@@ -773,7 +678,6 @@ public static class TableLayout
             else if (e.TagName == "col") ApplyColWidth(e);
         }
 
-        // First-row cell widths pin their column(s).
         if (rows.Count > 0)
         {
             foreach (var cell in rows[0].Cells)
@@ -782,8 +686,7 @@ public static class TableLayout
                 int end = Math.Min(cell.ColEnd, colCount);
                 if (end <= cell.Col) continue;
 
-                float? w = ResolveWidth(cell.Box.Element, "width", innerWidth)
-                           ?? cell.Box.Element?.Style?.Width;
+                float? w = ResolveColSpecWidth(cell.Box.Element!);
                 if (w.HasValue)
                 {
                     float per = Math.Max(0f, w.Value / (end - cell.Col));
@@ -796,7 +699,6 @@ public static class TableLayout
             }
         }
 
-        // Remaining space splits equally among the unspecified columns.
         float used = 0f;
         int free = 0;
         for (int c = 0; c < colCount; c++)
@@ -804,11 +706,18 @@ public static class TableLayout
             if (specified[c]) used += colW[c];
             else free++;
         }
+
         if (free > 0)
         {
             float share = Math.Max(0f, (innerWidth - used) / free);
             for (int c = 0; c < colCount; c++)
                 if (!specified[c]) colW[c] = share;
+        }
+        else if (used > 0f && used < innerWidth - 0.5f)
+        {
+            float scale = innerWidth / used;
+            for (int c = 0; c < colCount; c++)
+                colW[c] *= scale;
         }
 
         return colW;
@@ -819,16 +728,27 @@ public static class TableLayout
     {
         int column = 0;
 
+        float? ResolveColHintWidth(DomElement el)
+        {
+            var style = el.Style;
+            if (style?.Width is { } cssW && cssW > 0f) return cssW;
+            if (style?.WidthPercent is { } cssPct && cssPct > 0f && available > 0f)
+                return available * cssPct / 100f;
+            return ResolveWidth(el, "width", available);
+        }
+
         void ApplyHint(DomElement element)
         {
+            if (column >= preferredWidths.Length) return;
             int span = Math.Clamp(element.GetAttrInt("span", 1), 1,
-                Math.Max(1, preferredWidths.Length - column));
-            float? width = ResolveWidth(element, "width", available);
+                preferredWidths.Length - column);
+            float? width = ResolveColHintWidth(element);
             if (width.HasValue)
             {
+                float perCol = width.Value / span;
                 for (int i = 0; i < span && column + i < preferredWidths.Length; i++)
                     preferredWidths[column + i] =
-                        Math.Max(preferredWidths[column + i], width.Value);
+                        Math.Max(preferredWidths[column + i], perCol);
             }
             column += span;
         }
@@ -864,14 +784,6 @@ public static class TableLayout
     // Cell content layout (mini block formatter for inside a cell)
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Lays out a cell's (or caption's) content.  One pass over the children
-    /// in source order: consecutive inline/replaced children are batched into
-    /// runs flushed through InlineLayout right before the next block-level
-    /// sibling — the same discipline LayoutBlock uses, so images flow with
-    /// the text around them instead of being dumped after all blocks.
-    /// Floats are placed and registered into the cell's own FloatContext.
-    /// </summary>
     private static void LayoutCellContent(
         LayoutBox cell, float cellOuterWidth, ComputedStyle? styleOverride,
         FloatContext? inheritedFloats = null)
@@ -892,28 +804,19 @@ public static class TableLayout
                      ?? cell.Parent?.Element?.Style
                      ?? new ComputedStyle();
 
-        Retro96.DebugLog.Write($"[aligndbg] tag={cell.Element?.TagName} " +
-            $"align_attr={cell.Element?.GetAttr("align") ?? "(none)"} " +
-            $"styleOverride={(styleOverride == null ? "null" : styleOverride.TextAlign.ToString())} " +
-            $"cellStyle.TextAlign(before center-guard)={cellStyle.TextAlign} " +
-            $"OwnTextAlign={cellStyle.OwnTextAlign} " +
-            $"elementStyleRefEquals={ReferenceEquals(cell.Element?.Style, cellStyle)}");
+        if (TableDbg == "2")
+        {
+            Console.WriteLine($"[aligndbg] tag={cell.Element?.TagName} " +
+                $"align_attr={cell.Element?.GetAttr("align") ?? "(none)"} " +
+                $"cellStyle.TextAlign={cellStyle.TextAlign} OwnTextAlign={cellStyle.OwnTextAlign}");
+        }
 
-        // A surrounding <center> controls the table's placement, but it
-        // must not center ordinary cell contents. Chromium resets the cell's
-        // default inline alignment to left unless the cell or its row
-        // explicitly supplies ALIGN/text-align.
         if (styleOverride == null && cell.Element != null &&
             !cell.Element.HasAttr("align") && !cellStyle.OwnTextAlign)
         {
             cellStyle = cellStyle.Clone();
             cellStyle.TextAlign = TextAlign.Left;
-            Retro96.DebugLog.Write($"[aligndbg] tag={cell.Element?.TagName} " +
-                "=> RESET to Left by center-guard");
         }
-
-        Retro96.DebugLog.Write($"[aligndbg] tag={cell.Element?.TagName} " +
-            $"FINAL cellStyle.TextAlign={cellStyle.TextAlign}");
 
         void FlushInlineRun()
         {
@@ -947,10 +850,9 @@ public static class TableLayout
         {
             if (child.IsAbsolutelyPositioned) continue;
 
-            // Floated children directly inside the cell.
             if (child.IsFloated)
             {
-                PlaceCellFloat(child, contentX, currentY, contentW, floats);
+                PlaceCellFloat(child, contentX, currentY, contentW, cellStyle, floats);
                 floats.AddFloat(child);
                 continue;
             }
@@ -970,22 +872,7 @@ public static class TableLayout
             child.X = contentX + child.MarginLeft;
             child.Y = currentY + child.MarginTop;
 
-            // Re-resolve percentage WIDTH now that the real containing
-            // width is known (generation-time resolution used the body width)
-            if (child.Element != null)
-            {
-                string? wAttr = child.Element.GetAttr("width");
-                if (!string.IsNullOrEmpty(wAttr) && wAttr.TrimEnd().EndsWith('%') &&
-                    float.TryParse(wAttr.TrimEnd().TrimEnd('%'), NumberStyles.Float,
-                        CultureInfo.InvariantCulture, out float pctVal))
-                {
-                    float resolved = contentW * pctVal / 100f
-                                   - child.MarginLeft - child.MarginRight
-                                   - child.BorderLeft - child.BorderRight
-                                   - child.PaddingLeft - child.PaddingRight;
-                    if (resolved > 0f) child.Width = resolved;
-                }
-            }
+            ResolveChildPercentageWidth(child, contentW);
 
             if (child.Width <= 0f)
                 child.Width = Math.Max(0f,
@@ -1011,9 +898,6 @@ public static class TableLayout
 
         FlushInlineRun();
 
-        // A table cell establishes its own block formatting context, so it
-        // must grow to CONTAIN its floats.  FloatBottoms() are absolute Y
-        // coordinates, so measure them from the content top.
         float floatBottom = currentY;
         foreach (var cf in cell.Children)
         {
@@ -1026,16 +910,31 @@ public static class TableLayout
         cell.Height = Math.Max(0f, floatBottom - contentY);
     }
 
-    /// <summary>
-    /// Lays out a block child inside a cell.  Floats inside cells are placed
-    /// at the current Y (never above content that precedes them).
-    /// </summary>
+    private static void ResolveChildPercentageWidth(LayoutBox child, float contentW)
+    {
+        if (child.StyleWidthPercent is { } cssPct)
+        {
+            child.Width = Math.Max(0f, contentW * cssPct / 100f);
+            return;
+        }
+
+        if (child.Element?.GetAttr("width") is { } htmlWidth &&
+            htmlWidth.TrimEnd().EndsWith('%') &&
+            float.TryParse(htmlWidth.TrimEnd().TrimEnd('%'),
+                NumberStyles.Float, CultureInfo.InvariantCulture, out float htmlPct))
+        {
+            float resolved = contentW * htmlPct / 100f
+                           - child.MarginLeft - child.MarginRight
+                           - child.BorderLeft - child.BorderRight
+                           - child.PaddingLeft - child.PaddingRight;
+            if (resolved > 0f) child.Width = resolved;
+        }
+    }
+
     private static void LayoutInnerBlock(
         LayoutBox box, float outerWidth, ComputedStyle containerStyle,
         FloatContext? inheritedFloats = null)
     {
-        // A block child of a cell gets its content width fixed already; lay
-        // out ITS children with the same inline-run discipline.
         var blockStyle = box.Element?.Style ?? containerStyle;
         if (containerStyle.TextAlign == TextAlign.Left && box.Element != null &&
             box.Element.TagName != "center" && !box.Element.HasAttr("align") &&
@@ -1044,6 +943,7 @@ public static class TableLayout
             blockStyle = blockStyle.Clone();
             blockStyle.TextAlign = containerStyle.TextAlign;
         }
+
         float contentW = Math.Max(0f,
             outerWidth - box.BorderLeft - box.BorderRight
                        - box.PaddingLeft - box.PaddingRight);
@@ -1072,7 +972,7 @@ public static class TableLayout
 
             if (child.IsFloated)
             {
-                PlaceCellFloat(child, contentX, currentY, contentW, floats);
+                PlaceCellFloat(child, contentX, currentY, contentW, blockStyle, floats);
                 floats.AddFloat(child);
                 continue;
             }
@@ -1092,20 +992,7 @@ public static class TableLayout
             child.X = contentX + child.MarginLeft;
             child.Y = currentY + child.MarginTop;
 
-            // Re-resolve percentage widths against this cell's content box.
-            // Generation happened before the containing cell had its final
-            // width, so retaining that provisional width makes nested blocks
-            // use the page width and overflow their cell.
-            if (child.StyleWidthPercent is { } cssPct)
-                child.Width = Math.Max(0f, contentW * cssPct / 100f);
-            else if (child.Element?.GetAttr("width") is { } htmlWidth &&
-                     htmlWidth.TrimEnd().EndsWith('%') &&
-                     float.TryParse(htmlWidth.TrimEnd().TrimEnd('%'),
-                         NumberStyles.Float, CultureInfo.InvariantCulture, out float htmlPct))
-                child.Width = Math.Max(0f, contentW * htmlPct / 100f
-                    - child.MarginLeft - child.MarginRight
-                    - child.BorderLeft - child.BorderRight
-                    - child.PaddingLeft - child.PaddingRight);
+            ResolveChildPercentageWidth(child, contentW);
 
             if (child.Width <= 0f)
                 child.Width = Math.Max(0f,
@@ -1135,14 +1022,6 @@ public static class TableLayout
             box.Height = Math.Max(0f, currentY - contentY);
     }
 
-    /// <summary>
-    /// Applies legacy block-level horizontal alignment inside a table cell.
-    /// The normal block formatter has the same rule, but table cells use this
-    /// dedicated mini-formatter. In particular, <center><table> and
-    /// <table align="center"> must centre a shrink-to-fit table instead of
-    /// leaving it at the cell's left edge. <hr> also follows the legacy
-    /// block-alignment path instead of being treated as inline content.
-    /// </summary>
     private static void AlignBlockChild(
         LayoutBox parent, LayoutBox child, float contentX, float contentW,
         ComputedStyle parentStyle)
@@ -1154,7 +1033,6 @@ public static class TableLayout
                          || parentStyle.TextAlign == TextAlign.Center;
         bool centerChild = selfAlign == "center"
                         || (selfAlign == null && child.Element?.TagName == "hr");
-        bool hasAutoMargins = child.MarginLeftAuto || child.MarginRightAuto;
 
         float outerW = child.MarginLeft
                      + child.BorderLeft + child.PaddingLeft
@@ -1163,12 +1041,22 @@ public static class TableLayout
                      + child.MarginRight;
 
         float newX = child.X;
-        if (!hasAutoMargins && (centerParent || centerChild))
+        if (child.MarginLeftAuto && child.MarginRightAuto)
         {
             if (outerW < contentW - 1f)
                 newX = contentX + (contentW - outerW) / 2f + child.MarginLeft;
         }
-        else if (!hasAutoMargins && selfAlign == "right")
+        else if (child.MarginLeftAuto)
+        {
+            if (outerW < contentW - 1f)
+                newX = contentX + contentW - outerW + child.MarginLeft;
+        }
+        else if (!child.MarginRightAuto && (centerParent || centerChild))
+        {
+            if (outerW < contentW - 1f)
+                newX = contentX + (contentW - outerW) / 2f + child.MarginLeft;
+        }
+        else if (!child.MarginRightAuto && selfAlign == "right")
         {
             if (outerW < contentW - 1f)
                 newX = contentX + contentW - outerW + child.MarginLeft;
@@ -1179,15 +1067,10 @@ public static class TableLayout
             OffsetTree(child, dx, 0f);
     }
 
-    /// <summary>Float placement inside a cell.</summary>
     private static void PlaceCellFloat(
         LayoutBox box, float contentX, float currentY,
-        float contentW, FloatContext floats)
+        float contentW, ComputedStyle containerStyle, FloatContext floats)
     {
-        // Provisional position: the subtree must lay out at coordinates in
-        // the right neighbourhood, then shift by the delta once the final
-        // spot is known (the final position depends on the measured size —
-        // moving only the box used to leave the content at the old spot).
         float provX = contentX;
         float provY = currentY;
         box.X = provX;
@@ -1204,14 +1087,13 @@ public static class TableLayout
             float outerW = box.Width + box.MarginLeft + box.MarginRight
                                  + box.BorderLeft + box.BorderRight
                                  + box.PaddingLeft + box.PaddingRight;
-            LayoutInnerBlock(box, outerW, new ComputedStyle());
+            LayoutInnerBlock(box, outerW, containerStyle);
         }
 
         float boxW = box.BorderLeft + box.BorderRight
                    + box.PaddingLeft + box.PaddingRight
                    + box.Width;
 
-        // FIX: margin box must fit the band (same bug as LayoutEngine.PlaceFloat).
         float fitW = boxW + box.MarginLeft + box.MarginRight;
 
         float top = currentY + box.MarginTop;
@@ -1235,7 +1117,7 @@ public static class TableLayout
                 if (rightEdge - leftEdge >= fitW) { y = cand; placed = true; break; }
             }
             if (!placed && candidates.Count > 0)
-                y = candidates[^1];   // below every float
+                y = candidates[^1];
         }
 
         float newX;
@@ -1261,17 +1143,10 @@ public static class TableLayout
                 OffsetTree(child, dx, dy);
     }
 
-    /// <summary>
-    /// FIX: ASCII-whitespace-only — the old string.IsNullOrWhiteSpace here
-    /// classified U+00A0 (&amp;nbsp;) as droppable whitespace, the exact bug
-    /// class LayoutEngine.NormaliseAndAttach already fixed for paragraphs:
-    /// a cell whose only content was &amp;nbsp; rendered nothing.
-    /// </summary>
     private static bool IsWhitespaceRun(List<LayoutBox> run) =>
         run.Count > 0 && run.All(b =>
             b.TextRun != null && LayoutEngine.IsAsciiWhitespaceOnly(b.TextRun));
 
-    /// <summary>Shifts a box's children (not the box itself) by (dx, dy).</summary>
     private static void OffsetChildren(LayoutBox box, float dx, float dy)
     {
         foreach (var child in box.Children)
@@ -1283,10 +1158,6 @@ public static class TableLayout
         box.X += dx;
         box.Y += dy;
 
-        // 1996 raster text: whole-pixel rows.  FlushLine already rounds
-        // every word box, but this shift moves them by a fractional dy
-        // (valign re-centring against a fractional row height) and undid
-        // that rounding — mixed-font baselines then landed a pixel apart.
         if (dy != 0f && !string.IsNullOrEmpty(box.TextRun) &&
             box.BoxType == BoxType.Inline)
         {
@@ -1297,11 +1168,6 @@ public static class TableLayout
             OffsetTree(child, dx, dy);
     }
 
-    /// <summary>
-    /// When a cell sets no ALIGN of its own but its &lt;tr&gt; does, returns a
-    /// cloned style with the row's horizontal alignment applied (Netscape
-    /// inherited row alignment into cells).
-    /// </summary>
     private static ComputedStyle? InheritRowAlign(LayoutBox cell, DomElement? rowElem)
     {
         if (rowElem == null || cell.Element == null) return null;
@@ -1325,10 +1191,6 @@ public static class TableLayout
         return clone;
     }
 
-    /// <summary>
-    /// VALIGN resolution: cell attribute, then row attribute, then "middle"
-    /// (the HTML 3.2 / Netscape default for cells).
-    /// </summary>
     private static string ResolveVAlign(DomElement? cellElem, DomElement? rowElem)
     {
         string? v = cellElem?.GetAttr("valign")?.Trim().ToLowerInvariant();
@@ -1346,8 +1208,6 @@ public static class TableLayout
 
     private static CaptionSideValue GetCaptionSide(LayoutBox captionBox)
     {
-        // A table-level declaration applies to every caption; otherwise
-        // resolve the caption's own CSS value before the legacy ALIGN hint.
         var tableStyle = captionBox.Parent?.Element?.Style;
         if (tableStyle?.OwnCaptionSide == true)
             return tableStyle.CaptionSide;
@@ -1373,29 +1233,14 @@ public static class TableLayout
 
     private sealed record RowEntry(LayoutBox? RowBox, List<CellEntry> Cells);
 
-    /// <summary>
-    /// FIX: occupancy tracking is now incremental (a col → last-occupied-row
-    /// map carried across rows).  The old BuildRowCells rebuilt the occupied
-    /// column set by re-scanning EVERY previous row's cells on every row —
-    /// O(rows² · cells) on large tables.
-    /// </summary>
     private static List<RowEntry> BuildRowList(LayoutBox tableBox)
     {
-        // BUG FIX (TN-06): a <tfoot> written before <tbody> in the source —
-        // legal HTML, and how hand-authored tables often declare the
-        // footer early so it can be sent to the browser before the
-        // (possibly long) body — used to lay out and paint in that same
-        // source position. Every real engine renders thead first, tfoot
-        // last, and every tbody/stray row in between IN SOURCE ORDER,
-        // independent of where <tfoot> actually sits in the markup.
-        // Collect source rows first, then construct their cell grids in final
-        // render order. This keeps row indices correct when an empty row or a
-        // reordered row group precedes cells held by ROWSPAN.
-        var theadRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells)>();
-        var bodyRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells)>();
-        var tfootRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells)>();
+        var theadRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells, int GroupId)>();
+        var bodyRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells, int GroupId)>();
+        var tfootRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells, int GroupId)>();
+        int nextGroupId = 1;
 
-        List<(LayoutBox? RowBox, List<LayoutBox> Cells)> CurrentBucket(LayoutBox? group)
+        List<(LayoutBox? RowBox, List<LayoutBox> Cells, int GroupId)> CurrentBucket(LayoutBox? group)
         {
             string? tag = group?.Element?.TagName;
             var display = group?.Element?.Style?.Display;
@@ -1406,22 +1251,20 @@ public static class TableLayout
                     : bodyRows;
         }
 
-        void AddRow(List<(LayoutBox? RowBox, List<LayoutBox> Cells)> bucket,
-            LayoutBox? trBox, IEnumerable<LayoutBox> cellBoxes)
+        void AddRow(List<(LayoutBox? RowBox, List<LayoutBox> Cells, int GroupId)> bucket,
+            LayoutBox? trBox, IEnumerable<LayoutBox> cellBoxes, int groupId)
         {
-            bucket.Add((trBox, cellBoxes.ToList()));
+            bucket.Add((trBox, cellBoxes.ToList(), groupId));
         }
 
-        // Tag soup: <td> directly inside <table> with no <tr> — a run of
-        // stray cells becomes an implicit row (RowBox = null). Stray cells
-        // always belong to the body stream: there's no row-group to place
-        // them in thead/tfoot.
         List<LayoutBox>? strayCells = null;
+        int looseGroupId = nextGroupId++;
+
         void FlushStray()
         {
             if (strayCells != null)
             {
-                AddRow(bodyRows, null, strayCells);
+                AddRow(bodyRows, null, strayCells, looseGroupId);
                 strayCells = null;
             }
         }
@@ -1431,19 +1274,17 @@ public static class TableLayout
             if (IsRowGroup(child))
             {
                 FlushStray();
+                int groupId = nextGroupId++;
                 var bucket = CurrentBucket(child);
-                Retro96.DebugLog.Write($"[tn06dbg] row-group <{child.Element?.TagName}> " +
-                    $"-> bucket={(bucket == theadRows ? "thead" : bucket == tfootRows ? "tfoot" : "body")} " +
-                    $"rowCount={child.Children.Count(IsRow)}");
                 foreach (var trBox in child.Children)
                     if (IsRow(trBox))
-                        AddRow(bucket, trBox, trBox.Children);
+                        AddRow(bucket, trBox, trBox.Children, groupId);
+                looseGroupId = nextGroupId++;
             }
             else if (IsRow(child))
             {
                 FlushStray();
-                Retro96.DebugLog.Write($"[tn06dbg] loose <tr> -> bucket=body");
-                AddRow(bodyRows, child, child.Children);
+                AddRow(bodyRows, child, child.Children, looseGroupId);
             }
             else if (IsCell(child))
             {
@@ -1457,47 +1298,31 @@ public static class TableLayout
         }
         FlushStray();
 
-        Retro96.DebugLog.Write($"[tn06dbg] FINAL COUNTS thead={theadRows.Count} " +
-            $"body={bodyRows.Count} tfoot={tfootRows.Count}");
-
-        // Render order: thead, then every body/stray row in source order,
-        // then tfoot — regardless of where tfoot appeared in the markup.
-        var sourceRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells)>(
+        var sourceRows = new List<(LayoutBox? RowBox, List<LayoutBox> Cells, int GroupId)>(
             theadRows.Count + bodyRows.Count + tfootRows.Count);
         sourceRows.AddRange(theadRows);
         sourceRows.AddRange(bodyRows);
         sourceRows.AddRange(tfootRows);
 
         var result = new List<RowEntry>(sourceRows.Count);
-        var occupiedThrough = new Dictionary<int, int>();   // col → last occupied row (inclusive)
+        var occupiedThrough = new Dictionary<int, int>();
+        int prevGroupId = -1;
+
         for (int rowIndex = 0; rowIndex < sourceRows.Count; rowIndex++)
         {
-            var (rowBox, cells) = sourceRows[rowIndex];
+            var (rowBox, cells, groupId) = sourceRows[rowIndex];
+            if (groupId != prevGroupId)
+            {
+                // Rowspans cannot cross row-group boundaries (HTML/CSS spec).
+                occupiedThrough.Clear();
+                prevGroupId = groupId;
+            }
+
             result.Add(new RowEntry(rowBox,
                 BuildRowCells(cells, occupiedThrough, rowIndex)));
         }
 
-        Retro96.DebugLog.Write($"[tn06dbg] RESULT ORDER ({result.Count} rows):");
-        for (int i = 0; i < result.Count; i++)
-        {
-            var firstCellText = result[i].Cells.Count > 0
-                ? DescribeCellText(result[i].Cells[0].Box)
-                : "(empty row)";
-            Retro96.DebugLog.Write($"[tn06dbg]   [{i}] tag={result[i].RowBox?.Element?.TagName ?? "null"} " +
-                $"firstCell=\"{firstCellText}\"");
-        }
-
         return result;
-    }
-
-    private static string DescribeCellText(LayoutBox cellBox)
-    {
-        foreach (var child in cellBox.Children)
-        {
-            if (!string.IsNullOrEmpty(child.TextRun))
-                return child.TextRun.Length > 30 ? child.TextRun[..30] + "…" : child.TextRun;
-        }
-        return "(no text)";
     }
 
     private static List<CellEntry> BuildRowCells(
@@ -1512,7 +1337,6 @@ public static class TableLayout
         {
             if (!IsCell(cellBox)) continue;
 
-            // Slide past columns still held by ROWSPAN cells from above.
             while (occupiedThrough.TryGetValue(col, out int until) && until >= rowIndex)
                 col++;
 
@@ -1568,11 +1392,6 @@ public static class TableLayout
     private static string TruncD(this string s, int n) =>
         s.Length <= n ? s : s[..n] + "…";
 
-    // Small safety margin on top of the fragment-matched measurement above:
-    // even with matching fragmentation, float summation order and per-call
-    // font-metric rounding can still land a hair apart. A couple of spare pixels
-    // costs nothing visually and removes any remaining razor-edge wraps —
-    // cheaper than chasing the last fraction of a pixel of "exactness".
     private const float PrefWidthSlack = 2f;
 
     private static float MeasureCellPref(LayoutBox cell, float cellPadding, float horizontalBorderWidth) =>
@@ -1589,7 +1408,7 @@ public static class TableLayout
             Resolve(style?.OwnBorderLeftStyle, style?.BorderLeftStyle, cell.BorderLeft));
 
         float Resolve(bool? ownsStyle, BorderStyleValue? borderStyle, float layoutWidth) =>
-            ownsStyle == true && borderStyle == BorderStyleValue.None
+            ownsStyle == true && borderStyle is BorderStyleValue.None or BorderStyleValue.Hidden
                 ? 0f
                 : layoutWidth > 0f ? layoutWidth : tableBorderWidth;
     }
@@ -1616,10 +1435,6 @@ public static class TableLayout
         return Math.Min(Math.Max(minimum, Math.Max(0f, availableWidth)), preferred);
     }
 
-    /// <summary>
-    /// Minimum width: the widest unbreakable word (SkiaSharp measurement).
-    /// PRE text never wraps, so its minimum is the full line width.
-    /// </summary>
     private static float MeasureMin(LayoutBox box, bool includePercentageWidth = false)
     {
         float m = 0f;
@@ -1632,7 +1447,8 @@ public static class TableLayout
             {
                 if (style.WhiteSpace == WhiteSpaceValue.Pre)
                 {
-                    m = Math.Max(m, InlineLayout.MeasureTextWidth(box.TextRun, style));
+                    foreach (var line in box.TextRun.Split('\n'))
+                        m = Math.Max(m, InlineLayout.MeasureTextWidth(line, style));
                 }
                 else
                 {
@@ -1649,9 +1465,6 @@ public static class TableLayout
         }
         else if (box.BoxType is BoxType.Replaced or BoxType.InlineBlock or BoxType.Frame)
         {
-            // An atomic inline box never breaks — its minimum is its FULL
-            // outer width (margins/borders/padding included, so hspace and
-            // BORDER count toward the column minimum).
             m = Math.Max(1f, box.Width
                 + box.MarginLeft + box.MarginRight
                 + box.BorderLeft + box.BorderRight
@@ -1666,20 +1479,6 @@ public static class TableLayout
         if (box.BoxType == BoxType.Table)
             return Math.Max(m, EstimateTableWidth(box, min: true));
 
-        // Children: consecutive inline-level boxes sum onto one line,
-        // block-level boxes stack (so they contribute their max).
-        //
-        // Wrap opportunities that BREAK the run:
-        //   • a whitespace-only text box (soft wrap — spaces can become
-        //     newlines),
-        //   • <br> (hard break),
-        //   • EDGE WHITESPACE: the spaces that let a line wrap live INSIDE
-        //     the runs, not between them.  A child whose effective edge text
-        //     is whitespace therefore opens/closes a wrap opportunity at
-        //     that edge.
-        // FIX: all three whitespace tests use ASCII whitespace — NBSP is
-        // NOT a break opportunity, but char.IsWhiteSpace/string.IsNullOrWhiteSpace
-        // classify it as one and used to split runs mid-&amp;nbsp;.
         float run = 0f;
         foreach (var child in box.Children)
         {
@@ -1691,13 +1490,13 @@ public static class TableLayout
             }
             else if (child.Element?.TagName is "br" or "wbr")
             {
-                m = Math.Max(m, run);      // hard line break — close the run
+                m = Math.Max(m, run);
                 run = 0f;
             }
             else if (!string.IsNullOrEmpty(child.TextRun) &&
                      LayoutEngine.IsAsciiWhitespaceOnly(child.TextRun))
             {
-                m = Math.Max(m, run);      // wrap opportunity — close the run
+                m = Math.Max(m, run);
                 run = 0f;
             }
             else
@@ -1707,13 +1506,10 @@ public static class TableLayout
                 if (EndsEdgeWhitespace(child)) { m = Math.Max(m, run); run = 0f; }
             }
         }
+
         if (box.Element?.TagName is "ul" or "ol" or "menu" or "dir")
         {
             m = Math.Max(m, run);
-            // The list's own padding is the marker gutter in the engine's
-            // Navigator-style UA rules.  Include it in min-content sizing so
-            // an auto table column cannot become narrower than the marker
-            // area plus the first item's unbreakable content.
             m += box.PaddingLeft + box.PaddingRight
                + box.BorderLeft + box.BorderRight
                + box.MarginLeft + box.MarginRight;
@@ -1723,8 +1519,6 @@ public static class TableLayout
         return Math.Max(m, run);
     }
 
-    /// <summary>Effective leading text of a box (its own run, or its first
-    /// descendant's) — used to detect edge wrap opportunities.</summary>
     private static string? EdgeText(LayoutBox b, bool leading)
     {
         if (!string.IsNullOrEmpty(b.TextRun)) return b.TextRun;
@@ -1745,46 +1539,31 @@ public static class TableLayout
         return t != null && t.Length > 0 && LayoutEngine.IsAsciiWhitespace(t[^1]);
     }
 
-    /// <summary>
-    /// BUG FIX: a table cell's unwrapped line was measured ONE STRING AT A
-    /// TIME here (a single MeasureTextWidth call), but InlineLayout.Layout
-    /// lays the same text out as separate WORD and SPACE fragments, each
-    /// individually Math.Ceiling'd (see InlineLayout.MeasureBox). Ceiling
-    /// is superadditive: rounding five fragments up separately is always
-    /// ≥ rounding their sum up once, so the fragment-summed width the line
-    /// layouter actually needs is 1-3px MORE than what this function used
-    /// to report as "preferred". The width pass then sized the column to
-    /// the smaller, single-shot number, and every multi-word cell wrapped
-    /// its last word by exactly that missing sliver — on every cell, every
-    /// table, reproducibly. Simulating the same word/space fragmentation
-    /// here (and ceiling each piece the same way) makes the two sides
-    /// agree, so a column sized to its "preferred" width actually fits its
-    /// own unwrapped content.
-    /// </summary>
     private static float MeasureFragmentedTextWidth(string text, ComputedStyle style)
     {
-        float total = 0f;
-        int i = 0, n = text.Length;
-        while (i < n)
+        float maxLine = 0f;
+        foreach (var line in text.Split('\n'))
         {
-            int sp = text.IndexOf(' ', i);
-            int end = sp < 0 ? n : sp;
-            if (end > i)
-                total += InlineLayout.MeasureTextWidth(text[i..end], style);
-            if (sp < 0) break;
-            total += InlineLayout.MeasureTextWidth(" ", style);
-            i = sp + 1;
+            float total = 0f;
+            int i = 0, n = line.Length;
+            while (i < n)
+            {
+                int sp = line.IndexOf(' ', i);
+                int end = sp < 0 ? n : sp;
+                if (end > i)
+                    total += InlineLayout.MeasureTextWidth(line[i..end], style);
+                if (sp < 0) break;
+                total += InlineLayout.MeasureTextWidth(" ", style);
+                i = sp + 1;
+            }
+            for (int j = 1; j < n; j++)
+                if (line[j] == ' ' || line[j - 1] == ' ')
+                    total += style.LetterSpacing;
+            if (total > maxLine) maxLine = total;
         }
-        for (int j = 1; j < n; j++)
-            if (text[j] == ' ' || text[j - 1] == ' ')
-                total += style.LetterSpacing;
-        return total;
+        return maxLine;
     }
 
-    /// <summary>
-    /// Preferred width: full unconstrained content width (SkiaSharp
-    /// measurement), with the same sum-inline / max-block child discipline.
-    /// </summary>
     private static float MeasurePref(LayoutBox box, bool includePercentageWidth = false)
     {
         float p = 0f;
@@ -1808,17 +1587,6 @@ public static class TableLayout
         if (box.BoxType == BoxType.Table)
             return Math.Max(p, EstimateTableWidth(box, min: false));
 
-        // Preferred = longest LINE, not the whole paragraph: <br> always
-        // breaks (the widest br-separated line is what Netscape measured).
-        //
-        // IMPORTANT: inline whitespace at a line/run edge is collapsible and
-        // does not contribute to a shrink-to-fit table's intrinsic width. The
-        // real inline formatter already drops a leading space and collapses
-        // edge whitespace at the line boundary. Counting those anonymous
-        // indentation nodes here made indented table markup wider than the
-        // exact same markup written on one line, which showed up as phantom
-        // empty space to the right of left-aligned cells (classic case: a
-        // visitor-count badge surrounded by newlines/indentation).
         float run = 0f;
         bool runHasContent = false;
         float pendingSpace = 0f;
@@ -1844,10 +1612,6 @@ public static class TableLayout
                 continue;
             }
 
-            // A whitespace-only inline box is a separator only when real
-            // inline content exists on BOTH sides. Delay it until the next
-            // visible child; this automatically drops leading/trailing and
-            // indentation whitespace from the intrinsic width.
             if (child.TextRun != null && LayoutEngine.IsAsciiWhitespaceOnly(child.TextRun))
             {
                 if (runHasContent)
@@ -1866,10 +1630,6 @@ public static class TableLayout
                 run += pendingSpace;
             pendingSpace = 0f;
 
-            // Inline wrappers may themselves begin/end with collapsible
-            // whitespace. Measure their visible content without charging a
-            // phantom edge space. Most normal HTML is already flattened, but
-            // this keeps intrinsic sizing correct for any retained inline box.
             if (child.TextRun != null && child.TextRun.Length > 0 &&
                 !LayoutEngine.IsAsciiWhitespaceOnly(child.TextRun))
             {
@@ -1888,18 +1648,6 @@ public static class TableLayout
             runHasContent = childWidth > 0.01f || child.Height > 0.01f;
         }
 
-        // List containers carry their bullet/number gutter in the UA stylesheet
-        // (40px of left padding in Retro96).  That padding is part of the
-        // list box's horizontal footprint even though the generic intrinsic
-        // measurement above intentionally measures only its line content.
-        //
-        // When a list lives directly in an auto-sized <td>, omitting this
-        // chrome lets the table column collapse around the text alone.  The
-        // LI marker is then laid out in space the table never reserved for it:
-        // bullets/numbers can be pushed outside the cell or visually lost,
-        // while an adjacent column absorbs the missing width.
-        // Count the list container's own horizontal padding/border/margins in
-        // its intrinsic width so the table grid reserves the marker gutter.
         if (box.Element?.TagName is "ul" or "ol" or "menu" or "dir")
         {
             p = Math.Max(p, run);
@@ -1949,41 +1697,88 @@ public static class TableLayout
             or BoxType.TableCaption;
 
     /// <summary>
-    /// Width estimate for a nested table while measuring an outer cell:
-    /// walks the row/cell grid and takes the widest row (min) or the
-    /// column-sum heuristic (pref).
+    /// Width estimate for a nested table while measuring an outer cell.
     /// </summary>
     private static float EstimateTableWidth(LayoutBox tableBox, bool min)
     {
-        float widest = 0f;
-        // Use the same row-group-aware traversal as the real table layout.
-        // Normal HTML puts rows under TBODY, so scanning only direct children
-        // makes nested tables appear to have zero intrinsic width.
-        foreach (var row in BuildRowList(tableBox))
+        var elem = tableBox.Element;
+        if (elem != null)
         {
-            float rowW = 0f;
-            int col = 0;
+            float? explicitPx = ResolveWidth(elem, "width", 0f)
+                ?? (elem.Style?.Width is > 0f ? elem.Style.Width : null);
+            if (explicitPx.HasValue && explicitPx.Value > 0f)
+                return explicitPx.Value;
+        }
+
+        var rows = BuildRowList(tableBox);
+        int colCount = 0;
+        foreach (var row in rows)
+            foreach (var cell in row.Cells)
+                colCount = Math.Max(colCount, cell.ColEnd);
+        if (colCount == 0) return 0f;
+
+        bool isCssTable = elem != null && !elem.TagName.Equals("table", StringComparison.OrdinalIgnoreCase);
+        bool collapsed = elem?.Style?.BorderCollapse == BorderCollapseValue.Collapse;
+        float spacingX = collapsed
+            ? 0f
+            : (elem?.Style?.BorderSpacingX ?? 0f) > 0f
+                ? elem!.Style!.BorderSpacingX
+                : isCssTable ? 0f : Math.Max(0f, GetPx(elem, "cellspacing", 2f));
+        float cellPadding = isCssTable ? 0f : Math.Max(0f, GetPx(elem, "cellpadding", 1f));
+        float borderWidth = elem == null || isCssTable ? 0f : ResolveBorderWidth(elem);
+        float frameW = (tableBox.BorderLeft > 0f ? tableBox.BorderLeft : borderWidth) +
+                       (tableBox.BorderRight > 0f ? tableBox.BorderRight : borderWidth);
+
+        var colW = new float[colCount];
+        foreach (var row in rows)
+        {
             foreach (var entry in row.Cells)
             {
-                var cell = entry.Box;
-                int span = Math.Max(1, cell.Element?.GetAttrInt("colspan", 1) ?? 1);
-
-                // Content + the cell's OWN horizontal chrome (padding and
-                // border).  Content alone under-measures by 2-4px per cell:
-                // a nested width=100% table then lands a few pixels short
-                // of its unwrapped line, wraps the last word, and every
-                // link row comes out double height.
-                float chrome = cell.PaddingLeft + cell.PaddingRight +
-                               cell.BorderLeft + cell.BorderRight;
-                float cellW = (min ? MeasureMin(cell) : MeasurePref(cell)) + chrome;
-                float? expl = ResolveWidth(cell.Element, "width", 0f);
+                if (entry.ColEnd - entry.Col > 1 || entry.Col >= colCount) continue;
+                var pad = ResolveCellPadding(entry.Box, cellPadding);
+                var brd = ResolveCellBorderWidths(entry.Box, borderWidth);
+                float hChrome = pad.Left + pad.Right + brd.Left + brd.Right;
+                float cellW = min
+                    ? MeasureCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
+                    : MeasureCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
+                float? expl = ResolveCellWidth(entry.Box.Element, 0f, pad.Left + pad.Right, brd.Left + brd.Right);
                 if (expl.HasValue) cellW = Math.Max(cellW, expl.Value);
-                rowW += cellW;
-                col += span;
+                colW[entry.Col] = Math.Max(colW[entry.Col], cellW);
             }
-            widest = Math.Max(widest, rowW + 2f * (col + 1));
         }
-        return widest;
+
+        foreach (var row in rows)
+        {
+            foreach (var entry in row.Cells)
+            {
+                int span = entry.ColEnd - entry.Col;
+                if (span <= 1 || entry.Col >= colCount) continue;
+                int end = Math.Min(entry.ColEnd, colCount);
+                int eff = end - entry.Col;
+                if (eff <= 0) continue;
+
+                var pad = ResolveCellPadding(entry.Box, cellPadding);
+                var brd = ResolveCellBorderWidths(entry.Box, borderWidth);
+                float cellW = min
+                    ? MeasureCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
+                    : MeasureCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
+                float? expl = ResolveCellWidth(entry.Box.Element, 0f, pad.Left + pad.Right, brd.Left + brd.Right);
+                if (expl.HasValue) cellW = Math.Max(cellW, expl.Value);
+
+                float sum = 0f;
+                for (int c = entry.Col; c < end; c++) sum += colW[c];
+                float deficit = cellW - sum - spacingX * (eff - 1);
+                if (deficit > 0.5f)
+                {
+                    if (sum <= 0.01f) colW[entry.Col] += deficit;
+                    else
+                        for (int c = entry.Col; c < end; c++)
+                            colW[c] += deficit * (colW[c] / sum);
+                }
+            }
+        }
+
+        return colW.Sum() + spacingX * (colCount + 1) + frameW;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -2011,7 +1806,7 @@ public static class TableLayout
     private static int GetRowSpan(DomElement? e)
     {
         int v = e?.GetAttrInt("rowspan", 1) ?? 1;
-        if (v == 0) return 1_000_000;   // rowspan=0 spans to the end (era rule)
+        if (v == 0) return 1_000_000;
         return Math.Max(1, v);
     }
 
@@ -2023,10 +1818,6 @@ public static class TableLayout
             CultureInfo.InvariantCulture, out float r) ? r : def;
     }
 
-    /// <summary>
-    /// BORDER attribute: plain pixels, or the bare presence form
-    /// (&lt;table border&gt; = 1) per HTML 3.2.  Absent = 0.
-    /// </summary>
     private static float ResolveBorderWidth(DomElement e)
     {
         if (!e.HasAttr("border")) return 0f;
@@ -2036,10 +1827,6 @@ public static class TableLayout
             CultureInfo.InvariantCulture, out float b) ? Math.Max(0f, b) : 1f;
     }
 
-    /// <summary>
-    /// Resolves a width attribute to pixels (plain or percentage).
-    /// Returns null when the attribute is absent or unparseable.
-    /// </summary>
     private static float? ResolveWidth(DomElement? e, string attr, float available)
     {
         if (e == null) return null;
