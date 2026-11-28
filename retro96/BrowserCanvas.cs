@@ -2031,6 +2031,21 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     public void SetFrame(LayoutBox frameBox, FrameView view)
     {
+        foreach (var stale in _frames
+                     .Where(entry => !ReferenceEquals(entry.Key, frameBox) &&
+                         (ReferenceEquals(entry.Value, view) ||
+                          (frameBox.Element != null &&
+                           ReferenceEquals(entry.Key.Element, frameBox.Element))))
+                     .ToArray())
+        {
+            _frames.Remove(stale.Key);
+            if (!ReferenceEquals(stale.Value, view))
+            {
+                InvalidateFrameDisplayList(stale.Value);
+                DisposeFrameView(stale.Value);
+            }
+        }
+
         if (_frames.TryGetValue(frameBox, out var old) && !ReferenceEquals(old, view))
         {
             InvalidateFrameDisplayList(old);
@@ -2178,8 +2193,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         int w = ClientSize.Width;
         int h = ClientSize.Height;
-        if (_showVerticalScrollbar) w = Math.Max(0, w - (int)TopScrollbarExtent);
-        if (_showHorizontalScrollbar) h = Math.Max(0, h - (int)TopScrollbarExtent);
+        bool useTopLevelScrollbars = !IsTopLevelFrameset || IsGestureZoomActive;
+        if (useTopLevelScrollbars && _showVerticalScrollbar)
+            w = Math.Max(0, w - (int)TopScrollbarExtent);
+        if (useTopLevelScrollbars && _showHorizontalScrollbar)
+            h = Math.Max(0, h - (int)TopScrollbarExtent);
         return new System.Drawing.Size(w, h);
     }
 
@@ -2193,8 +2211,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private System.Drawing.Size GetLayoutViewportSizeForScrollbarState(
         bool verticalScrollbar, bool horizontalScrollbar, float zoom)
     {
-        int width = Math.Max(1, ClientSize.Width - (verticalScrollbar ? (int)TopScrollbarExtent : 0));
-        int height = Math.Max(1, ClientSize.Height - (horizontalScrollbar ? (int)TopScrollbarExtent : 0));
+        bool useTopLevelScrollbars = !IsTopLevelFrameset || IsGestureZoomActive;
+        int width = Math.Max(1, ClientSize.Width -
+            (useTopLevelScrollbars && verticalScrollbar ? (int)TopScrollbarExtent : 0));
+        int height = Math.Max(1, ClientSize.Height -
+            (useTopLevelScrollbars && horizontalScrollbar ? (int)TopScrollbarExtent : 0));
         float safeZoom = Math.Max(0.25f, float.IsFinite(zoom) ? zoom : 1f);
         return new System.Drawing.Size(
             Math.Max(1, (int)MathF.Floor(width / safeZoom)),
@@ -5246,6 +5267,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_rootBox == null)
             return (Math.Max(1f, viewport.Width / layoutZoom), Math.Max(1f, viewport.Height / layoutZoom));
 
+        if (IsTopLevelFrameset && !IsGestureZoomActive)
+        {
+            return (
+                Math.Max(_rootBox.Width, viewport.Width / layoutZoom),
+                Math.Max(_rootBox.Height, viewport.Height / layoutZoom));
+        }
+
         if (_documentContentExtentDirty)
         {
             float width = Math.Max(1f, _rootBox.Width);
@@ -5264,6 +5292,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             Math.Max(_documentContentExtent.Width, viewport.Width / layoutZoom),
             Math.Max(_documentContentExtent.Height, viewport.Height / layoutZoom));
     }
+
+    private bool IsTopLevelFrameset =>
+        string.Equals(_rootBox?.Element?.TagName, "frameset", StringComparison.OrdinalIgnoreCase);
 
     private void ClampScrollOffsetToDocument()
     {
@@ -5324,6 +5355,26 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _vScroll.Visible = false;
             _hScroll.Visible = false;
             _scrollOffset = PointF.Empty;
+            return;
+        }
+
+        if (IsTopLevelFrameset && !IsGestureZoomActive)
+        {
+            bool hadVerticalScrollbar = _showVerticalScrollbar;
+            bool hadHorizontalScrollbar = _showHorizontalScrollbar;
+            _showVerticalScrollbar = false;
+            _showHorizontalScrollbar = false;
+            _scrollbarVisibilityDirty = false;
+            _vScroll.Visible = false;
+            _hScroll.Visible = false;
+            _scrollOffset = PointF.Empty;
+
+            if (scheduleReflow &&
+                (hadVerticalScrollbar || hadHorizontalScrollbar) && _document != null)
+            {
+                _resizeReflowTimer.Stop();
+                _resizeReflowTimer.Start();
+            }
             return;
         }
 
@@ -5491,6 +5542,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void PaintTopLevelScrollbars(SKCanvas canvas, int clientW, int clientH, int viewportW, int viewportH)
     {
+        if (IsTopLevelFrameset && !IsGestureZoomActive)
+            return;
+
         var content = GetDocumentContentSize();
         float zoom = Math.Max(0.25f, EffectiveZoom);
         float maxX = Math.Max(0f, content.Width - viewportW / zoom);

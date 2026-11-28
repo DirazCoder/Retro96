@@ -872,14 +872,14 @@ public class Renderer : IDisposable
                                bool skipFixedPositioned = false,
                                bool showFocusOutline = true)
     {
-        var previousDeferred = _deferredNegativeZIndexBoxes;
-        bool previousPass = _paintingDeferredNegativeZIndexBoxes;
+        var previousDeferred = _deferredStackedBoxes;
+        bool previousPass = _paintingDeferredStackingEntry;
         var previousOverflowText = _deferredOverflowTextBoxes;
         var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
             skipAnimatedContent, skipFixedPositioned);
         try
         {
-            _deferredNegativeZIndexBoxes = new HashSet<LayoutBox>();
+            _deferredStackedBoxes = new HashSet<LayoutBox>();
             _deferredOverflowTextBoxes = overflowText;
 
             PaintStackingContext(g, rootBox, isRoot: true, fonts, images, hoveredElement,
@@ -894,8 +894,8 @@ public class Renderer : IDisposable
         }
         finally
         {
-            _deferredNegativeZIndexBoxes = previousDeferred;
-            _paintingDeferredNegativeZIndexBoxes = previousPass;
+            _deferredStackedBoxes = previousDeferred;
+            _paintingDeferredStackingEntry = previousPass;
             _deferredOverflowTextBoxes = previousOverflowText;
         }
     }
@@ -910,10 +910,10 @@ public class Renderer : IDisposable
         var positive = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
         CollectStackingContextParticipants(contextRoot, negative, positive);
 
-        if (_deferredNegativeZIndexBoxes != null)
+        if (_deferredStackedBoxes != null)
         {
-            foreach (var item in negative) _deferredNegativeZIndexBoxes.Add(item.Box);
-            foreach (var item in positive) _deferredNegativeZIndexBoxes.Add(item.Box);
+            foreach (var item in negative) _deferredStackedBoxes.Add(item.Box);
+            foreach (var item in positive) _deferredStackedBoxes.Add(item.Box);
         }
 
         PaintBoxWithClipAndFixed(g, contextRoot, fonts, images, hoveredElement, blinkVisible,
@@ -922,8 +922,8 @@ public class Renderer : IDisposable
 
         foreach (var item in positive.OrderBy(x => x.ZIndex).ThenBy(x => x.TreeOrder))
         {
-            bool prev = _paintingDeferredNegativeZIndexBoxes;
-            _paintingDeferredNegativeZIndexBoxes = true;
+            bool prev = _paintingDeferredStackingEntry;
+            _paintingDeferredStackingEntry = true;
             try
             {
                 PaintBox(g, item.Box, fonts, images, hoveredElement, blinkVisible,
@@ -932,7 +932,7 @@ public class Renderer : IDisposable
             }
             finally
             {
-                _paintingDeferredNegativeZIndexBoxes = prev;
+                _paintingDeferredStackingEntry = prev;
             }
         }
     }
@@ -1035,8 +1035,8 @@ public class Renderer : IDisposable
                           bool skipFixedPositioned = false)
     {
         if (box == null) return;
-        if (!_paintingDeferredNegativeZIndexBoxes &&
-            _deferredNegativeZIndexBoxes?.Contains(box) == true)
+        if (!_paintingDeferredStackingEntry &&
+            _deferredStackedBoxes?.Contains(box) == true)
             return;
 
         if (EstablishesStackingContext(box, isRoot: false))
@@ -1163,8 +1163,8 @@ public class Renderer : IDisposable
         {
             foreach (var item in negativeParticipants.OrderBy(x => x.ZIndex).ThenBy(x => x.TreeOrder))
             {
-                bool prev = _paintingDeferredNegativeZIndexBoxes;
-                _paintingDeferredNegativeZIndexBoxes = true;
+                bool prev = _paintingDeferredStackingEntry;
+                _paintingDeferredStackingEntry = true;
                 try
                 {
                     PaintBox(g, item.Box, fonts, images, hoveredElement, blinkVisible,
@@ -1173,7 +1173,7 @@ public class Renderer : IDisposable
                 }
                 finally
                 {
-                    _paintingDeferredNegativeZIndexBoxes = prev;
+                    _paintingDeferredStackingEntry = prev;
                 }
             }
         }
@@ -2516,7 +2516,7 @@ public class Renderer : IDisposable
     /// &lt;hr&gt;: SIZE thick 3-D inset rule; NOSHADE draws a flat grey bar.
     /// Width/size/alignment were resolved during layout.
     /// </summary>
-    private static void PaintHr(SkiaRenderContext g, LayoutBox box)
+    private void PaintHr(SkiaRenderContext g, LayoutBox box)
     {
         var elem = box.Element!;
         var style = elem.Style;
@@ -3570,7 +3570,7 @@ public class Renderer : IDisposable
         return false;
     }
 
-    private static void DrawBrokenImage(SkiaRenderContext g, LayoutBox box, RectangleF br)
+    private void DrawBrokenImage(SkiaRenderContext g, LayoutBox box, RectangleF br)
     {
         g.FillRectangle(FillPaintFor(Color.LightGray), br);
         g.DrawRectangle(StrokePaintFor(Color.DarkGray), br.X, br.Y, br.Width - 1, br.Height - 1);
@@ -3601,7 +3601,7 @@ public class Renderer : IDisposable
     }
 
     /// <summary>object/embed/applet: reserved box + fallback content.</summary>
-    private static void PaintFallbackContent(SkiaRenderContext g, LayoutBox box)
+    private void PaintFallbackContent(SkiaRenderContext g, LayoutBox box)
     {
         var r = box.ContentRect;
         if (r.Width <= 0 || r.Height <= 0) return;
