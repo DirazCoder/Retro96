@@ -440,7 +440,8 @@ public class Renderer
                           bool blinkVisible,
                           bool showBoxOutlines = false,
                           DomElement? focusedElement = null,
-                          float renderScale = 1f)
+                          float renderScale = 1f,
+                          bool showFocusOutline = true)
     {
         if (rootBox == null)
             return new Bitmap(1, 1);
@@ -492,7 +493,8 @@ public class Renderer
 
         try
         {
-            PaintDocument(g, rootBox, fonts, images, hoveredElement, blinkVisible, focusedElement);
+            PaintDocument(g, rootBox, fonts, images, hoveredElement, blinkVisible,
+                focusedElement, showFocusOutline: showFocusOutline);
 
             if (showBoxOutlines)
                 PaintBoxOutlines(g, rootBox);
@@ -535,7 +537,8 @@ public class Renderer
                                GRContext? gpuContext = null,
                                bool skipAnimatedContent = false,
                                bool skipAnimatedImages = false,
-                               bool skipFixedPositioned = false)
+                               bool skipFixedPositioned = false,
+                               bool showFocusOutline = true)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(rootBox);
@@ -569,7 +572,8 @@ public class Renderer
             {
                 canvas.Translate(-_scrollX, -_scrollY);
                 PaintDocument(g, rootBox, fonts, images, hoveredElement, blinkVisible, focusedElement,
-                    skipAnimatedContent, skipAnimatedImages, skipFixedPositioned);
+                    skipAnimatedContent, skipAnimatedImages, skipFixedPositioned,
+                    showFocusOutline);
                 if (showBoxOutlines)
                     PaintBoxOutlines(g, rootBox);
             }
@@ -809,7 +813,8 @@ public class Renderer
                                ImageCache images, DomElement? hoveredElement,
                                bool blinkVisible, DomElement? focusedElement = null,
                                bool skipAnimatedContent = false, bool skipAnimatedImages = false,
-                               bool skipFixedPositioned = false)
+                               bool skipFixedPositioned = false,
+                               bool showFocusOutline = true)
     {
         var previousDeferred = _deferredNegativeZIndexBoxes;
         bool previousPass = _paintingDeferredNegativeZIndexBoxes;
@@ -838,6 +843,9 @@ public class Renderer
 
             foreach (var box in overflowText)
                 PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
+
+            if (showFocusOutline)
+                PaintFocusedElementOutline(g, rootBox, focusedElement);
         }
         finally
         {
@@ -872,8 +880,7 @@ public class Renderer
                     (style.Overflow != OverflowValue.Visible ||
                      style.Clip != null ||
                      style.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse ||
-                     style.Position is PositionValue.Absolute or PositionValue.Fixed or PositionValue.Relative ||
-                     style.ZIndex != 0))
+                     style.Position is PositionValue.Absolute or PositionValue.Fixed or PositionValue.Relative))
                 {
                     clippedOrStacked = true;
                     break;
@@ -954,7 +961,7 @@ public class Renderer
             {
                 var ancestorStyle = ancestor.Element?.Style;
                 if (ancestorStyle?.Position is PositionValue.Absolute or PositionValue.Relative &&
-                    ancestorStyle.ZIndex != 0)
+                    !ancestorStyle.ZIndexAuto)
                 {
                     insideStackingContext = true;
                     break;
@@ -1063,7 +1070,9 @@ public class Renderer
         // behind individual words.
         bool isDecorationFragment = box.BoxType == BoxType.Inline &&
             box.Element?.Style?.Display is not null &&
-            box.Element.Style.Display != DisplayValue.Inline;
+            box.Element.Style.Display != DisplayValue.Inline &&
+            !(box.StyleOverride is { } overrideStyle &&
+              ReferenceEquals(box.Element.Style.FirstLetterStyle, overrideStyle));
         if (!isDecorationFragment && !ShouldConcealEmptyCell(box))
         {
             PaintBackground(g, box, images);
@@ -1452,7 +1461,7 @@ public class Renderer
     {
         if (box.Element == null) return;   // anonymous boxes have no background
 
-        var style = box.Element.Style;
+        var style = box.StyleOverride ?? box.Element.Style;
         if (style == null) return;
 
         var rect = box.BorderRect;
@@ -1482,6 +1491,21 @@ public class Renderer
         if (bg != Color.Transparent && bg != Color.Empty)
         {
             // FIX: shared brush pool — was a fresh SKPaint per box per paint.
+            if (style.Display == DisplayValue.Inline)
+            {
+                float deviceScale = MathF.Abs(g.Canvas.TotalMatrix.ScaleX);
+                if (float.IsFinite(deviceScale) && deviceScale > 0.01f)
+                {
+                    // Adjacent inline fragments can land on fractional device
+                    // pixels after zoom; overlap their backgrounds by one pixel
+                    // to avoid hairline seams between fragments of one inline.
+                    float overlap = 1f / deviceScale;
+                    rect = new RectangleF(
+                        rect.X - overlap, rect.Y,
+                        rect.Width + overlap * 2f, rect.Height);
+                }
+            }
+
             g.FillRectangle(FillPaintFor(bg), rect.X, rect.Y, rect.Width, rect.Height);
         }
 
@@ -1603,7 +1627,7 @@ public class Renderer
     {
         if (box.Element == null) return;
 
-        var style = box.Element.Style;
+        var style = box.StyleOverride ?? box.Element.Style;
         if (style == null) return;
 
         var elem = box.Element;
@@ -1812,8 +1836,9 @@ public class Renderer
     private static void PaintOutline(SkiaRenderContext g, LayoutBox box)
     {
         var style = box.Element?.Style;
-        if (style == null) return;
-        if (style.OutlineStyle == BorderStyleValue.None || style.OutlineWidth <= 0f)
+        if (style == null ||
+            style.OutlineStyle == BorderStyleValue.None ||
+            style.OutlineWidth <= 0f)
             return;
 
         var rect = GetTableGridBorderRect(box);
@@ -1844,6 +1869,52 @@ public class Renderer
             : null;
         using var pen = CreateStrokePaint(color, w);
         pen.PathEffect = dashEffect;
+        g.DrawRectangle(pen, x, y, width, height);
+    }
+
+    private static void PaintFocusedElementOutline(
+        SkiaRenderContext g, LayoutBox rootBox, DomElement? focusedElement)
+    {
+        if (focusedElement?.Style is not { } style ||
+            style.OutlineStyle != BorderStyleValue.None && style.OutlineWidth > 0f)
+            return;
+
+        RectangleF? bounds = null;
+        foreach (var box in rootBox.Descendants())
+        {
+            if (!ReferenceEquals(box.Element, focusedElement) ||
+                box.Width <= 0f || box.Height <= 0f ||
+                box.Element?.Style?.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
+                continue;
+
+            var rect = box.BorderRect;
+            if (rect.Width <= 0f || rect.Height <= 0f)
+                continue;
+
+            if (bounds is { } current)
+            {
+                float left = Math.Min(current.Left, rect.Left);
+                float top = Math.Min(current.Top, rect.Top);
+                float right = Math.Max(current.Right, rect.Right);
+                float bottom = Math.Max(current.Bottom, rect.Bottom);
+                bounds = new RectangleF(left, top, right - left, bottom - top);
+            }
+            else
+            {
+                bounds = rect;
+            }
+        }
+
+        if (bounds is not { } focusRect)
+            return;
+
+        const float outlineWidth = 2f;
+        const float outlineOffset = 2f;
+        float x = focusRect.X - outlineOffset - outlineWidth / 2f;
+        float y = focusRect.Y - outlineOffset - outlineWidth / 2f;
+        float width = focusRect.Width + 2f * (outlineOffset + outlineWidth / 2f);
+        float height = focusRect.Height + 2f * (outlineOffset + outlineWidth / 2f);
+        using var pen = CreateStrokePaint(Color.FromArgb(255, 77, 144, 254), outlineWidth);
         g.DrawRectangle(pen, x, y, width, height);
     }
 
@@ -2881,6 +2952,7 @@ public class Renderer
 
         var linkAnchor = FindAncestorElement(elemForStyle, "a");
         bool isLink = linkAnchor?.HasAttr("href") == true;
+        bool linkHasAuthorColor = linkAnchor?.Style?.OwnColor == true;
 
         if (isLink)
         {
@@ -2911,9 +2983,8 @@ public class Renderer
                 // BODY ALINK, however, means the pressed/active link color —
                 // it is NOT a general pointer-hover color.
                 Color docLink = StyleResolver.GetLinkColor(ownerDoc);
-                bool authorStyled = linkAnchor!.Style?.OwnColor == true;
 
-                if (!authorStyled)
+                if (!linkHasAuthorColor)
                 {
                     if (active)
                         textColor = StyleResolver.GetALinkColor(ownerDoc);
@@ -2928,7 +2999,9 @@ public class Renderer
 
         var fontColorElem = FindAncestorElement(elemForStyle, "font");
         if (fontColorElem?.GetAttr("color") is { } fcAttr &&
-            (!isLink || ReferenceEquals(fontColorElem, linkAnchor)))
+            (!isLink ||
+             (!linkHasAuthorColor && linkAnchor != null &&
+              IsSameOrAncestor(linkAnchor, fontColorElem))))
         {
             Color fc = ParseHtmlColor(fcAttr);
             if (fc != Color.Empty) textColor = fc;
@@ -2998,20 +3071,26 @@ public class Renderer
             float lineRight = contentRect.X + Math.Max(box.Width, 0f);
             if (!float.IsFinite(lineRight)) return;
             var decoP = StrokePaintFor(textColor);
+            float deviceScale = MathF.Abs(g.Canvas.TotalMatrix.ScaleX);
+            if (!float.IsFinite(deviceScale) || deviceScale < 0.01f)
+                deviceScale = 1f;
+            float overlap = 1f / deviceScale;
+            float lineLeft = contentRect.X - overlap;
+            lineRight += overlap;
 
             if (deco.HasFlag(TextDecoration.Underline))
             {
                 float uy = textY + font.GetHeight() - 1;
-                g.DrawLine(decoP, contentRect.X, uy, lineRight, uy);
+                g.DrawLine(decoP, lineLeft, uy, lineRight, uy);
             }
             if (deco.HasFlag(TextDecoration.LineThrough))
             {
                 float sy = textY + font.GetHeight() / 2f;
-                g.DrawLine(decoP, contentRect.X, sy, lineRight, sy);
+                g.DrawLine(decoP, lineLeft, sy, lineRight, sy);
             }
             if (deco.HasFlag(TextDecoration.Overline))
             {
-                g.DrawLine(decoP, contentRect.X, textY,
+                g.DrawLine(decoP, lineLeft, textY,
                     lineRight, textY);
             }
         }
@@ -4538,7 +4617,8 @@ public class Renderer
                     ListStyleType.DecimalLeadingZero or ListStyleType.Armenian or
                     ListStyleType.Georgian or ListStyleType.Hebrew or
                     ListStyleType.Hiragana or ListStyleType.Katakana or
-                    ListStyleType.HiraganaIroha or ListStyleType.KatakanaIroha => "number",
+                    ListStyleType.HiraganaIroha or ListStyleType.KatakanaIroha or
+                    ListStyleType.CjkIdeographic => "number",
                     _ => (type ?? "").ToLowerInvariant()
                 };
             }
@@ -4620,6 +4700,7 @@ public class Renderer
             ListStyleType.Katakana => MarkerSequence(index, "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン"),
             ListStyleType.HiraganaIroha => MarkerSequence(index, "いろはにほへとちりぬるをわかよたれそつねならむうゐのおくやまけふこえてあさきゆめみしゑひもせす"),
             ListStyleType.KatakanaIroha => MarkerSequence(index, "イロハニホヘトチリヌルヲワカヨタレソツネナラムウヰノオクヤマケフコエテアサキユメミシヱヒモセス"),
+            ListStyleType.CjkIdeographic => MarkerCjkIdeographic(index),
             _ => index.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
     }
@@ -4627,6 +4708,43 @@ public class Renderer
     private static string MarkerSequence(int index, string sequence) =>
         index > 0 && index <= sequence.Length ? sequence[index - 1].ToString() :
             index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private static string MarkerCjkIdeographic(int index)
+    {
+        if (index == 0)
+            return "〇";
+        if (index < 0 || index > 9999)
+            return index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        string[] digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+        string[] units = ["", "十", "百", "千"];
+        int[] places = [1000, 100, 10, 1];
+        string result = "";
+        bool pendingZero = false;
+
+        for (int place = 3; place >= 0; place--)
+        {
+            int digit = index / places[place];
+            index %= places[place];
+            if (digit == 0)
+            {
+                if (result.Length > 0 && index > 0)
+                    pendingZero = true;
+                continue;
+            }
+
+            if (pendingZero)
+            {
+                result += digits[0];
+                pendingZero = false;
+            }
+            if (!(place == 1 && digit == 1 && result.Length == 0))
+                result += digits[digit];
+            result += units[place];
+        }
+
+        return result;
+    }
 
     private static string MarkerAlphabeticNumber(int index, string[] ones, string[] tens,
         string[] hundreds, string[] thousands)

@@ -126,6 +126,21 @@ public record ParsedUrl(string Scheme, string Host, int Port, string Path, strin
             }
         }
 
+        int separatorEnd = url.IndexOf("://", StringComparison.Ordinal) + 3;
+        if (separatorEnd >= 3 &&
+            (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+             url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+        {
+            int hostStart = separatorEnd;
+            while (hostStart < url.Length && url[hostStart] == '/')
+                hostStart++;
+
+            // Browsers treat extra slashes between an HTTP(S) scheme and
+            // its host as redundant (for example, http:///example.test).
+            if (hostStart > separatorEnd && hostStart < url.Length)
+                url = url[..separatorEnd] + url[hostStart..];
+        }
+
         if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || uri == null)
             throw new ArgumentException($"Invalid URL format: {raw}");
 

@@ -10,6 +10,17 @@ public record CssDeclaration(string Property, string Value, bool Important);
 public record CssRule(IReadOnlyList<CssSelector> Selectors,
                IReadOnlyList<CssDeclaration> Declarations);
 
+public record CssFontFaceRule(IReadOnlyDictionary<string, string> Descriptors);
+
+public record CssPageRule(
+    string? Name, string? PseudoClass, IReadOnlyList<CssDeclaration> Declarations);
+
+public record CssStylesheet(
+    IReadOnlyList<CssRule> Rules,
+    IReadOnlyList<CssImportRule> ImportRules,
+    IReadOnlyList<CssFontFaceRule> FontFaceRules,
+    IReadOnlyList<CssPageRule> PageRules);
+
 /// <summary>
 /// CSS2 @import record.  Media is the comma-separated media descriptor
 /// ("@import url(a.css) screen, print;"); null/empty means the sheet
@@ -33,12 +44,21 @@ public record CssImportRule(string Url, IReadOnlyList<string>? Media = null)
 }
 
 /// <summary>
-/// CSS1/CSS2 parser.  Produces one CssRule per selector, with shorthands expanded
-/// into individual (property, value) declarations.  Unknown properties and
-/// malformed values are skipped without affecting the rest of the rule.
+/// CSS1/CSS2 parser. Selector lists remain grouped in each rule, with
+/// shorthands expanded into individual declarations where applicable.
+/// Unknown properties and malformed values do not affect the rest of a rule.
 /// </summary>
 public static class CssParser
 {
+    private static readonly HashSet<string> FontFaceDescriptors =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "font-family", "font-style", "font-variant", "font-weight",
+            "font-stretch", "font-size", "unicode-range", "units-per-em",
+            "src", "panose-1", "stemv", "stemh", "slope", "cap-height",
+            "x-height", "ascent", "descent", "widths", "bbox", "definition-src"
+        };
+
     /// <summary>
     /// Resolves url() references in a stylesheet against that stylesheet's
     /// own URL. Comments and quoted strings are copied unchanged.
@@ -106,8 +126,7 @@ public static class CssParser
                 int closeParen = quoteEnd;
                 while (closeParen < css.Length && char.IsWhiteSpace(css[closeParen]))
                     closeParen++;
-                if (quoteEnd > css.Length || quoteEnd == css.Length ||
-                    css[quoteEnd - 1] != quote ||
+                if (quoteEnd == css.Length || css[quoteEnd - 1] != quote ||
                     closeParen >= css.Length || css[closeParen] != ')')
                 {
                     output.Append(css[pos++]);
@@ -178,12 +197,23 @@ public static class CssParser
     }
 
     public static (List<CssRule> Rules, List<CssImportRule> ImportRules) Parse(
-        string css, string mediaType = "screen")
+        string css, string mediaType = "screen", float viewportWidth = 800f,
+        float viewportHeight = 600f)
+    {
+        var stylesheet = ParseStylesheet(css, mediaType, viewportWidth, viewportHeight);
+        return (stylesheet.Rules.ToList(), stylesheet.ImportRules.ToList());
+    }
+
+    public static CssStylesheet ParseStylesheet(
+        string css, string mediaType = "screen", float viewportWidth = 800f,
+        float viewportHeight = 600f)
     {
         var rules = new List<CssRule>();
         var importRules = new List<CssImportRule>();
+        var fontFaceRules = new List<CssFontFaceRule>();
+        var pageRules = new List<CssPageRule>();
         if (string.IsNullOrEmpty(css))
-            return (rules, importRules);
+            return new CssStylesheet(rules, importRules, fontFaceRules, pageRules);
 
         css = RemoveComments(css);
 
@@ -198,7 +228,8 @@ public static class CssParser
             if (css[pos] == '@')
             {
                 importsAllowed = HandleAtRule(
-                    css, ref pos, rules, importRules, mediaType, importsAllowed);
+                    css, ref pos, rules, importRules, fontFaceRules, pageRules, mediaType,
+                    viewportWidth, viewportHeight, importsAllowed);
                 continue;
             }
 
@@ -223,14 +254,13 @@ public static class CssParser
 
             importsAllowed = false;
             var declarations = ParseDeclarationBlock(css, ref pos);
-            // Declarations may be empty (harmless); still register the rule so
-            // the selector count matches author expectations.
+            // Keep the full selector list together so cascade specificity is
+            // evaluated against every matching selector in the rule.
 
-            foreach (var selector in selectors)
-                rules.Add(new CssRule(new[] { selector }, declarations));
+            rules.Add(new CssRule(selectors, declarations));
         }
 
-        return (rules, importRules);
+        return new CssStylesheet(rules, importRules, fontFaceRules, pageRules);
     }
 
     /// <summary>Parse an inline STYLE="…" attribute value.</summary>
@@ -276,7 +306,7 @@ public static class CssParser
                     }
                     pos++;
                 }
-                // Unterminated comment: rest of the sheet is comment (rare).
+                sb.Append(' ');
             }
             else if (pos + 3 < css.Length &&
                      css[pos] == '<' && css[pos + 1] == '!' &&
@@ -309,8 +339,10 @@ public static class CssParser
     // ─────────────────────────────────────────────────────────────────────
 
     private static bool HandleAtRule(string css, ref int pos,
-        List<CssRule> rules, List<CssImportRule> importRules, string mediaType,
-        bool importsAllowed)
+        List<CssRule> rules, List<CssImportRule> importRules,
+        List<CssFontFaceRule> fontFaceRules, List<CssPageRule> pageRules,
+        string mediaType,
+        float viewportWidth, float viewportHeight, bool importsAllowed)
     {
         pos++; // skip '@'
 
@@ -346,55 +378,220 @@ public static class CssParser
 
             case "media":
                 {
-                    // @media screen, all { … } — apply if any positive media
-                    // query names this renderer; explicit `not` negates it.
                     SkipWhitespace(css, ref pos);
-                    string media = ReadUntil(css, ref pos, '{').Trim().ToLowerInvariant();
-                    bool apply = media.Split(',').Any(part =>
-                    {
-                        var tokens = part.Trim().Split(
-                            new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                        bool negate = tokens.Length > 0 &&
-                            tokens[0].Equals("not", StringComparison.OrdinalIgnoreCase);
-                        int mediaIndex = tokens.Length > 0 &&
-                            tokens[0].Equals("not", StringComparison.OrdinalIgnoreCase) ? 1 :
-                            tokens.Length > 0 &&
-                            tokens[0].Equals("only", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
-                        string token = tokens.Length > mediaIndex ? tokens[mediaIndex] : "";
-                        bool matches = token.Equals("all", StringComparison.OrdinalIgnoreCase) ||
-                            token.Equals(mediaType, StringComparison.OrdinalIgnoreCase);
-                        return negate ? !matches : matches;
-                    });
+                    string media = ReadUntil(css, ref pos, '{');
+                    bool apply = MediaQueryListApplies(
+                        media, mediaType, viewportWidth, viewportHeight);
 
                     if (pos < css.Length && css[pos] == '{')
                     {
                         pos++;
                         int braceDepth = 1;
                         var mediaCss = new StringBuilder();
+                        char quote = '\0';
+                        bool escaped = false;
                         while (pos < css.Length && braceDepth > 0)
                         {
-                            if (css[pos] == '{') braceDepth++;
-                            else if (css[pos] == '}') braceDepth--;
+                            char current = css[pos];
+                            if (escaped)
+                                escaped = false;
+                            else if (current == '\\')
+                                escaped = true;
+                            else if (quote != '\0')
+                            {
+                                if (current == quote)
+                                    quote = '\0';
+                            }
+                            else if (current is '\'' or '"')
+                                quote = current;
+                            else if (current == '{')
+                                braceDepth++;
+                            else if (current == '}')
+                                braceDepth--;
+
                             if (braceDepth > 0)
-                                mediaCss.Append(css[pos]);
+                                mediaCss.Append(current);
                             pos++;
                         }
 
                         if (apply)
                         {
-                            var (innerRules, _) = Parse(mediaCss.ToString(), mediaType);
-                            rules.AddRange(innerRules);
+                            var nested = ParseStylesheet(
+                                mediaCss.ToString(), mediaType, viewportWidth, viewportHeight);
+                            rules.AddRange(nested.Rules);
+                            fontFaceRules.AddRange(nested.FontFaceRules);
+                            pageRules.AddRange(nested.PageRules);
                         }
                     }
                     return false;
                 }
 
+            case "font-face":
+                {
+                    SkipWhitespace(css, ref pos);
+                    if (pos >= css.Length || css[pos] != '{')
+                    {
+                        SkipToMatchingBrace(css, ref pos);
+                        return false;
+                    }
+
+                    var declarations = ParseDeclarationBlock(
+                        css, ref pos, expandShorthands: false);
+                    var descriptors = new Dictionary<string, string>(
+                        StringComparer.OrdinalIgnoreCase);
+                    foreach (var declaration in declarations)
+                    {
+                        if (!declaration.Important &&
+                            FontFaceDescriptors.Contains(declaration.Property))
+                            descriptors[declaration.Property] = declaration.Value;
+                    }
+                    fontFaceRules.Add(new CssFontFaceRule(descriptors));
+                    return false;
+                }
+
+            case "page":
+                {
+                    string prelude = ReadUntil(css, ref pos, '{').Trim();
+                    if (pos >= css.Length || css[pos] != '{')
+                    {
+                        SkipToMatchingBrace(css, ref pos);
+                        return false;
+                    }
+
+                    var declarations = ParseDeclarationBlock(css, ref pos)
+                        .Where(IsValidPageDeclaration)
+                        .ToArray();
+                    if (TryParsePageSelector(prelude, out string? pageName,
+                            out string? pseudoClass))
+                        pageRules.Add(new CssPageRule(pageName, pseudoClass, declarations));
+                    return false;
+                }
+
             default:
-                // Unknown @rule (@font-face, @page, …) — skip its block if
-                // it has one.
+                // Unknown @-rules are ignored, but their blocks must be
+                // consumed so the following stylesheet rules remain parseable.
                 SkipToMatchingBrace(css, ref pos);
                 return false;
         }
+    }
+
+    private static bool TryParsePageSelector(
+        string prelude, out string? name, out string? pseudoClass)
+    {
+        name = null;
+        pseudoClass = null;
+        int colon = -1;
+        bool escaped = false;
+        for (int i = 0; i < prelude.Length; i++)
+        {
+            if (escaped)
+            {
+                escaped = false;
+                continue;
+            }
+            if (prelude[i] == '\\')
+                escaped = true;
+            else if (prelude[i] == ':')
+            {
+                colon = i;
+                break;
+            }
+        }
+
+        string nameToken = (colon < 0 ? prelude : prelude[..colon]).Trim();
+        string pseudoToken = colon < 0 ? string.Empty : prelude[(colon + 1)..].Trim();
+        if (nameToken.Length > 0)
+        {
+            var parsedName = CssSelector.ParseSelector(nameToken);
+            if (parsedName.Count != 1 || parsedName[0].Parts.Count != 1 ||
+                parsedName[0].Parts[0].Kind != PartType.Type)
+                return false;
+            name = nameToken;
+        }
+
+        if (pseudoToken.Length > 0)
+        {
+            pseudoToken = pseudoToken.ToLowerInvariant();
+            if (pseudoToken.Contains(':') ||
+                pseudoToken is not ("left" or "right" or "first"))
+                return false;
+            pseudoClass = pseudoToken;
+        }
+        else if (colon >= 0)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool IsValidPageDeclaration(CssDeclaration declaration)
+    {
+        string value = declaration.Value.Trim();
+        var parts = SplitTopLevel(value);
+        switch (declaration.Property.ToLowerInvariant())
+        {
+            case "size":
+                if (parts.Count == 1 &&
+                    parts[0].ToLowerInvariant() is "auto" or "portrait" or "landscape")
+                    return true;
+                return parts.Count is 1 or 2 && parts.All(IsPositivePageLength);
+
+            case "marks":
+                if (parts.Count == 1 && parts[0].Equals(
+                        "none", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return parts.Count is 1 or 2 &&
+                    parts.All(part => part.Equals("crop", StringComparison.OrdinalIgnoreCase) ||
+                                      part.Equals("cross", StringComparison.OrdinalIgnoreCase)) &&
+                    parts.Select(part => part.ToLowerInvariant()).Distinct().Count() == parts.Count;
+
+            case "page":
+                return value.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+                       IsCssIdentifier(value);
+
+            case "page-break-before":
+            case "page-break-after":
+                return value.ToLowerInvariant() is
+                    "auto" or "always" or "avoid" or "left" or "right";
+
+            case "page-break-inside":
+                return value.ToLowerInvariant() is "auto" or "avoid";
+
+            case "orphans":
+            case "widows":
+                return int.TryParse(value, System.Globalization.NumberStyles.None,
+                           System.Globalization.CultureInfo.InvariantCulture, out int count) &&
+                       count > 0;
+
+            default:
+                return true;
+        }
+    }
+
+    private static bool IsPositivePageLength(string value)
+    {
+        string token = value.Trim().ToLowerInvariant();
+        if (token == "0")
+            return false;
+        foreach (string unit in new[] { "px", "pt", "pc", "in", "cm", "mm", "em", "ex" })
+        {
+            if (!token.EndsWith(unit, StringComparison.Ordinal))
+                continue;
+            return double.TryParse(token[..^unit.Length],
+                       System.Globalization.NumberStyles.Float,
+                       System.Globalization.CultureInfo.InvariantCulture,
+                       out double length) &&
+                   double.IsFinite(length) && length > 0;
+        }
+        return false;
+    }
+
+    internal static bool IsCssIdentifier(string value)
+    {
+        var parsed = CssSelector.ParseSelector(value);
+        return parsed.Count == 1 && parsed[0].Parts.Count == 1 &&
+               parsed[0].Parts[0].Kind == PartType.Type;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -403,167 +600,61 @@ public static class CssParser
 
     private static List<CssSelector>? ParseSelectorList(string css, ref int pos)
     {
-        var selectors = new List<CssSelector>();
-        var parts = new List<SelectorPart>();
-        bool inSelector = true;
+        int start = pos;
+        int bracketDepth = 0;
+        int parenthesisDepth = 0;
+        char quote = '\0';
+        bool escaped = false;
 
-        while (pos < css.Length && inSelector)
+        while (pos < css.Length)
         {
-            bool hadWhitespace = false;
-            while (pos < css.Length && char.IsWhiteSpace(css[pos]))
+            char current = css[pos];
+            if (escaped)
+                escaped = false;
+            else if (current == '\\')
+                escaped = true;
+            else if (quote != '\0')
             {
-                hadWhitespace = true;
-                pos++;
+                if (current == quote)
+                    quote = '\0';
             }
-            if (pos >= css.Length) break;
-
-            char c = css[pos];
-
-            if (hadWhitespace && parts.Count > 0 &&
-                c is not ('{' or ',' or '>' or '+' or '~') &&
-                parts[^1].Kind is not (PartType.Descendant or PartType.Child or
-                    PartType.AdjacentSibling or PartType.GeneralSibling))
-            {
-                parts.Add(new SelectorPart(PartType.Descendant, null));
-            }
-
-            if (c == '{')
-            {
-                if (parts.Count > 0)
-                    selectors.Add(new CssSelector(parts));
-                // Leave pos ON the '{' — ParseDeclarationBlock consumes it.
-                inSelector = false;
-            }
-            else if (c == ',')
-            {
-                if (parts.Count > 0)
-                {
-                    selectors.Add(new CssSelector(parts));
-                    parts = new List<SelectorPart>();
-                }
-                pos++;
-            }
-            else
-            {
-                var part = ParseSelectorPart(css, ref pos);
-                if (part != null)
-                    parts.Add(part);
-            }
+            else if (current is '\'' or '"')
+                quote = current;
+            else if (current == '[')
+                bracketDepth++;
+            else if (current == ']' && bracketDepth > 0)
+                bracketDepth--;
+            else if (bracketDepth == 0 && current == '(')
+                parenthesisDepth++;
+            else if (bracketDepth == 0 && current == ')' && parenthesisDepth > 0)
+                parenthesisDepth--;
+            else if (current == '{' && bracketDepth == 0 && parenthesisDepth == 0)
+                break;
+            pos++;
         }
 
+        var parsed = CssSelector.ParseSelector(css[start..pos]);
+        var selectors = parsed
+            .Where(selector => IsValidPseudoElementPlacement(selector.Parts))
+            .ToList();
         return selectors.Count > 0 ? selectors : null;
     }
 
-    private static SelectorPart? ParseSelectorPart(string css, ref int pos)
+    private static bool IsValidPseudoElementPlacement(
+        IReadOnlyList<SelectorPart> parts)
     {
-        if (pos >= css.Length) return null;
-
-        char c = css[pos];
-
-        switch (c)
+        int pseudoElementIndex = -1;
+        for (int i = 0; i < parts.Count; i++)
         {
-            case '*':
-                pos++;
-                return new SelectorPart(PartType.Universal, null);
+            if (parts[i].Kind != PartType.PseudoElement)
+                continue;
 
-            case '#':
-                {
-                    pos++;
-                    var sb = new StringBuilder();
-                    while (pos < css.Length && !char.IsWhiteSpace(css[pos]) &&
-                           css[pos] is not ('{' or ',' or '.' or '#' or ':' or '>' or '['))
-                    {
-                        sb.Append(css[pos]);
-                        pos++;
-                    }
-                    return new SelectorPart(PartType.Id, sb.ToString());
-                }
-
-            case '.':
-                {
-                    pos++;
-                    var sb = new StringBuilder();
-                    while (pos < css.Length && !char.IsWhiteSpace(css[pos]) &&
-                           css[pos] is not ('{' or ',' or '.' or '#' or ':' or '>' or '['))
-                    {
-                        sb.Append(css[pos]);
-                        pos++;
-                    }
-                    return new SelectorPart(PartType.Class, sb.ToString());
-                }
-
-            case ':':
-                {
-                    pos++;
-                    bool isElement = false;
-                    if (pos < css.Length && css[pos] == ':')
-                    {
-                        pos++;
-                        isElement = true;
-                    }
-                    var sb = new StringBuilder();
-                    while (pos < css.Length && !char.IsWhiteSpace(css[pos]) &&
-                           css[pos] is not ('{' or ',' or '.' or '#' or ':' or '>' or '['))
-                    {
-                        sb.Append(char.ToLowerInvariant(css[pos]));
-                        pos++;
-                    }
-                    string name = sb.ToString();
-                    // CSS1/CSS2 spell pseudo-elements with one colon
-                    // (:first-line, :before, :after…).  Accept the later
-                    // double-colon spelling too, and classify them correctly
-                    // so their declarations reach the pseudo routing in
-                    // StyleResolver — :before used to fall through as a
-                    // pseudo-CLASS, which never matches anything.
-                    bool css1PseudoElement = name is "first-line" or "first-letter"
-                        or "before" or "after";
-                    return isElement || css1PseudoElement
-                        ? new SelectorPart(PartType.PseudoElement, name)
-                        : new SelectorPart(PartType.PseudoClass, name);
-                }
-
-            case '>':
-                pos++;
-                return new SelectorPart(PartType.Child, null);
-
-            case '+':
-                pos++;
-                return new SelectorPart(PartType.AdjacentSibling, null);
-
-            case '~':
-                pos++;
-                return new SelectorPart(PartType.GeneralSibling, null);
-
-            case '[':
-                {
-                    pos++;
-                    var sb = new StringBuilder();
-                    while (pos < css.Length && css[pos] != ']')
-                    {
-                        sb.Append(css[pos]);
-                        pos++;
-                    }
-                    if (pos < css.Length) pos++; // ']'
-                    return new SelectorPart(PartType.Attribute, sb.ToString().Trim());
-                }
-
-            default:
-                {
-                    if (!char.IsLetter(c))
-                    {
-                        pos++;
-                        return null;
-                    }
-                    var sb = new StringBuilder();
-                    while (pos < css.Length && !char.IsWhiteSpace(css[pos]) &&
-                           css[pos] is not ('{' or ',' or '.' or '#' or ':' or '>' or '['))
-                    {
-                        sb.Append(char.ToLowerInvariant(css[pos]));
-                        pos++;
-                    }
-                    return new SelectorPart(PartType.Type, sb.ToString());
-                }
+            if (pseudoElementIndex >= 0)
+                return false;
+            pseudoElementIndex = i;
         }
+
+        return pseudoElementIndex < 0 || pseudoElementIndex == parts.Count - 1;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -578,7 +669,7 @@ public static class CssParser
     {
         if (string.IsNullOrWhiteSpace(descriptor))
             return null;
-        var parts = descriptor.Split(',', StringSplitOptions.RemoveEmptyEntries)
+        var parts = SplitByTopLevelComma(descriptor)
             .Select(p => p.Trim().Trim(';', '}').Trim())
             .Where(p => p.Length > 0)
             .Select(p => p.ToLowerInvariant())
@@ -586,15 +677,118 @@ public static class CssParser
         return parts.Count > 0 ? parts : null;
     }
 
-    private static List<CssDeclaration> ParseDeclarationBlock(string css, ref int pos)
+    internal static bool MediaQueryListApplies(
+        string mediaList, string mediaType, float viewportWidth, float viewportHeight) =>
+        SplitByTopLevelComma(mediaList).Any(query =>
+            MediaQueryApplies(query, mediaType, viewportWidth, viewportHeight));
+
+    private static bool MediaQueryApplies(
+        string query, string mediaType, float viewportWidth, float viewportHeight)
+    {
+        var tokens = SplitTopLevel(query.Trim());
+        if (tokens.Count == 0)
+            return true;
+
+        bool negate = tokens[0].Equals("not", StringComparison.OrdinalIgnoreCase);
+        int index = negate || tokens[0].Equals("only", StringComparison.OrdinalIgnoreCase)
+            ? 1 : 0;
+        bool hasMediaType = index < tokens.Count && !tokens[index].StartsWith('(');
+        string type = hasMediaType ? tokens[index++].ToLowerInvariant() : "all";
+        bool applies = type is "all" || type.Equals(mediaType, StringComparison.OrdinalIgnoreCase);
+
+        while (applies && index < tokens.Count)
+        {
+            if (!tokens[index].Equals("and", StringComparison.OrdinalIgnoreCase) ||
+                ++index >= tokens.Count ||
+                !TryEvaluateMediaFeature(tokens[index++], viewportWidth, viewportHeight))
+            {
+                applies = false;
+                break;
+            }
+        }
+
+        return negate ? !applies : applies;
+    }
+
+    private static bool TryEvaluateMediaFeature(
+        string token, float viewportWidth, float viewportHeight)
+    {
+        string feature = token.Trim();
+        if (feature.Length < 3 || feature[0] != '(' || feature[^1] != ')')
+            return false;
+        feature = feature[1..^1].Trim();
+        int colon = feature.IndexOf(':');
+        if (colon < 0)
+            return feature.Equals("color", StringComparison.OrdinalIgnoreCase);
+
+        string name = feature[..colon].Trim().ToLowerInvariant();
+        string value = feature[(colon + 1)..].Trim();
+        float? dimension = name.EndsWith("-width", StringComparison.Ordinal)
+            ? viewportWidth
+            : name.EndsWith("-height", StringComparison.Ordinal) ? viewportHeight : null;
+        if (dimension == null)
+            return false;
+
+        float expected = ComputedStyle.ParseLength(
+            value, 16f, viewportWidth, float.NaN);
+        if (!float.IsFinite(expected))
+            return false;
+
+        return name switch
+        {
+            "width" or "height" => Math.Abs(dimension.Value - expected) < 0.01f,
+            "min-width" or "min-height" => dimension.Value >= expected,
+            "max-width" or "max-height" => dimension.Value <= expected,
+            _ => false
+        };
+    }
+
+    private static List<string> SplitByTopLevelComma(string value)
+    {
+        var result = new List<string>();
+        int start = 0;
+        int depth = 0;
+        char quote = '\0';
+        bool escaped = false;
+        for (int i = 0; i <= value.Length; i++)
+        {
+            char current = i < value.Length ? value[i] : ',';
+            if (escaped)
+                escaped = false;
+            else if (current == '\\')
+                escaped = true;
+            else if (quote != '\0')
+            {
+                if (current == quote)
+                    quote = '\0';
+            }
+            else if (current is '\'' or '"')
+                quote = current;
+            else if (current == '(' || current == '[')
+                depth++;
+            else if ((current == ')' || current == ']') && depth > 0)
+                depth--;
+            else if (current == ',' && depth == 0)
+            {
+                result.Add(value[start..i]);
+                start = i + 1;
+            }
+        }
+        return result;
+    }
+
+    private static List<CssDeclaration> ParseDeclarationBlock(
+        string css, ref int pos, bool expandShorthands = true)
     {
         var declarations = new List<CssDeclaration>();
-        ParseDeclarations(css, ref pos, declarations, requireBraces: true);
+        ParseDeclarations(css, ref pos, declarations, requireBraces: true,
+            expandShorthands: expandShorthands);
         return declarations;
     }
 
     private static void ParseDeclarations(string css, ref int pos,
-        List<CssDeclaration> declarations, bool requireBraces)
+        List<CssDeclaration> declarations, bool requireBraces,
+        bool expandShorthands = true)
     {
         if (requireBraces)
         {
@@ -703,8 +897,15 @@ public static class CssParser
 
             // Shorthand expansion → individual declarations.  Unknown
             // properties pass through unexpanded; ComputedStyle ignores them.
-            foreach (var (prop, val) in ExpandShorthand(property, value))
-                declarations.Add(new CssDeclaration(prop, val, important));
+            if (expandShorthands)
+            {
+                foreach (var (prop, val) in ExpandShorthand(property, value))
+                    declarations.Add(new CssDeclaration(prop, val, important));
+            }
+            else
+            {
+                declarations.Add(new CssDeclaration(property, value, important));
+            }
         }
     }
 
@@ -742,33 +943,12 @@ public static class CssParser
 
             case "border":
                 {
-                    // border: [width] [style] [color] — any order, each optional.
-                    // Expands to ALL FOUR sides — the old expansion produced
-                    // only border-top-*, so `border: 1px solid red` in a
-                    // stylesheet or STYLE= attribute painted the top edge only.
-                    string width = "", style = "", color = "";
-                    foreach (var part in SplitTopLevel(value))
-                    {
-                        var lower = part.ToLowerInvariant();
-                        if (lower is "none" or "hidden" or "dotted" or "dashed" or "solid" or
-                                "double" or "groove" or "ridge" or "inset" or "outset")
-                            style = part;
-                        else if (lower is "thin" or "medium" or "thick" || IsLengthToken(lower))
-                            width = part;
-                        else
-                            color = part;
-                    }
+                    if (!TryParseBorderComponents(value,
+                        out string width, out string style, out string color))
+                        return Array.Empty<(string, string)>();
 
-                    var result = new List<(string, string)>();
-                    foreach (var side in new[] { "top", "right", "bottom", "left" })
-                    {
-                        if (width.Length > 0)
-                            result.Add(($"border-{side}-width", width));
-                        result.Add(($"border-{side}-style", style.Length > 0 ? style : "none"));
-                        if (color.Length > 0)
-                            result.Add(($"border-{side}-color", color));
-                    }
-                    return result;
+                    return ExpandBorderSides(
+                        new[] { "top", "right", "bottom", "left" }, width, style, color);
                 }
 
             // Per-side border shorthands (CSS1 core): border-bottom: 2px
@@ -783,26 +963,11 @@ public static class CssParser
             case "border-left":
                 {
                     string side = property["border-".Length..];
-                    string width = "", style = "", color = "";
-                    foreach (var part in SplitTopLevel(value))
-                    {
-                        var lower = part.ToLowerInvariant();
-                        if (lower is "none" or "hidden" or "dotted" or "dashed" or "solid" or
-                                "double" or "groove" or "ridge" or "inset" or "outset")
-                            style = part;
-                        else if (lower is "thin" or "medium" or "thick" || IsLengthToken(lower))
-                            width = part;
-                        else
-                            color = part;
-                    }
+                    if (!TryParseBorderComponents(value,
+                        out string width, out string style, out string color))
+                        return Array.Empty<(string, string)>();
 
-                    var result = new List<(string, string)>();
-                    if (width.Length > 0)
-                        result.Add(($"border-{side}-width", width));
-                    result.Add(($"border-{side}-style", style.Length > 0 ? style : "none"));
-                    if (color.Length > 0)
-                        result.Add(($"border-{side}-color", color));
-                    return result;
+                    return ExpandBorderSides(new[] { side }, width, style, color);
                 }
 
             case "font":
@@ -810,20 +975,40 @@ public static class CssParser
 
             case "list-style":
                 {
-                    var result = new List<(string, string)>();
+                    string type = "disc";
+                    string position = "outside";
+                    string image = "none";
+                    bool hasType = false;
                     foreach (var part in SplitTopLevel(value))
                     {
                         var lower = part.ToLowerInvariant();
-                        if (lower is "disc" or "circle" or "square" or "decimal" or
-                                "lower-alpha" or "upper-alpha" or "lower-greek" or
-                                "lower-roman" or "upper-roman" or "none")
-                            result.Add(("list-style-type", part));
+                        if (IsListStyleType(lower))
+                        {
+                            type = part;
+                            hasType = true;
+                        }
                         else if (lower is "inside" or "outside")
-                            result.Add(("list-style-position", part));
-                        else if (lower.StartsWith("url(") || lower == "none")
-                            result.Add(("list-style-image", part));
+                            position = part;
+                        else if (lower.StartsWith("url("))
+                            image = part;
+                        else if (lower == "none")
+                        {
+                            if (!hasType)
+                            {
+                                type = "none";
+                                hasType = true;
+                            }
+                            image = "none";
+                        }
+                        else
+                            return Array.Empty<(string, string)>();
                     }
-                    return result;
+                    return new[]
+                    {
+                        ("list-style-type", type),
+                        ("list-style-position", position),
+                        ("list-style-image", image)
+                    };
                 }
 
             default:
@@ -839,43 +1024,51 @@ public static class CssParser
         if (parts.Count is < 1 or > 4)
             return false;
 
-        return parts.All(part =>
+        return parts.All(IsValidBorderWidth);
+    }
+
+    private static bool IsValidBorderWidth(string value)
+    {
+        string token = value.Trim().ToLowerInvariant();
+        if (token is "thin" or "medium" or "thick")
+            return true;
+
+        string number = token;
+        bool hasUnit = false;
+        foreach (string unit in new[] { "px", "pt", "pc", "in", "cm", "mm", "em", "ex" })
         {
-            string token = part.Trim().ToLowerInvariant();
-            if (token is "thin" or "medium" or "thick")
-                return true;
+            if (!token.EndsWith(unit, StringComparison.Ordinal))
+                continue;
+            number = token[..^unit.Length];
+            hasUnit = true;
+            break;
+        }
 
-            string number = token;
-            if (token.EndsWith("px") || token.EndsWith("pt") ||
-                token.EndsWith("pc") || token.EndsWith("in") ||
-                token.EndsWith("cm") || token.EndsWith("mm") ||
-                token.EndsWith("em") || token.EndsWith("ex"))
-                number = token[..^2];
-            else if (token != "0")
-                return false;
+        if (!hasUnit && token != "0")
+            return false;
 
-            return double.TryParse(number,
-                       System.Globalization.NumberStyles.Float,
-                       System.Globalization.CultureInfo.InvariantCulture,
-                       out double parsed) &&
-                   double.IsFinite(parsed) && parsed >= 0;
-        });
+        return double.TryParse(number,
+                   System.Globalization.NumberStyles.Float,
+                   System.Globalization.CultureInfo.InvariantCulture,
+                   out double parsed) &&
+               double.IsFinite(parsed) && parsed >= 0;
     }
 
     private static IEnumerable<(string, string)> ExpandBox(string property, string value)
     {
         var parts = SplitTopLevel(value);
+        if (parts.Count is < 1 or > 4 ||
+            parts.Any(part => !IsValidLengthOrPercent(part, property == "margin") ||
+                (property == "padding" && !IsNonNegativeLengthOrPercent(part))))
+            return Array.Empty<(string, string)>();
+
         string[] box = parts.Count switch
         {
             1 => new[] { parts[0], parts[0], parts[0], parts[0] },
             2 => new[] { parts[0], parts[1], parts[0], parts[1] },
             3 => new[] { parts[0], parts[1], parts[2], parts[1] },
-            _ when parts.Count >= 4 => new[] { parts[0], parts[1], parts[2], parts[3] },
-            _ => Array.Empty<string>()
+            _ => new[] { parts[0], parts[1], parts[2], parts[3] }
         };
-
-        if (box.Length == 0)
-            return new[] { (property, value) };
 
         return new[]
         {
@@ -964,6 +1157,9 @@ public static class CssParser
             }
         }
 
+        if (size == null || family == null)
+            return Array.Empty<(string, string)>();
+
         var result = new List<(string, string)>
         {
             ("font-style", fontStyle),
@@ -976,19 +1172,135 @@ public static class CssParser
         return result;
 
         static bool LooksLikeSize(string p) =>
-            p.EndsWith("px") || p.EndsWith("pt") || p.EndsWith("em") || p.EndsWith("%") ||
+            IsFontSizeLength(p) ||
             p is "xx-small" or "x-small" or "small" or "medium"
                    or "large" or "x-large" or "xx-large";
     }
 
     /// <summary>Any token usable as a length: px/pt/em or a bare number.</summary>
-    private static bool IsLengthToken(string s) =>
-        s.EndsWith("px") || s.EndsWith("pt") || s.EndsWith("em") ||
-        (s.Length > 0 && (char.IsDigit(s[0]) || s[0] == '.') && !s.Contains('('));
+    internal static bool IsLengthToken(string s)
+    {
+        string token = s.Trim().ToLowerInvariant();
+        foreach (string unit in new[] { "px", "pt", "pc", "in", "cm", "mm", "em", "ex" })
+            if (token.EndsWith(unit, StringComparison.Ordinal))
+                return IsFiniteNumber(token[..^unit.Length]);
+        return IsFiniteNumber(token);
+    }
 
-    private static bool TryNum(string s) =>
-        double.TryParse(s, System.Globalization.NumberStyles.Float,
-            System.Globalization.NumberStyles.Float.ToString() == "" ? default : System.Globalization.CultureInfo.InvariantCulture, out _);
+    private static bool IsFontSizeLength(string value)
+    {
+        string token = value.ToLowerInvariant();
+        if (token == "0")
+            return true;
+        if (token.EndsWith('%'))
+            return IsFiniteNumber(token[..^1]);
+        foreach (string unit in new[] { "px", "pt", "pc", "in", "cm", "mm", "em", "ex" })
+            if (token.EndsWith(unit, StringComparison.Ordinal))
+                return IsFiniteNumber(token[..^unit.Length]);
+        return false;
+    }
+
+    private static bool IsFiniteNumber(string value) =>
+        double.TryParse(value, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out double parsed) &&
+        double.IsFinite(parsed);
+
+    private static bool IsValidLengthOrPercent(string value, bool allowAuto)
+    {
+        string token = value.Trim().ToLowerInvariant();
+        if (allowAuto && token == "auto")
+            return true;
+        if (token.EndsWith('%'))
+            return IsFiniteNumber(token[..^1]);
+
+        foreach (string unit in new[] { "px", "pt", "pc", "in", "cm", "mm", "em", "ex" })
+            if (token.EndsWith(unit, StringComparison.Ordinal))
+                return IsFiniteNumber(token[..^unit.Length]);
+
+        return token == "0";
+    }
+
+    private static bool IsNonNegativeLengthOrPercent(string value)
+    {
+        string token = value.Trim().ToLowerInvariant();
+        string number = token;
+        if (token.EndsWith('%'))
+            number = token[..^1];
+        else
+        {
+            foreach (string unit in new[] { "px", "pt", "pc", "in", "cm", "mm", "em", "ex" })
+            {
+                if (!token.EndsWith(unit, StringComparison.Ordinal))
+                    continue;
+                number = token[..^unit.Length];
+                break;
+            }
+        }
+
+        return double.TryParse(number,
+                   System.Globalization.NumberStyles.Float,
+                   System.Globalization.CultureInfo.InvariantCulture,
+                   out double parsed) &&
+               double.IsFinite(parsed) && parsed >= 0;
+    }
+
+    internal static bool TryParseBorderComponents(
+        string value, out string width, out string style, out string color)
+    {
+        width = "medium";
+        style = "none";
+        color = "currentColor";
+        bool hasWidth = false, hasStyle = false, hasColor = false;
+
+        foreach (string part in SplitTopLevel(value))
+        {
+            string lower = part.ToLowerInvariant();
+            if (lower is "none" or "hidden" or "dotted" or "dashed" or "solid" or
+                "double" or "groove" or "ridge" or "inset" or "outset")
+            {
+                if (hasStyle) return false;
+                style = part;
+                hasStyle = true;
+            }
+            else if (IsValidBorderWidth(part))
+            {
+                if (hasWidth) return false;
+                width = part;
+                hasWidth = true;
+            }
+            else if (!hasColor && (lower == "currentcolor" ||
+                     ComputedStyle.ParseColor(part, Retro96.Drawing.Color.Empty) !=
+                     Retro96.Drawing.Color.Empty))
+            {
+                color = part;
+                hasColor = true;
+            }
+            else
+                return false;
+        }
+
+        return true;
+    }
+
+    private static IEnumerable<(string, string)> ExpandBorderSides(
+        IEnumerable<string> sides, string width, string style, string color)
+    {
+        var result = new List<(string, string)>();
+        foreach (string side in sides)
+        {
+            result.Add(($"border-{side}-width", width));
+            result.Add(($"border-{side}-style", style));
+            result.Add(($"border-{side}-color", color));
+        }
+        return result;
+    }
+
+    private static bool IsListStyleType(string value) =>
+        value is "disc" or "circle" or "square" or "decimal" or "decimal-leading-zero" or
+            "lower-alpha" or "lower-latin" or "upper-alpha" or "upper-latin" or
+            "lower-greek" or "lower-roman" or "upper-roman" or "armenian" or
+            "georgian" or "hebrew" or "hiragana" or "katakana" or "hiragana-iroha" or
+            "katakana-iroha" or "cjk-ideographic" or "a" or "A" or "i" or "I" or "none";
 
     // ─────────────────────────────────────────────────────────────────────
     // Shared utilities
@@ -1000,10 +1312,37 @@ public static class CssParser
         var parts = new List<string>();
         var sb = new StringBuilder();
         int depth = 0;
+        char quote = '\0';
+        bool escaped = false;
         foreach (char c in value)
         {
-            if (c == '(') depth++;
-            else if (c == ')') depth = Math.Max(0, depth - 1);
+            if (escaped)
+            {
+                sb.Append(c);
+                escaped = false;
+                continue;
+            }
+            if (c == '\\')
+            {
+                sb.Append(c);
+                escaped = true;
+                continue;
+            }
+            if (quote != '\0')
+            {
+                sb.Append(c);
+                if (c == quote)
+                    quote = '\0';
+                continue;
+            }
+            if (c is '\'' or '"')
+            {
+                quote = c;
+                sb.Append(c);
+                continue;
+            }
+            if (c is '(' or '[') depth++;
+            else if (c is ')' or ']' && depth > 0) depth--;
 
             if (depth == 0 && char.IsWhiteSpace(c))
             {
@@ -1032,12 +1371,37 @@ public static class CssParser
             pos += 4;
             SkipWhitespace(css, ref pos);
             var sb = new StringBuilder();
-            while (pos < css.Length && css[pos] != ')')
+            int depth = 1;
+            char quote = '\0';
+            while (pos < css.Length && depth > 0)
             {
-                sb.Append(css[pos]);
+                char current = css[pos];
+                if (current == '\\')
+                {
+                    AppendCssEscape(css, ref pos, sb);
+                    continue;
+                }
+                if (quote != '\0')
+                {
+                    if (current == quote)
+                        quote = '\0';
+                }
+                else if (current is '\'' or '"')
+                    quote = current;
+                else if (current == '(')
+                    depth++;
+                else if (current == ')')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        pos++;
+                        break;
+                    }
+                }
+                sb.Append(current);
                 pos++;
             }
-            if (pos < css.Length) pos++; // ')'
             return sb.ToString().Trim().Trim('\'', '"');
         }
 
@@ -1047,8 +1411,15 @@ public static class CssParser
             char quote = css[pos];
             pos++;
             var sb = new StringBuilder();
-            while (pos < css.Length && css[pos] != quote)
+            while (pos < css.Length)
             {
+                if (css[pos] == '\\')
+                {
+                    AppendCssEscape(css, ref pos, sb);
+                    continue;
+                }
+                else if (css[pos] == quote)
+                    break;
                 sb.Append(css[pos]);
                 pos++;
             }
@@ -1066,26 +1437,128 @@ public static class CssParser
         return bareSb.ToString();
     }
 
+    private static void AppendCssEscape(string css, ref int pos, StringBuilder output)
+    {
+        pos++;
+        if (pos >= css.Length)
+        {
+            output.Append('\uFFFD');
+            return;
+        }
+
+        if (css[pos] is '\r' or '\n' or '\f')
+        {
+            if (css[pos] == '\r' && pos + 1 < css.Length && css[pos + 1] == '\n')
+                pos++;
+            pos++;
+            return;
+        }
+
+        int hexStart = pos;
+        while (pos < css.Length && pos - hexStart < 6 &&
+               Uri.IsHexDigit(css[pos]))
+            pos++;
+
+        if (pos > hexStart)
+        {
+            if (int.TryParse(css.AsSpan(hexStart, pos - hexStart),
+                    System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out int codePoint) &&
+                Rune.IsValid(codePoint) && codePoint != 0)
+            {
+                output.Append(new Rune(codePoint).ToString());
+            }
+            else
+            {
+                output.Append('\uFFFD');
+            }
+
+            if (pos < css.Length && char.IsWhiteSpace(css[pos]))
+            {
+                if (css[pos] == '\r' && pos + 1 < css.Length && css[pos + 1] == '\n')
+                    pos++;
+                pos++;
+            }
+            return;
+        }
+
+        output.Append(css[pos]);
+        pos++;
+    }
+
     private static string ReadUntil(string css, ref int pos, char terminator)
     {
         int start = pos;
-        while (pos < css.Length && css[pos] != terminator) pos++;
+        char quote = '\0';
+        bool escaped = false;
+        int depth = 0;
+        while (pos < css.Length)
+        {
+            char current = css[pos];
+            if (escaped)
+                escaped = false;
+            else if (current == '\\')
+                escaped = true;
+            else if (quote != '\0')
+            {
+                if (current == quote)
+                    quote = '\0';
+            }
+            else if (current is '\'' or '"')
+                quote = current;
+            else if (current == '(' || current == '[')
+                depth++;
+            else if ((current == ')' || current == ']') && depth > 0)
+                depth--;
+            else if (current == terminator && depth == 0)
+                break;
+            pos++;
+        }
         return css[start..pos];
     }
 
     private static void SkipToSemicolon(string css, ref int pos)
     {
-        while (pos < css.Length && css[pos] != ';')
-            pos++;
+        SkipToDelimiter(css, ref pos, ';', '\0');
         if (pos < css.Length) pos++;
     }
 
     private static void SkipToSemicolonOrBrace(string css, ref int pos)
     {
-        while (pos < css.Length && css[pos] != ';' && css[pos] != '}')
-            pos++;
+        SkipToDelimiter(css, ref pos, ';', '}');
         if (pos < css.Length && css[pos] == ';')
             pos++;
+    }
+
+    private static void SkipToDelimiter(
+        string css, ref int pos, char first, char second)
+    {
+        char quote = '\0';
+        bool escaped = false;
+        int depth = 0;
+        while (pos < css.Length)
+        {
+            char current = css[pos];
+            if (escaped)
+                escaped = false;
+            else if (current == '\\')
+                escaped = true;
+            else if (quote != '\0')
+            {
+                if (current == quote)
+                    quote = '\0';
+            }
+            else if (current is '\'' or '"')
+                quote = current;
+            else if (current == '(' || current == '[')
+                depth++;
+            else if ((current == ')' || current == ']') && depth > 0)
+                depth--;
+            else if (depth == 0 && (current == first || current == second))
+                return;
+            pos++;
+        }
     }
 
     /// <summary>
@@ -1114,10 +1587,26 @@ public static class CssParser
 
         pos++; // consume '{'
         int depth = 1;
+        char quote = '\0';
+        bool escaped = false;
         while (pos < css.Length && depth > 0)
         {
-            if (css[pos] == '{') depth++;
-            else if (css[pos] == '}') depth--;
+            char current = css[pos];
+            if (escaped)
+                escaped = false;
+            else if (current == '\\')
+                escaped = true;
+            else if (quote != '\0')
+            {
+                if (current == quote)
+                    quote = '\0';
+            }
+            else if (current is '\'' or '"')
+                quote = current;
+            else if (current == '{')
+                depth++;
+            else if (current == '}')
+                depth--;
             pos++;
         }
     }

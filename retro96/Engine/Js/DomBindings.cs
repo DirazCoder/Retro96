@@ -79,6 +79,7 @@ public sealed class DocumentBindingsState
         public float BorderTopWidth { get; }
         public float BorderBottomWidth { get; }
         public int ZIndex { get; }
+        public bool ZIndexAuto { get; }
         public OverflowValue Overflow { get; }
         public VisibilityValue Visibility { get; }
         public bool HasGeneratedBefore { get; }
@@ -125,6 +126,7 @@ public sealed class DocumentBindingsState
             BorderTopWidth = style.BorderTopWidth;
             BorderBottomWidth = style.BorderBottomWidth;
             ZIndex = style.ZIndex;
+            ZIndexAuto = style.ZIndexAuto;
             Overflow = style.Overflow;
             Visibility = style.Visibility;
             HasGeneratedBefore = style.GeneratedBefore != null;
@@ -455,6 +457,8 @@ public sealed class DocumentBindingsState
     /// set by earlier scripts live on it, and a fresh window each
     /// registration silently discarded them between scripts.</summary>
     public JsObject? WindowObject;
+    public JsObject? TopWindowObject;
+    public JsObject? ParentWindowObject;
 
     public string LastModified = DateTime.Now.ToString("G", CultureInfo.CurrentCulture);
     public string Referrer = "";
@@ -923,8 +927,8 @@ public static class DomBindings
         // Frame-ish self references
         w.Set("window", JsValue.FromObject(w));
         w.Set("self", JsValue.FromObject(w));
-        w.Set("top", JsValue.FromObject(w));
-        w.Set("parent", JsValue.FromObject(w));
+        w.Set("top", JsValue.FromObject(state?.TopWindowObject ?? w));
+        w.Set("parent", JsValue.FromObject(state?.ParentWindowObject ?? w));
 
         // Event handler slots (fired by the shell) — seeded once; a
         // re-registration must keep what a previous script assigned
@@ -1400,6 +1404,7 @@ public static class DomBindings
             foreach (var child in doc.Children.ToList())
                 child.Parent = null;
             doc.Children.Clear();
+            doc.MarkStyleRulesChanged();
             foreach (var child in replacement.Children.ToList())
                 doc.AppendChild(child);
 
@@ -2015,9 +2020,9 @@ public static class DomBindings
         {
             if (name.Equals("text", StringComparison.OrdinalIgnoreCase))
             {
-                string text = _useSelection
+                string text = (_useSelection
                     ? _canvas!.GetDomSelectionText()
-                    : _root?.InnerText ?? "";
+                    : _root?.InnerText) ?? "";
                 return JsValue.From(text);
             }
 
@@ -3878,8 +3883,17 @@ public static class DomBindings
                 case "position": return JsValue.From(style.Position.ToString().ToLowerInvariant());
                 case "float": return JsValue.From(style.Float.ToString().ToLowerInvariant());
                 case "clear": return JsValue.From(style.Clear.ToString().ToLowerInvariant());
-                case "z-index": return JsValue.From(style.ZIndex.ToString(
-                    System.Globalization.CultureInfo.InvariantCulture));
+                case "z-index": return JsValue.From(style.ZIndexAuto
+                    ? "auto"
+                    : style.ZIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                case "page": return JsValue.From(style.Page);
+                case "page-break-before": return JsValue.From(style.PageBreakBefore);
+                case "page-break-after": return JsValue.From(style.PageBreakAfter);
+                case "page-break-inside": return JsValue.From(style.PageBreakInside);
+                case "orphans": return JsValue.From(
+                    style.Orphans.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                case "widows": return JsValue.From(
+                    style.Widows.ToString(System.Globalization.CultureInfo.InvariantCulture));
                 case "font-family": return JsValue.From(string.Join(", ", style.FontFamily));
                 case "font-size": return JsValue.From(Px(style.FontSize));
                 case "font-weight": return JsValue.From(style.FontWeight switch
@@ -3930,7 +3944,8 @@ public static class DomBindings
                 case "border-left-width": return JsValue.From(Px(style.BorderLeftWidth));
                 case "border-top-color": return JsValue.From(Hex(style.BorderTopColor));
                 case "border-left-color": return JsValue.From(Hex(style.BorderLeftColor));
-                case "list-style-type": return JsValue.From(style.ListStyleType.ToString().ToLowerInvariant());
+                case "list-style-type":
+                    return JsValue.From(ComputedStyle.ListStyleTypeCssValue(style.ListStyleType));
             }
             return JsValue.From("");
         }

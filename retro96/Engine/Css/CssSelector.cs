@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using Retro96.Engine.Dom;
 using Retro96.Engine.Network;
 
@@ -61,19 +62,62 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
         if (string.IsNullOrWhiteSpace(selector))
             return selectors;
 
-        foreach (var part in selector.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        int start = 0;
+        int bracketDepth = 0;
+        int parenthesisDepth = 0;
+        char quote = '\0';
+        bool escaped = false;
+        for (int i = 0; i <= selector.Length; i++)
         {
-            var parts = ParseOneSelector(part);
-            if (parts.Count > 0)
-                selectors.Add(new CssSelector(parts));
+            char current = i < selector.Length ? selector[i] : ',';
+            if (escaped)
+            {
+                escaped = false;
+                continue;
+            }
+            if (current == '\\')
+            {
+                escaped = true;
+                continue;
+            }
+            if (quote != '\0')
+            {
+                if (current == quote)
+                    quote = '\0';
+                continue;
+            }
+            if (current is '\'' or '"')
+            {
+                quote = current;
+                continue;
+            }
+            if (current == '[')
+                bracketDepth++;
+            else if (current == ']' && bracketDepth > 0)
+                bracketDepth--;
+            else if (bracketDepth == 0 && current == '(')
+                parenthesisDepth++;
+            else if (bracketDepth == 0 && current == ')' && parenthesisDepth > 0)
+                parenthesisDepth--;
+            else if (current == ',' && bracketDepth == 0 && parenthesisDepth == 0)
+            {
+                var parts = ParseOneSelector(selector[start..i]);
+                if (parts.Count > 0 && !HasInvalidIdentifier(parts))
+                    selectors.Add(new CssSelector(parts));
+                start = i + 1;
+            }
         }
         return selectors;
     }
 
+    private static bool HasInvalidIdentifier(IReadOnlyList<SelectorPart> parts) =>
+        parts.Any(part =>
+            (part.Kind is PartType.Type or PartType.Class or PartType.Id) &&
+            part.Value == null);
+
     private static List<SelectorPart> ParseOneSelector(string selector)
     {
         var parts = new List<SelectorPart>();
-        string current = "";
         int i = 0;
 
         while (i < selector.Length)
@@ -82,47 +126,23 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
 
             if (char.IsWhiteSpace(c))
             {
-                FlushPart(parts, ref current);
-
-                // Look ahead for a following combinator ('>' '+' '~')
-                int j = i;
-                char combinator = ' ';
-                while (j < selector.Length)
-                {
-                    if (char.IsWhiteSpace(selector[j])) { j++; continue; }
-                    if (selector[j] is '>' or '+' or '~')
-                    {
-                        combinator = selector[j];
-                        j++;
-                    }
-                    break;
-                }
-
-                if (combinator == ' ')
-                {
-                    // Descendant — only if more content follows
-                    int k = j;
-                    while (k < selector.Length && char.IsWhiteSpace(selector[k])) k++;
-                    if (k < selector.Length)
-                        parts.Add(new SelectorPart(PartType.Descendant, null));
-                    i = k;
-                }
-                else
-                {
-                    FlushPart(parts, ref current);
-                    parts.Add(new SelectorPart(
-                        combinator == '>' ? PartType.Child :
-                        combinator == '+' ? PartType.AdjacentSibling :
-                                            PartType.GeneralSibling, null));
-                    while (j < selector.Length && char.IsWhiteSpace(selector[j])) j++;
-                    i = j;
-                }
+                while (i < selector.Length && char.IsWhiteSpace(selector[i]))
+                    i++;
+                if (i < selector.Length && selector[i] is '>' or '+' or '~')
+                    continue;
+                if (parts.Count > 0 &&
+                    parts[^1].Kind is not (PartType.Descendant or PartType.Child or
+                        PartType.AdjacentSibling or PartType.GeneralSibling) &&
+                    i < selector.Length)
+                    parts.Add(new SelectorPart(PartType.Descendant, null));
                 continue;
             }
 
             if (c is '>' or '+' or '~')
             {
-                FlushPart(parts, ref current);
+                if (parts.Count == 0 || parts[^1].Kind is PartType.Descendant or
+                    PartType.Child or PartType.AdjacentSibling or PartType.GeneralSibling)
+                    return InvalidSelector();
                 parts.Add(new SelectorPart(
                     c == '>' ? PartType.Child :
                     c == '+' ? PartType.AdjacentSibling :
@@ -131,69 +151,193 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
                 continue;
             }
 
-            if (c is '.' or '#' or ':')
-            {
-                // "::" is ONE pseudo-element marker — flushing between the
-                // two colons used to emit a stray empty ":pseudo-class"
-                // part that never matched anything.
-                if (c == ':' && i + 1 < selector.Length && selector[i + 1] == ':')
-                {
-                    FlushPart(parts, ref current);
-                    current = "::";
-                    i += 2;
-                    continue;
-                }
-                // Start of a new simple selector on the same subject
-                FlushPart(parts, ref current);
-                current = c.ToString();
-                i++;
-                continue;
-            }
-
             if (c == '[')
             {
-                FlushPart(parts, ref current);
-                i++;
-                var attrSb = new System.Text.StringBuilder();
-                while (i < selector.Length && selector[i] != ']')
+                int contentStart = ++i;
+                char attributeQuote = '\0';
+                bool attributeEscape = false;
+                while (i < selector.Length)
                 {
-                    attrSb.Append(selector[i]);
+                    char attributeChar = selector[i];
+                    if (attributeEscape)
+                        attributeEscape = false;
+                    else if (attributeChar == '\\')
+                        attributeEscape = true;
+                    else if (attributeQuote != '\0')
+                    {
+                        if (attributeChar == attributeQuote)
+                            attributeQuote = '\0';
+                    }
+                    else if (attributeChar is '\'' or '"')
+                        attributeQuote = attributeChar;
+                    else if (attributeChar == ']')
+                        break;
                     i++;
                 }
-                if (i < selector.Length) i++; // ']'
-                parts.Add(new SelectorPart(PartType.Attribute, attrSb.ToString().Trim()));
+                if (i >= selector.Length)
+                    return InvalidSelector();
+                parts.Add(new SelectorPart(
+                    PartType.Attribute, selector[contentStart..i].Trim()));
+                i++;
                 continue;
             }
 
-            current += c;
-            i++;
+            if (c is '.' or '#')
+            {
+                char marker = c;
+                int identifierStart = ++i;
+                string identifier = ReadIdentifier(selector, ref i, out bool valid);
+                if (i == identifierStart)
+                    return InvalidSelector();
+                parts.Add(new SelectorPart(
+                    marker == '.' ? PartType.Class : PartType.Id,
+                    valid ? identifier : null));
+                continue;
+            }
+
+            if (c == ':')
+            {
+                bool isElement = i + 1 < selector.Length && selector[i + 1] == ':';
+                i += isElement ? 2 : 1;
+                int nameStart = i;
+                string name = ReadIdentifier(selector, ref i, out bool valid);
+                if (i == nameStart || !valid)
+                    return InvalidSelector();
+
+                if (i < selector.Length && selector[i] == '(')
+                {
+                    int argumentStart = ++i;
+                    int depth = 1;
+                    char argumentQuote = '\0';
+                    bool argumentEscape = false;
+                    while (i < selector.Length && depth > 0)
+                    {
+                        char argumentChar = selector[i];
+                        if (argumentEscape)
+                            argumentEscape = false;
+                        else if (argumentChar == '\\')
+                            argumentEscape = true;
+                        else if (argumentQuote != '\0')
+                        {
+                            if (argumentChar == argumentQuote)
+                                argumentQuote = '\0';
+                        }
+                        else if (argumentChar is '\'' or '"')
+                            argumentQuote = argumentChar;
+                        else if (argumentChar == '(')
+                            depth++;
+                        else if (argumentChar == ')')
+                            depth--;
+                        i++;
+                    }
+                    if (depth != 0)
+                        return InvalidSelector();
+                    name += "(" + selector[argumentStart..(i - 1)] + ")";
+                }
+
+                bool legacyPseudoElement = !isElement &&
+                    IsPseudoElementName(name);
+                parts.Add(new SelectorPart(
+                    isElement || legacyPseudoElement
+                        ? PartType.PseudoElement
+                        : PartType.PseudoClass,
+                    name.ToLowerInvariant()));
+                continue;
+            }
+
+            if (c == '*')
+            {
+                parts.Add(new SelectorPart(PartType.Universal, null));
+                i++;
+                continue;
+            }
+
+            int typeStart = i;
+            string type = ReadIdentifier(selector, ref i, out bool validType);
+            if (i == typeStart)
+                return InvalidSelector();
+            if (!validType)
+                return InvalidSelector();
+            parts.Add(new SelectorPart(PartType.Type, type.ToLowerInvariant()));
         }
 
-        FlushPart(parts, ref current);
+        if (parts.Count == 0 || parts[^1].Kind is PartType.Descendant or
+            PartType.Child or PartType.AdjacentSibling or PartType.GeneralSibling)
+            return InvalidSelector();
         return parts;
     }
 
-    private static void FlushPart(List<SelectorPart> parts, ref string current)
+    private static List<SelectorPart> InvalidSelector() =>
+        [new SelectorPart(PartType.Class, null)];
+
+    private static string ReadIdentifier(string text, ref int index, out bool valid)
     {
-        if (string.IsNullOrEmpty(current))
-            return;
-        parts.Add(current[0] switch
+        var decoded = new System.Text.StringBuilder();
+        valid = true;
+        bool first = true;
+        bool startsWithHyphen = false;
+        while (index < text.Length)
         {
-            '.' => new SelectorPart(PartType.Class, current[1..]),
-            '#' => new SelectorPart(PartType.Id, current[1..]),
-            // "::before" is a pseudo-ELEMENT; CSS1/CSS2 also spell
-            // first-line/first-letter/before/after with ONE colon, and
-            // those must classify as pseudo-elements too (the old flush
-            // parsed ":before" as a pseudo-class that never matched).
-            ':' => current.Length > 1 && current[1] == ':'
-                ? new SelectorPart(PartType.PseudoElement, current[2..].ToLowerInvariant())
-                : IsPseudoElementName(current[1..])
-                    ? new SelectorPart(PartType.PseudoElement, current[1..].ToLowerInvariant())
-                    : new SelectorPart(PartType.PseudoClass, current[1..]),
-            '*' => new SelectorPart(PartType.Universal, null),
-            _ => new SelectorPart(PartType.Type, current.ToLowerInvariant())
-        });
-        current = "";
+            char c = text[index];
+            if (c == '\\')
+            {
+                index++;
+                if (index >= text.Length || text[index] is '\r' or '\n' or '\f')
+                {
+                    valid = false;
+                    break;
+                }
+
+                int hexStart = index;
+                while (index < text.Length && index - hexStart < 6 &&
+                    Uri.IsHexDigit(text[index]))
+                    index++;
+                if (index > hexStart)
+                {
+                    if (index < text.Length && char.IsWhiteSpace(text[index]))
+                        index++;
+                    if (int.TryParse(text[hexStart..(index > hexStart &&
+                            char.IsWhiteSpace(text[index - 1]) ? index - 1 : index)],
+                            System.Globalization.NumberStyles.HexNumber,
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            out int codePoint) &&
+                        Rune.IsValid(codePoint))
+                        decoded.Append(new Rune(codePoint).ToString());
+                    else
+                        decoded.Append('\uFFFD');
+                }
+                else
+                {
+                    decoded.Append(text[index++]);
+                }
+                first = false;
+                continue;
+            }
+
+            if (!IsIdentifierStart(c) && c != '-' &&
+                !(first == false && char.IsAsciiDigit(c)))
+                break;
+
+            if (first)
+            {
+                startsWithHyphen = c == '-';
+                if (char.IsAsciiDigit(c))
+                    valid = false;
+            }
+            else if (startsWithHyphen && decoded.Length == 1 &&
+                char.IsAsciiDigit(c))
+            {
+                valid = false;
+            }
+
+            decoded.Append(c);
+            first = false;
+            index++;
+        }
+
+        if (decoded.Length == 0 || decoded.ToString() == "-")
+            valid = false;
+        return decoded.ToString();
     }
 
     /// <summary>CSS1/CSS2 pseudo-element names — single-colon spelling
@@ -212,66 +356,58 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
     {
         if (element == null || Parts == null || Parts.Count == 0)
             return false;
-        return MatchRight(element, Parts.Count - 1);
+        return MatchRight(element, Parts.Count - 1, new Dictionary<(DomElement, int), bool>());
     }
 
-    private bool MatchRight(DomElement element, int partIdx)
+    private bool MatchRight(
+        DomElement element, int partIdx, Dictionary<(DomElement, int), bool> matched)
     {
         // Walked off the left edge — everything matched.
         if (partIdx < 0)
             return true;
 
+        if (matched.TryGetValue((element, partIdx), out bool cached))
+            return cached;
+
         var part = Parts[partIdx];
-
-        switch (part.Kind)
+        bool result = part.Kind switch
         {
-            case PartType.Type:
-            case PartType.Class:
-            case PartType.Id:
-            case PartType.Attribute:
-            case PartType.PseudoClass:
-            case PartType.PseudoElement:
-            case PartType.Universal:
-                if (!PartMatches(element, part))
-                    return false;
-                return MatchRight(element, partIdx - 1);
+            PartType.Type or PartType.Class or PartType.Id or PartType.Attribute or
+                PartType.PseudoClass or PartType.PseudoElement or PartType.Universal =>
+                PartMatches(element, part) &&
+                MatchRight(element, partIdx - 1, matched),
+            PartType.Descendant => MatchAncestor(element.Parent as DomElement),
+            PartType.Child => element.Parent is DomElement parent &&
+                MatchRight(parent, partIdx - 1, matched),
+            PartType.AdjacentSibling =>
+                PreviousElementSibling(element) is { } previous &&
+                MatchRight(previous, partIdx - 1, matched),
+            PartType.GeneralSibling => MatchSibling(PreviousElementSibling(element)),
+            _ => false
+        };
+        matched[(element, partIdx)] = result;
+        return result;
 
-            case PartType.Descendant:
-                {
-                    var ancestor = element.Parent as DomElement;
-                    while (ancestor != null)
-                    {
-                        if (MatchRight(ancestor, partIdx - 1))
-                            return true;
-                        ancestor = ancestor.Parent as DomElement;
-                    }
-                    return false;
-                }
+        bool MatchAncestor(DomElement? ancestor)
+        {
+            while (ancestor != null)
+            {
+                if (MatchRight(ancestor, partIdx - 1, matched))
+                    return true;
+                ancestor = ancestor.Parent as DomElement;
+            }
+            return false;
+        }
 
-            case PartType.Child:
-                return element.Parent is DomElement parent &&
-                       MatchRight(parent, partIdx - 1);
-
-            case PartType.AdjacentSibling:
-                {
-                    var prev = PreviousElementSibling(element);
-                    return prev != null && MatchRight(prev, partIdx - 1);
-                }
-
-            case PartType.GeneralSibling:
-                {
-                    var prev = PreviousElementSibling(element);
-                    while (prev != null)
-                    {
-                        if (MatchRight(prev, partIdx - 1))
-                            return true;
-                        prev = PreviousElementSibling(prev);
-                    }
-                    return false;
-                }
-
-            default:
-                return false;
+        bool MatchSibling(DomElement? sibling)
+        {
+            while (sibling != null)
+            {
+                if (MatchRight(sibling, partIdx - 1, matched))
+                    return true;
+                sibling = PreviousElementSibling(sibling);
+            }
+            return false;
         }
     }
 
@@ -297,12 +433,12 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
                 part.Value == null ||
                 element.TagName.Equals(part.Value, StringComparison.OrdinalIgnoreCase),
             PartType.Class =>
-                part.Value != null && IsValidIdentifier(part.Value) &&
+                part.Value != null &&
                 element.HasAttr("class") &&
                 element.GetAttr("class")!.Split()
                        .Contains(part.Value, StringComparer.Ordinal),
             PartType.Id =>
-                part.Value != null && IsValidIdentifier(part.Value) &&
+                part.Value != null &&
                 element.HasAttr("id") &&
                 element.GetAttr("id")!.Equals(part.Value, StringComparison.Ordinal),
             PartType.Attribute =>
@@ -316,25 +452,6 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
         };
     }
 
-    private static bool IsValidIdentifier(string value)
-    {
-        if (value.Length == 0)
-            return false;
-
-        int index = value[0] == '-' ? 1 : 0;
-        if (index >= value.Length || !IsIdentifierStart(value[index]))
-            return false;
-
-        for (index++; index < value.Length; index++)
-        {
-            char c = value[index];
-            if (!IsIdentifierStart(c) && !char.IsAsciiDigit(c) && c != '-')
-                return false;
-        }
-
-        return true;
-    }
-
     private static bool IsIdentifierStart(char value) =>
         value == '_' || char.IsAsciiLetter(value) || value >= 0x80;
 
@@ -346,9 +463,9 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
         // [attr]
         int eq = IndexOfTopLevelEquals(attrExpr);
         if (eq < 0)
-            return element.HasAttr(attrExpr.Trim());
+            return element.HasAttr(UnescapeCss(attrExpr.Trim()));
 
-        string attrName = attrExpr[..eq].Trim();
+        string attrName = UnescapeCss(attrExpr[..eq].Trim());
         string opAndValue = attrExpr[(eq + 1)..].TrimStart();
 
         char op = '=';
@@ -363,16 +480,27 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
         if (opAndValue.Length > 0 && opAndValue[0] is '"' or '\'')
         {
             char quote = opAndValue[0];
-            int closingQuote = opAndValue.IndexOf(quote, 1);
-            attrValue = closingQuote >= 0
-                ? opAndValue[1..closingQuote]
-                : opAndValue[1..];
+            int i = 1;
+            bool escaped = false;
+            for (; i < opAndValue.Length; i++)
+            {
+                char current = opAndValue[i];
+                if (escaped)
+                    escaped = false;
+                else if (current == '\\')
+                    escaped = true;
+                else if (current == quote)
+                    break;
+            }
+            attrValue = UnescapeCss(opAndValue[1..i]);
         }
         else
         {
-            attrValue = opAndValue.Trim();
+            attrValue = UnescapeCss(opAndValue.Trim());
         }
 
+        if (attrName.Length == 0)
+            return false;
         if (!element.HasAttr(attrName))
             return false;
 
@@ -383,7 +511,9 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
         return op switch
         {
             '=' => elemValue.Equals(attrValue, StringComparison.Ordinal),
-            '~' => elemValue.Split().Contains(attrValue, StringComparer.Ordinal),
+            '~' => attrValue.Length > 0 &&
+                   elemValue.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+                       .Contains(attrValue, StringComparer.Ordinal),
             '|' => elemValue.Equals(attrValue, StringComparison.Ordinal) ||
                     elemValue.StartsWith(attrValue + "-", StringComparison.Ordinal),
             '^' => attrValue.Length > 0 && elemValue.StartsWith(attrValue, StringComparison.Ordinal),
@@ -391,6 +521,43 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
             '*' => attrValue.Length > 0 && elemValue.Contains(attrValue, StringComparison.Ordinal),
             _ => false
         };
+    }
+
+    private static string UnescapeCss(string value)
+    {
+        var result = new StringBuilder(value.Length);
+        for (int i = 0; i < value.Length; i++)
+        {
+            if (value[i] != '\\' || i + 1 >= value.Length)
+            {
+                result.Append(value[i]);
+                continue;
+            }
+
+            int hexStart = i + 1;
+            int hexEnd = hexStart;
+            while (hexEnd < value.Length && hexEnd - hexStart < 6 &&
+                Uri.IsHexDigit(value[hexEnd]))
+                hexEnd++;
+            if (hexEnd > hexStart)
+            {
+                if (int.TryParse(value[hexStart..hexEnd],
+                    System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    out int codePoint) && Rune.IsValid(codePoint))
+                    result.Append(new Rune(codePoint).ToString());
+                else
+                    result.Append('\uFFFD');
+                i = hexEnd - 1;
+                if (i + 1 < value.Length && char.IsWhiteSpace(value[i + 1]))
+                    i++;
+            }
+            else
+            {
+                result.Append(value[++i]);
+            }
+        }
+        return result.ToString();
     }
 
     private static int IndexOfTopLevelEquals(string s)
@@ -403,7 +570,17 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
             {
                 char quote = c;
                 i++;
-                while (i < s.Length && s[i] != quote) i++;
+                while (i < s.Length)
+                {
+                    if (s[i] == '\\' && i + 1 < s.Length)
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    if (s[i] == quote)
+                        break;
+                    i++;
+                }
             }
         }
         return -1;
@@ -443,7 +620,8 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
             case "first-child":
                 // CSS2: the element is the first ELEMENT child of its parent
                 // (text/comment siblings do not count).
-                return element.Parent == null || PreviousElementSibling(element) == null;
+                return element.Parent is DomElement &&
+                       PreviousElementSibling(element) == null;
             default:
                 return false;
         }

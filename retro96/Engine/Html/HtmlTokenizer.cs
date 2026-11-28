@@ -70,21 +70,6 @@ public static class HtmlTokenizer
                     break;
                 }
 
-                // HTML 4 STYLE content ends at the first "</" sequence, even
-                // when it is not followed by "style".
-                if (rawTextTag == "style" && html[pos] == '<' &&
-                    pos + 1 < html.Length && html[pos + 1] == '/')
-                {
-                    string rawText = sb.ToString();
-                    if (rawText.Length > 0)
-                        yield return new TextToken(rawText);
-                    sb.Clear();
-                    yield return new EndTag(rawTextTag);
-                    rawTextTag = null;
-                    isRcdata = false;
-                    continue;
-                }
-
                 // Other raw-text elements accumulate until </tagname
                 // (case-insensitive), allowing whitespace before '>'.
                 if (html[pos] == '<' && pos + 1 < html.Length && html[pos + 1] == '/' &&
@@ -275,8 +260,14 @@ public static class HtmlTokenizer
         }
 
         // EOF inside end tag: still close
-        gtPos = i - 1;
-        return true;
+        if (i >= html.Length)
+        {
+            gtPos = i - 1;
+            return true;
+        }
+
+        gtPos = -1;
+        return false;
     }
 
     private static string? PeekTagName(string html, int pos)
@@ -316,6 +307,13 @@ public static class HtmlTokenizer
     private static CommentToken? ParseComment(string html, ref int pos)
     {
         pos += 4; // skip <!--
+        if (pos < html.Length && html[pos] == '>' && pos >= 2 &&
+            html.AsSpan(pos - 2, 3).SequenceEqual("-->"))
+        {
+            pos++;
+            return new CommentToken("");
+        }
+
         var sb = new StringBuilder();
         while (pos < html.Length)
         {
@@ -323,6 +321,13 @@ public static class HtmlTokenizer
                 html[pos + 1] == '-' && html[pos + 2] == '>')
             {
                 pos += 3;
+                return new CommentToken(sb.ToString());
+            }
+            if (html[pos] == '-' && pos + 3 < html.Length &&
+                html[pos + 1] == '-' && html[pos + 2] == '!' &&
+                html[pos + 3] == '>')
+            {
+                pos += 4;
                 return new CommentToken(sb.ToString());
             }
             sb.Append(html[pos]);
@@ -478,7 +483,7 @@ public static class HtmlTokenizer
                         }
                         if (pos < html.Length)
                             pos++; // closing quote
-                        attrs[attrName] = HtmlEntities.Decode(valueSb.ToString());
+                        attrs.TryAdd(attrName, HtmlEntities.Decode(valueSb.ToString()));
                     }
                     else
                     {
@@ -496,12 +501,12 @@ public static class HtmlTokenizer
                             valueSb.Append(html[pos]);
                             pos++;
                         }
-                        attrs[attrName] = HtmlEntities.Decode(valueSb.ToString());
+                        attrs.TryAdd(attrName, HtmlEntities.Decode(valueSb.ToString()));
                     }
                 }
                 else
                 {
-                    attrs[attrName] = ""; // '=' at EOF
+                    attrs.TryAdd(attrName, ""); // '=' at EOF
                 }
             }
             else

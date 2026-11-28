@@ -131,6 +131,15 @@ public class ComputedStyle
     public FloatValue Float { get; set; } = FloatValue.None;
     public ClearValue Clear { get; set; } = ClearValue.None;
     public int ZIndex { get; set; } = 0;
+    public bool ZIndexAuto { get; set; } = true;
+
+    // === CSS2 PAGED MEDIA (values are retained for a print-layout consumer) ===
+    public string Page { get; set; } = "auto";
+    public string PageBreakBefore { get; set; } = "auto";
+    public string PageBreakAfter { get; set; } = "auto";
+    public string PageBreakInside { get; set; } = "auto";
+    public int Orphans { get; set; } = 2;
+    public int Widows { get; set; } = 2;
 
     // === LISTS ===
     public ListStyleType ListStyleType { get; set; } = ListStyleType.Disc;
@@ -274,6 +283,7 @@ public class ComputedStyle
 
         var property = decl.Property.ToLowerInvariant();
         var value = decl.Value.Trim();
+        float lengthFontSize = FontSize;
 
         // CSS2 'inherit' on ANY property routes to the parent's computed
         // value — inherited properties get it naturally, non-inherited
@@ -305,123 +315,285 @@ public class ComputedStyle
                 break;
 
             // === TEXT ===
-            case "color": Color = ParseColor(value, Color); OwnColor = true; break;
+            case "color":
+                if (TryParseColor(value, out var textColor))
+                { Color = textColor; OwnColor = true; }
+                break;
             case "text-decoration": TextDecoration = ParseTextDecoration(value); break;
             case "text-align": TextAlign = ParseTextAlign(value); OwnTextAlign = true; break;
             case "text-indent":
-                (TextIndent, TextIndentPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth);
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, false,
+                    out var textIndent))
+                    (TextIndent, TextIndentPercent) = textIndent;
                 break;
             case "line-height":
                 SetLineHeight(value);
                 break;
-            case "letter-spacing": LetterSpacing = ParseLength(value, parentFontSize, viewportWidth); break;
-            case "word-spacing": WordSpacing = ParseLength(value, parentFontSize, viewportWidth); break;
+            case "letter-spacing":
+                if (TryParseLength(value, lengthFontSize, viewportWidth, out float letterSpacing))
+                    LetterSpacing = letterSpacing;
+                break;
+            case "word-spacing":
+                if (TryParseLength(value, lengthFontSize, viewportWidth, out float wordSpacing))
+                    WordSpacing = wordSpacing;
+                break;
             case "text-transform": TextTransform = ParseTextTransform(value); break;
             case "white-space": WhiteSpace = ParseWhiteSpace(value); break;
-            case "vertical-align": SetVerticalAlign(value, parentFontSize); break;
+            case "vertical-align": SetVerticalAlign(value, lengthFontSize); break;
 
             // === BACKGROUND ===
-            case "background-color": BackgroundColor = ParseColor(value, BackgroundColor); OwnBackground = true; break;
+            case "background-color":
+                if (TryParseColor(value, out var backgroundColor))
+                { BackgroundColor = backgroundColor; OwnBackground = true; }
+                break;
             case "background-image": BackgroundImage = ParseUrl(value); break;
             case "background-repeat": BackgroundRepeat = ParseBackgroundRepeat(value); break;
             case "background-attachment": BackgroundFixed = value.Equals("fixed", StringComparison.OrdinalIgnoreCase); break;
-            case "background-position": ParseAndSetBackgroundPosition(value, parentFontSize, viewportWidth); break;
-            case "background": ParseBackgroundShorthand(value, parentFontSize, viewportWidth); OwnBackground = true; break;
+            case "background-position": ParseAndSetBackgroundPosition(value, lengthFontSize, viewportWidth); break;
+            case "background": ParseBackgroundShorthand(value, lengthFontSize, viewportWidth); OwnBackground = true; break;
 
             // === BOX MODEL ===
-            case "margin-top": (MarginTop, MarginTopPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth); break;
+            case "margin-top":
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, true, out var marginTop))
+                    (MarginTop, MarginTopPercent) = marginTop;
+                break;
             case "margin-right":
-                (MarginRight, MarginRightPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth);
-                MarginRightAuto = IsAutoKeyword(value); break;
-            case "margin-bottom": (MarginBottom, MarginBottomPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth); break;
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, true, out var marginRight))
+                {
+                    (MarginRight, MarginRightPercent) = marginRight;
+                    MarginRightAuto = IsAutoKeyword(value);
+                }
+                break;
+            case "margin-bottom":
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, true, out var marginBottom))
+                    (MarginBottom, MarginBottomPercent) = marginBottom;
+                break;
             case "margin-left":
-                (MarginLeft, MarginLeftPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth);
-                MarginLeftAuto = IsAutoKeyword(value);
-                OwnMarginLeft = true;
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, true, out var marginLeft))
+                {
+                    (MarginLeft, MarginLeftPercent) = marginLeft;
+                    MarginLeftAuto = IsAutoKeyword(value);
+                    OwnMarginLeft = true;
+                }
                 break;
-            case "margin": ParseMarginShorthand(value, parentFontSize, viewportWidth); OwnMarginLeft = true; break;
+            case "margin":
+                if (ParseMarginShorthand(value, lengthFontSize, viewportWidth))
+                    OwnMarginLeft = true;
+                break;
 
-            case "padding-top": (PaddingTop, PaddingTopPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth); OwnPaddingTop = true; break;
-            case "padding-right": (PaddingRight, PaddingRightPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth); OwnPaddingRight = true; break;
-            case "padding-bottom": (PaddingBottom, PaddingBottomPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth); OwnPaddingBottom = true; break;
-            case "padding-left": (PaddingLeft, PaddingLeftPercent) = ParseLengthOrPercent(value, parentFontSize, viewportWidth); OwnPaddingLeft = true; break;
+            case "padding-top":
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, false, out var paddingTop) &&
+                    paddingTop.Pixels >= 0 && (paddingTop.Percent == null || paddingTop.Percent >= 0))
+                {
+                    (PaddingTop, PaddingTopPercent) = paddingTop;
+                    OwnPaddingTop = true;
+                }
+                break;
+            case "padding-right":
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, false, out var paddingRight) &&
+                    paddingRight.Pixels >= 0 && (paddingRight.Percent == null || paddingRight.Percent >= 0))
+                {
+                    (PaddingRight, PaddingRightPercent) = paddingRight;
+                    OwnPaddingRight = true;
+                }
+                break;
+            case "padding-bottom":
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, false, out var paddingBottom) &&
+                    paddingBottom.Pixels >= 0 && (paddingBottom.Percent == null || paddingBottom.Percent >= 0))
+                {
+                    (PaddingBottom, PaddingBottomPercent) = paddingBottom;
+                    OwnPaddingBottom = true;
+                }
+                break;
+            case "padding-left":
+                if (TryParseLengthOrPercent(value, lengthFontSize, viewportWidth, false, out var paddingLeft) &&
+                    paddingLeft.Pixels >= 0 && (paddingLeft.Percent == null || paddingLeft.Percent >= 0))
+                {
+                    (PaddingLeft, PaddingLeftPercent) = paddingLeft;
+                    OwnPaddingLeft = true;
+                }
+                break;
             case "padding":
-                ParsePaddingShorthand(value, parentFontSize, viewportWidth);
-                OwnPaddingTop = OwnPaddingRight = OwnPaddingBottom = OwnPaddingLeft = true;
+                if (ParsePaddingShorthand(value, lengthFontSize, viewportWidth))
+                    OwnPaddingTop = OwnPaddingRight = OwnPaddingBottom = OwnPaddingLeft = true;
                 break;
 
-            case "border-top-width": BorderTopWidth = ParseBorderWidth(value, parentFontSize, viewportWidth); OwnBorderTopWidth = true; break;
-            case "border-right-width": BorderRightWidth = ParseBorderWidth(value, parentFontSize, viewportWidth); OwnBorderRightWidth = true; break;
-            case "border-bottom-width": BorderBottomWidth = ParseBorderWidth(value, parentFontSize, viewportWidth); OwnBorderBottomWidth = true; break;
-            case "border-left-width": BorderLeftWidth = ParseBorderWidth(value, parentFontSize, viewportWidth); OwnBorderLeftWidth = true; break;
-            case "border-top-style": BorderTopStyle = ParseBorderStyle(value); OwnBorderTopStyle = true; break;
-            case "border-right-style": BorderRightStyle = ParseBorderStyle(value); OwnBorderRightStyle = true; break;
-            case "border-bottom-style": BorderBottomStyle = ParseBorderStyle(value); OwnBorderBottomStyle = true; break;
-            case "border-left-style": BorderLeftStyle = ParseBorderStyle(value); OwnBorderLeftStyle = true; break;
-            case "border-top-color": BorderTopColor = ParseColor(value, BorderTopColor); break;
-            case "border-right-color": BorderRightColor = ParseColor(value, BorderRightColor); break;
-            case "border-bottom-color": BorderBottomColor = ParseColor(value, BorderBottomColor); break;
-            case "border-left-color": BorderLeftColor = ParseColor(value, BorderLeftColor); break;
-                        case "border-top": ParseBorderSideShorthand(value, "top", parentFontSize, viewportWidth); break;
-                        case "border-right": ParseBorderSideShorthand(value, "right", parentFontSize, viewportWidth); break;
-                        case "border-bottom": ParseBorderSideShorthand(value, "bottom", parentFontSize, viewportWidth); break;
-                        case "border-left": ParseBorderSideShorthand(value, "left", parentFontSize, viewportWidth); break;
-            case "border-width": ParseBorderWidthShorthand(value, parentFontSize, viewportWidth); break;
+            case "border-top-width":
+                if (TryParseBorderWidth(value, lengthFontSize, viewportWidth, out float borderTopWidth))
+                { BorderTopWidth = borderTopWidth; OwnBorderTopWidth = true; }
+                break;
+            case "border-right-width":
+                if (TryParseBorderWidth(value, lengthFontSize, viewportWidth, out float borderRightWidth))
+                { BorderRightWidth = borderRightWidth; OwnBorderRightWidth = true; }
+                break;
+            case "border-bottom-width":
+                if (TryParseBorderWidth(value, lengthFontSize, viewportWidth, out float borderBottomWidth))
+                { BorderBottomWidth = borderBottomWidth; OwnBorderBottomWidth = true; }
+                break;
+            case "border-left-width":
+                if (TryParseBorderWidth(value, lengthFontSize, viewportWidth, out float borderLeftWidth))
+                { BorderLeftWidth = borderLeftWidth; OwnBorderLeftWidth = true; }
+                break;
+            case "border-top-style":
+                if (TryParseBorderStyle(value, out var borderTopStyle))
+                { BorderTopStyle = borderTopStyle; OwnBorderTopStyle = true; }
+                break;
+            case "border-right-style":
+                if (TryParseBorderStyle(value, out var borderRightStyle))
+                { BorderRightStyle = borderRightStyle; OwnBorderRightStyle = true; }
+                break;
+            case "border-bottom-style":
+                if (TryParseBorderStyle(value, out var borderBottomStyle))
+                { BorderBottomStyle = borderBottomStyle; OwnBorderBottomStyle = true; }
+                break;
+            case "border-left-style":
+                if (TryParseBorderStyle(value, out var borderLeftStyle))
+                { BorderLeftStyle = borderLeftStyle; OwnBorderLeftStyle = true; }
+                break;
+            case "border-top-color":
+                if (TryParseBorderColor(value, out var borderTopColor))
+                    BorderTopColor = borderTopColor;
+                break;
+            case "border-right-color":
+                if (TryParseBorderColor(value, out var borderRightColor))
+                    BorderRightColor = borderRightColor;
+                break;
+            case "border-bottom-color":
+                if (TryParseBorderColor(value, out var borderBottomColor))
+                    BorderBottomColor = borderBottomColor;
+                break;
+            case "border-left-color":
+                if (TryParseBorderColor(value, out var borderLeftColor))
+                    BorderLeftColor = borderLeftColor;
+                break;
+            case "border-top": ParseBorderSideShorthand(value, "top", lengthFontSize, viewportWidth); break;
+            case "border-right": ParseBorderSideShorthand(value, "right", lengthFontSize, viewportWidth); break;
+            case "border-bottom": ParseBorderSideShorthand(value, "bottom", lengthFontSize, viewportWidth); break;
+            case "border-left": ParseBorderSideShorthand(value, "left", lengthFontSize, viewportWidth); break;
+            case "border-width": ParseBorderWidthShorthand(value, lengthFontSize, viewportWidth); break;
             case "border-style": ParseBorderStyleShorthand(value); break;
             case "border-color": ParseBorderColorShorthand(value); break;
-            case "border": ParseBorderShorthand(value, parentFontSize, viewportWidth); break;
+            case "border": ParseBorderShorthand(value, lengthFontSize, viewportWidth); break;
 
             // === DISPLAY / POSITIONING ===
             case "display": Display = ParseDisplay(value); break;
             case "visibility": Visibility = ParseVisibility(value); break;
             case "overflow": Overflow = ParseOverflow(value); break;
-            case "clip": Clip = ParseClipRect(value, parentFontSize, viewportWidth); break;
+            case "clip": Clip = ParseClipRect(value, lengthFontSize, viewportWidth); break;
             case "position": Position = ParsePosition(value); break;
-            case "top": (Top, TopPercent) = ParseOffset(value, parentFontSize, viewportWidth); break;
-            case "right": (Right, RightPercent) = ParseOffset(value, parentFontSize, viewportWidth); break;
-            case "bottom": (Bottom, BottomPercent) = ParseOffset(value, parentFontSize, viewportWidth); break;
-            case "left": (Left, LeftPercent) = ParseOffset(value, parentFontSize, viewportWidth); break;
+            case "top": (Top, TopPercent) = ParseOffset(value, lengthFontSize, viewportWidth); break;
+            case "right": (Right, RightPercent) = ParseOffset(value, lengthFontSize, viewportWidth); break;
+            case "bottom": (Bottom, BottomPercent) = ParseOffset(value, lengthFontSize, viewportWidth); break;
+            case "left": (Left, LeftPercent) = ParseOffset(value, lengthFontSize, viewportWidth); break;
             case "float": Float = ParseFloat(value); break;
             case "clear": Clear = ParseClear(value); break;
-            case "z-index": ZIndex = ParseZIndex(value); break;
-            case "marker-offset": MarkerOffset = ParseLength(value, parentFontSize, viewportWidth); break;
+            case "page":
+                string page = value.Trim();
+                if (page.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+                    CssParser.IsCssIdentifier(page))
+                    Page = page;
+                break;
+            case "page-break-before":
+            case "page-break-after":
+                if (value.Trim().ToLowerInvariant() is
+                    "auto" or "always" or "avoid" or "left" or "right")
+                {
+                    if (property == "page-break-before")
+                        PageBreakBefore = value.Trim().ToLowerInvariant();
+                    else
+                        PageBreakAfter = value.Trim().ToLowerInvariant();
+                }
+                break;
+            case "page-break-inside":
+                if (value.Trim().ToLowerInvariant() is "auto" or "avoid")
+                    PageBreakInside = value.Trim().ToLowerInvariant();
+                break;
+            case "orphans":
+                if (TryParsePositiveInteger(value, out int orphans))
+                    Orphans = orphans;
+                break;
+            case "widows":
+                if (TryParsePositiveInteger(value, out int widows))
+                    Widows = widows;
+                break;
+            case "z-index":
+                if (TryParseZIndex(value, out int zIndex, out bool auto))
+                { ZIndex = zIndex; ZIndexAuto = auto; }
+                break;
+            case "marker-offset":
+                if (TryParseLength(value, lengthFontSize, viewportWidth, out float markerOffset))
+                    MarkerOffset = markerOffset;
+                break;
 
             // === LISTS ===
-            case "list-style-type": ListStyleType = ParseListStyleType(value); OwnListStyleType = true; break;
-            case "list-style-image": ListStyleImage = ParseUrl(value); OwnListStyleImage = true; break;
-            case "list-style-position": ListStylePosition = ParseListStylePosition(value); break;
+            case "list-style-type":
+                if (IsValidListStyleType(value))
+                { ListStyleType = ParseListStyleType(value); OwnListStyleType = true; }
+                break;
+            case "list-style-image":
+                if (value.Equals("none", StringComparison.OrdinalIgnoreCase))
+                { ListStyleImage = null; OwnListStyleImage = true; }
+                else if (ParseUrl(value) is { } listImage)
+                { ListStyleImage = listImage; OwnListStyleImage = true; }
+                break;
+            case "list-style-position":
+                if (value.Equals("inside", StringComparison.OrdinalIgnoreCase) ||
+                    value.Equals("outside", StringComparison.OrdinalIgnoreCase))
+                    ListStylePosition = ParseListStylePosition(value);
+                break;
+            case "list-style": ParseListStyleShorthand(value); break;
 
             // === SIZE ===
             // Percentages are kept AS percentages (resolved at layout
             // against the containing block); everything else is a pixel
             // length or auto.
-            case "width": (Width, WidthPercent) = ParseSize(value, parentFontSize, viewportWidth); break;
-            case "height": (Height, HeightPercent) = ParseSize(value, parentFontSize, viewportWidth); break;
+            case "width":
+                if (TryParseSize(value, lengthFontSize, viewportWidth, true, out var width))
+                    (Width, WidthPercent) = width;
+                break;
+            case "height":
+                if (TryParseSize(value, lengthFontSize, viewportWidth, true, out var height))
+                    (Height, HeightPercent) = height;
+                break;
 
             // === CSS2 SIZE CONSTRAINTS ===
-            case "min-width": (MinWidth, MinWidthPercent) = ParseSize(value, parentFontSize, viewportWidth); break;
+            case "min-width":
+                if (TryParseSize(value, lengthFontSize, viewportWidth, false, out var minWidth))
+                    (MinWidth, MinWidthPercent) = minWidth;
+                break;
             case "max-width":
                 if (IsNoneKeyword(value)) { MaxWidth = null; MaxWidthPercent = null; }
-                else (MaxWidth, MaxWidthPercent) = ParseSize(value, parentFontSize, viewportWidth);
+                else if (TryParseSize(value, lengthFontSize, viewportWidth, false, out var maxWidth))
+                    (MaxWidth, MaxWidthPercent) = maxWidth;
                 break;
-            case "min-height": (MinHeight, MinHeightPercent) = ParseSize(value, parentFontSize, viewportWidth); break;
+            case "min-height":
+                if (TryParseSize(value, lengthFontSize, viewportWidth, false, out var minHeight))
+                    (MinHeight, MinHeightPercent) = minHeight;
+                break;
             case "max-height":
                 if (IsNoneKeyword(value)) { MaxHeight = null; MaxHeightPercent = null; }
-                else (MaxHeight, MaxHeightPercent) = ParseSize(value, parentFontSize, viewportWidth);
+                else if (TryParseSize(value, lengthFontSize, viewportWidth, false, out var maxHeight))
+                    (MaxHeight, MaxHeightPercent) = maxHeight;
                 break;
 
             // === CSS2 CURSOR ===
             case "cursor": SetCursor(value); break;
 
             // === CSS2 OUTLINE ===
-            case "outline-width": OutlineWidth = Math.Max(0f, ParseBorderWidth(value, parentFontSize, viewportWidth)); break;
-            case "outline-style": OutlineStyle = ParseBorderStyle(value); break;
+            case "outline-width":
+                if (TryParseBorderWidth(value, lengthFontSize, viewportWidth, out float outlineWidth))
+                    OutlineWidth = outlineWidth;
+                break;
+            case "outline-style":
+                if (TryParseBorderStyle(value, out var outlineStyle))
+                    OutlineStyle = outlineStyle;
+                break;
             case "outline-color": SetOutlineColor(value); break;
-            case "outline": ParseOutlineShorthand(value, parentFontSize, viewportWidth); break;
+            case "outline": ParseOutlineShorthand(value, lengthFontSize, viewportWidth); break;
 
             // === CSS2 TABLES ===
             case "border-collapse": BorderCollapse = ParseBorderCollapse(value); break;
-            case "border-spacing": SetBorderSpacing(value, parentFontSize); break;
+            case "border-spacing": SetBorderSpacing(value, lengthFontSize); break;
             case "table-layout": TableLayout = ParseTableLayout(value); break;
             case "caption-side": CaptionSide = ParseCaptionSide(value); OwnCaptionSide = true; break;
             case "empty-cells": EmptyCells = ParseEmptyCells(value); break;
@@ -443,12 +615,12 @@ public class ComputedStyle
 
             // === NS4 LAYER ALIASES (checklist §10) — store into the
             // background slots so paint Just Works ===
-            case "layer-background-color": BackgroundColor = ParseColor(value, BackgroundColor); OwnBackground = true; break;
+            case "layer-background-color":
+                if (TryParseColor(value, out var layerBackgroundColor))
+                { BackgroundColor = layerBackgroundColor; OwnBackground = true; }
+                break;
             case "layer-background-image": BackgroundImage = ParseUrl(value); break;
 
-            // === LIST-STYLE (whole-shorthand form reaches Apply when the
-            // parser passes 'inherit' through unexpanded) ===
-            case "list-style": ParseListStyleShorthand(value); break;
 
             default:
                 // Unknown property: silently ignored (1996 behaviour — one
@@ -699,11 +871,10 @@ public class ComputedStyle
         {
             int open = v.IndexOf('(');
             int close = v.IndexOf(')');
-            if (close < 0) close = v.Length - 1;
-            if (close > open)
+            if (close == v.Length - 1 && close > open)
             {
                 var parts = v[(open + 1)..close].Split(',');
-                if (parts.Length >= 3 &&
+                if (parts.Length == 3 &&
                     TryParseRgb(parts[0], out int r) &&
                     TryParseRgb(parts[1], out int g) &&
                     TryParseRgb(parts[2], out int b))
@@ -772,7 +943,14 @@ public class ComputedStyle
             value = 0;
             return false;
         }
+
         return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+    }
+
+    private static bool TryParseColor(string value, out Color color)
+    {
+        color = ParseColor(value, Color.Empty);
+        return color != Color.Empty;
     }
 
     private static TextDecoration ParseTextDecoration(string value)
@@ -854,15 +1032,68 @@ public class ComputedStyle
     /// Parse a CSS length while retaining percentage intent for properties
     /// whose percentage basis is the containing block, not the viewport.
     /// </summary>
-    private static (float Pixels, float? Percent) ParseLengthOrPercent(
-        string value, float parentFontSize, float viewportWidth)
+    private static bool TryParseLengthOrPercent(
+        string value, float fontSize, float viewportWidth, bool allowAuto,
+        out (float Pixels, float? Percent) result)
     {
         string t = value.Trim();
-        if (t.Length == 0 || t.Equals("auto", StringComparison.OrdinalIgnoreCase) || t.Equals("none", StringComparison.OrdinalIgnoreCase))
-            return (0f, null);
-        if (t.EndsWith('%') && TryParseFloat(t[..^1], out float pct))
-            return (0f, pct);
-        return (ParseLength(t, parentFontSize, viewportWidth), null);
+        result = default;
+        if (allowAuto && IsAutoKeyword(t))
+            return true;
+        if (t.Length == 0 || t.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return false;
+        if (t.EndsWith('%'))
+        {
+            if (!TryParseFloat(t[..^1], out float pct) || !float.IsFinite(pct))
+                return false;
+            result = (0f, pct);
+            return true;
+        }
+
+        if (!TryParseLength(t, fontSize, viewportWidth, out float pixels))
+            return false;
+        result = (pixels, null);
+        return true;
+    }
+
+    private static bool TryParseLength(
+        string value, float fontSize, float viewportWidth, out float pixels)
+    {
+        string token = value.Trim();
+        pixels = 0f;
+        if (token.Length == 0 || token.Equals("auto", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("none", StringComparison.OrdinalIgnoreCase) ||
+            token.EndsWith('%'))
+            return false;
+        pixels = ParseLength(token, fontSize, viewportWidth, float.NaN);
+        return float.IsFinite(pixels);
+    }
+
+    private static bool TryParseBorderWidth(
+        string value, float fontSize, float viewportWidth, out float width)
+    {
+        string token = value.Trim().ToLowerInvariant();
+        width = token switch
+        {
+            "thin" => 1f,
+            "medium" => 2f,
+            "thick" => 5f,
+            _ => float.NaN
+        };
+        if (float.IsFinite(width))
+            return true;
+        if (!TryParseLength(token, fontSize, viewportWidth, out width) || width < 0f)
+            return false;
+        return true;
+    }
+
+    private static bool TryParseBorderStyle(string value, out BorderStyleValue style)
+    {
+        string token = value.Trim().ToLowerInvariant();
+        bool valid = token is "none" or "hidden" or "dotted" or "dashed" or
+            "solid" or "double" or "groove" or "ridge" or "inset" or "outset";
+        style = ParseBorderStyle(token);
+        return valid;
     }
 
     private static TextTransform ParseTextTransform(string value)
@@ -1054,18 +1285,29 @@ public class ComputedStyle
     /// (resolved at layout against the containing block); anything else
     /// is a pixel length or auto.
     /// </summary>
-    private static (float? Length, float? Percent) ParseSize(
-        string value, float parentFontSize, float viewportWidth)
+    private static bool TryParseSize(
+        string value, float fontSize, float viewportWidth, bool allowAuto,
+        out (float? Length, float? Percent) size)
     {
         string t = value.Trim();
+        size = default;
         if (t.Length > 1 && t.EndsWith('%'))
         {
-            if (float.TryParse(t[..^1], System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out float pct))
-                return (null, pct);
-            return (null, null);
+            if (!TryParseFloat(t[..^1], out float pct) ||
+                !float.IsFinite(pct) || pct < 0f)
+                return false;
+            size = (null, pct);
+            return true;
         }
-        return (ParseOptionalLength(t, parentFontSize, viewportWidth), null);
+        if (allowAuto && IsAutoKeyword(t))
+        {
+            size = (null, null);
+            return true;
+        }
+        if (!TryParseLength(t, fontSize, viewportWidth, out float length) || length < 0f)
+            return false;
+        size = (length, null);
+        return true;
     }
 
     internal static string? ParseUrl(string value)
@@ -1168,7 +1410,7 @@ public class ComputedStyle
             else if (lower is "fixed" or "scroll")
                 BackgroundFixed = lower == "fixed";
             else if (lower is "top" or "bottom" or "center" or "left" or "right" ||
-                     lower.EndsWith("px") || lower.EndsWith("pt") || lower.EndsWith("em") || lower.EndsWith("%"))
+                     lower == "0" || LooksLikeLengthToken(lower))
                 position.Add(part);
             else
                 BackgroundColor = ParseColor(part, BackgroundColor);
@@ -1177,31 +1419,48 @@ public class ComputedStyle
             ParseAndSetBackgroundPosition(string.Join(" ", position.Take(2)), parentFontSize, viewportWidth);
     }
 
-    private void ParseMarginShorthand(string value, float fs, float vw)
+    private bool ParseMarginShorthand(string value, float fs, float vw)
     {
         var p = BoxShorthand(SplitTopLevel(value));
-        if (p == null) return;
-        (MarginTop, MarginTopPercent) = ParseLengthOrPercent(p[0], fs, vw);
-        (MarginRight, MarginRightPercent) = ParseLengthOrPercent(p[1], fs, vw);
-        (MarginBottom, MarginBottomPercent) = ParseLengthOrPercent(p[2], fs, vw);
-        (MarginLeft, MarginLeftPercent) = ParseLengthOrPercent(p[3], fs, vw);
+        if (p == null)
+            return false;
+        var parsed = new (float Pixels, float? Percent)[4];
+        for (int i = 0; i < p.Length; i++)
+            if (!TryParseLengthOrPercent(p[i], fs, vw, true, out parsed[i]))
+                return false;
+
+        (MarginTop, MarginTopPercent) = parsed[0];
+        (MarginRight, MarginRightPercent) = parsed[1];
+        (MarginBottom, MarginBottomPercent) = parsed[2];
+        (MarginLeft, MarginLeftPercent) = parsed[3];
         MarginRightAuto = IsAutoKeyword(p[1]);
         MarginLeftAuto = IsAutoKeyword(p[3]);
+        return true;
     }
 
-    private void ParsePaddingShorthand(string value, float fs, float vw)
+    private bool ParsePaddingShorthand(string value, float fs, float vw)
     {
         var p = BoxShorthand(SplitTopLevel(value));
-        if (p == null) return;
-        (PaddingTop, PaddingTopPercent) = ParseLengthOrPercent(p[0], fs, vw);
-        (PaddingRight, PaddingRightPercent) = ParseLengthOrPercent(p[1], fs, vw);
-        (PaddingBottom, PaddingBottomPercent) = ParseLengthOrPercent(p[2], fs, vw);
-        (PaddingLeft, PaddingLeftPercent) = ParseLengthOrPercent(p[3], fs, vw);
+        if (p == null)
+            return false;
+        var parsed = new (float Pixels, float? Percent)[4];
+        for (int i = 0; i < p.Length; i++)
+        {
+            if (!TryParseLengthOrPercent(p[i], fs, vw, false, out parsed[i]) ||
+                parsed[i].Pixels < 0f || (parsed[i].Percent is < 0f))
+                return false;
+        }
+
+        (PaddingTop, PaddingTopPercent) = parsed[0];
+        (PaddingRight, PaddingRightPercent) = parsed[1];
+        (PaddingBottom, PaddingBottomPercent) = parsed[2];
+        (PaddingLeft, PaddingLeftPercent) = parsed[3];
+        return true;
     }
 
     private static string[]? BoxShorthand(List<string> parts)
     {
-        if (parts.Count == 0) return null;
+        if (parts.Count is < 1 or > 4) return null;
         if (parts.Count == 1) return new[] { parts[0], parts[0], parts[0], parts[0] };
         if (parts.Count == 2) return new[] { parts[0], parts[1], parts[0], parts[1] };
         if (parts.Count == 3) return new[] { parts[0], parts[1], parts[2], parts[1] };
@@ -1240,10 +1499,14 @@ public class ComputedStyle
     {
         var p = BoxShorthand(SplitTopLevel(value));
         if (p == null) return;
-        BorderTopWidth = ParseBorderWidth(p[0], fs, vw);
-        BorderRightWidth = ParseBorderWidth(p[1], fs, vw);
-        BorderBottomWidth = ParseBorderWidth(p[2], fs, vw);
-        BorderLeftWidth = ParseBorderWidth(p[3], fs, vw);
+        var widths = new float[4];
+        for (int i = 0; i < p.Length; i++)
+            if (!TryParseBorderWidth(p[i], fs, vw, out widths[i]))
+                return;
+        BorderTopWidth = widths[0];
+        BorderRightWidth = widths[1];
+        BorderBottomWidth = widths[2];
+        BorderLeftWidth = widths[3];
         OwnBorderTopWidth = OwnBorderRightWidth = OwnBorderBottomWidth = OwnBorderLeftWidth = true;
     }
 
@@ -1251,10 +1514,14 @@ public class ComputedStyle
     {
         var p = BoxShorthand(SplitTopLevel(value));
         if (p == null) return;
-        BorderTopStyle = ParseBorderStyle(p[0]);
-        BorderRightStyle = ParseBorderStyle(p[1]);
-        BorderBottomStyle = ParseBorderStyle(p[2]);
-        BorderLeftStyle = ParseBorderStyle(p[3]);
+        var styles = new BorderStyleValue[4];
+        for (int i = 0; i < p.Length; i++)
+            if (!TryParseBorderStyle(p[i], out styles[i]))
+                return;
+        BorderTopStyle = styles[0];
+        BorderRightStyle = styles[1];
+        BorderBottomStyle = styles[2];
+        BorderLeftStyle = styles[3];
         OwnBorderTopStyle = OwnBorderRightStyle = OwnBorderBottomStyle = OwnBorderLeftStyle = true;
     }
 
@@ -1262,86 +1529,78 @@ public class ComputedStyle
     {
         var p = BoxShorthand(SplitTopLevel(value));
         if (p == null) return;
-        BorderTopColor = ParseColor(p[0], BorderTopColor);
-        BorderRightColor = ParseColor(p[1], BorderRightColor);
-        BorderBottomColor = ParseColor(p[2], BorderBottomColor);
-        BorderLeftColor = ParseColor(p[3], BorderLeftColor);
+        var colors = new Color[4];
+        for (int i = 0; i < p.Length; i++)
+            if (!TryParseBorderColor(p[i], out colors[i]))
+                return;
+        BorderTopColor = colors[0];
+        BorderRightColor = colors[1];
+        BorderBottomColor = colors[2];
+        BorderLeftColor = colors[3];
     }
 
     private void ParseBorderShorthand(string value, float fs, float vw)
     {
+        if (!CssParser.TryParseBorderComponents(value,
+                out string widthToken, out string styleToken, out string colorToken) ||
+            !TryParseBorderWidth(widthToken, fs, vw, out float width) ||
+            !TryParseBorderStyle(styleToken, out var style) ||
+            !TryParseBorderColor(colorToken, out Color color))
+            return;
+
+        BorderTopWidth = BorderRightWidth = BorderBottomWidth = BorderLeftWidth = width;
+        BorderTopStyle = BorderRightStyle = BorderBottomStyle = BorderLeftStyle = style;
+        BorderTopColor = BorderRightColor = BorderBottomColor = BorderLeftColor = color;
+        OwnBorderTopWidth = OwnBorderRightWidth = OwnBorderBottomWidth = OwnBorderLeftWidth = true;
         OwnBorderTopStyle = OwnBorderRightStyle = OwnBorderBottomStyle = OwnBorderLeftStyle = true;
-        foreach (var part in SplitTopLevel(value))
-        {
-            var lower = part.ToLowerInvariant();
-            if (lower is "none" or "hidden" or "dotted" or "dashed" or "solid" or
-                    "double" or "groove" or "ridge" or "inset" or "outset")
-            {
-                BorderTopStyle = BorderRightStyle = BorderBottomStyle = BorderLeftStyle =
-                    ParseBorderStyle(part);
-            }
-            else if (lower is "thin" or "medium" or "thick" || IsLengthToken(lower))
-            {
-                var w = ParseBorderWidth(part, fs, vw);
-                BorderTopWidth = BorderRightWidth = BorderBottomWidth = BorderLeftWidth = w;
-                OwnBorderTopWidth = OwnBorderRightWidth = OwnBorderBottomWidth = OwnBorderLeftWidth = true;
-            }
-            else
-            {
-                var c = ParseColor(part, Color.Black);
-                BorderTopColor = BorderRightColor = BorderBottomColor = BorderLeftColor = c;
-            }
-        }
     }
 
     private void ParseBorderSideShorthand(string value, string side, float fs, float vw)
     {
-        float? width = null;
-        BorderStyleValue? borderStyle = null;
-        Color? borderColor = null;
-        foreach (string part in SplitTopLevel(value))
-        {
-            string token = part.ToLowerInvariant();
-            if (token is "none" or "hidden" or "dotted" or "dashed" or "solid" or
-                "double" or "groove" or "ridge" or "inset" or "outset")
-                borderStyle = ParseBorderStyle(part);
-            else if (token is "thin" or "medium" or "thick" || IsLengthToken(token))
-                width = ParseBorderWidth(part, fs, vw);
-            else
-                borderColor = ParseColor(part, Color.Black);
-        }
+        if (!CssParser.TryParseBorderComponents(value,
+                out string widthToken, out string styleToken, out string colorToken) ||
+            !TryParseBorderWidth(widthToken, fs, vw, out float width) ||
+            !TryParseBorderStyle(styleToken, out var borderStyle) ||
+            !TryParseBorderColor(colorToken, out Color borderColor))
+            return;
 
         switch (side)
         {
             case "top":
-                if (width.HasValue) { BorderTopWidth = width.Value; OwnBorderTopWidth = true; }
-                if (borderStyle.HasValue) { BorderTopStyle = borderStyle.Value; OwnBorderTopStyle = true; }
-                if (borderColor.HasValue) BorderTopColor = borderColor.Value;
+                BorderTopWidth = width; OwnBorderTopWidth = true;
+                BorderTopStyle = borderStyle; OwnBorderTopStyle = true;
+                BorderTopColor = borderColor;
                 break;
             case "right":
-                if (width.HasValue) { BorderRightWidth = width.Value; OwnBorderRightWidth = true; }
-                if (borderStyle.HasValue) { BorderRightStyle = borderStyle.Value; OwnBorderRightStyle = true; }
-                if (borderColor.HasValue) BorderRightColor = borderColor.Value;
+                BorderRightWidth = width; OwnBorderRightWidth = true;
+                BorderRightStyle = borderStyle; OwnBorderRightStyle = true;
+                BorderRightColor = borderColor;
                 break;
             case "bottom":
-                if (width.HasValue) { BorderBottomWidth = width.Value; OwnBorderBottomWidth = true; }
-                if (borderStyle.HasValue) { BorderBottomStyle = borderStyle.Value; OwnBorderBottomStyle = true; }
-                if (borderColor.HasValue) BorderBottomColor = borderColor.Value;
+                BorderBottomWidth = width; OwnBorderBottomWidth = true;
+                BorderBottomStyle = borderStyle; OwnBorderBottomStyle = true;
+                BorderBottomColor = borderColor;
                 break;
             case "left":
-                if (width.HasValue) { BorderLeftWidth = width.Value; OwnBorderLeftWidth = true; }
-                if (borderStyle.HasValue) { BorderLeftStyle = borderStyle.Value; OwnBorderLeftStyle = true; }
-                if (borderColor.HasValue) BorderLeftColor = borderColor.Value;
+                BorderLeftWidth = width; OwnBorderLeftWidth = true;
+                BorderLeftStyle = borderStyle; OwnBorderLeftStyle = true;
+                BorderLeftColor = borderColor;
                 break;
         }
     }
 
-    /// <summary>Any token usable as a border width: px/pt/em or a bare number.</summary>
-    private static bool IsLengthToken(string s) =>
-        s.EndsWith("px") || s.EndsWith("pt") || s.EndsWith("pc") || s.EndsWith("in") ||
-        s.EndsWith("cm") || s.EndsWith("mm") || s.EndsWith("em") || s.EndsWith("ex") ||
-        (s.Length > 0 && (char.IsDigit(s[0]) || s[0] == '.') && !s.Contains('('));
+    private static bool TryParseBorderColor(string value, out Color color)
+    {
+        if (value.Trim().Equals("currentColor", StringComparison.OrdinalIgnoreCase))
+        {
+            color = Color.Empty;
+            return true;
+        }
 
+        return TryParseColor(value, out color);
+    }
+
+    /// <summary>Any token usable as a border width: px/pt/em or a bare number.</summary>
     private static DisplayValue ParseDisplay(string value)
     {
         return value.Trim().ToLowerInvariant() switch
@@ -1455,10 +1714,24 @@ public class ComputedStyle
         };
     }
 
-    private static int ParseZIndex(string value)
+    private static bool TryParseZIndex(string value, out int zIndex, out bool isAuto)
     {
-        return int.TryParse(value.Trim(), out int z) ? z : 0;
+        string token = value.Trim();
+        if (token.Equals("auto", StringComparison.OrdinalIgnoreCase))
+        {
+            zIndex = 0;
+            isAuto = true;
+            return true;
+        }
+
+        isAuto = false;
+        return int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture,
+            out zIndex);
     }
+
+    private static bool TryParsePositiveInteger(string value, out int result) =>
+        int.TryParse(value.Trim(), NumberStyles.None, CultureInfo.InvariantCulture,
+            out result) && result > 0;
 
     internal static ListStyleType ParseListStyleType(string value)
     {
@@ -1481,9 +1754,44 @@ public class ComputedStyle
             "katakana" => ListStyleType.Katakana,
             "hiragana-iroha" => ListStyleType.HiraganaIroha,
             "katakana-iroha" => ListStyleType.KatakanaIroha,
+            "cjk-ideographic" => ListStyleType.CjkIdeographic,
             _ => ListStyleType.Disc
         };
     }
+
+    internal static string ListStyleTypeCssValue(ListStyleType value) =>
+        value switch
+        {
+            ListStyleType.None => "none",
+            ListStyleType.Disc => "disc",
+            ListStyleType.Circle => "circle",
+            ListStyleType.Square => "square",
+            ListStyleType.Decimal => "decimal",
+            ListStyleType.DecimalLeadingZero => "decimal-leading-zero",
+            ListStyleType.LowerAlpha => "lower-alpha",
+            ListStyleType.UpperAlpha => "upper-alpha",
+            ListStyleType.LowerGreek => "lower-greek",
+            ListStyleType.LowerRoman => "lower-roman",
+            ListStyleType.UpperRoman => "upper-roman",
+            ListStyleType.Armenian => "armenian",
+            ListStyleType.Georgian => "georgian",
+            ListStyleType.Hebrew => "hebrew",
+            ListStyleType.Hiragana => "hiragana",
+            ListStyleType.Katakana => "katakana",
+            ListStyleType.HiraganaIroha => "hiragana-iroha",
+            ListStyleType.KatakanaIroha => "katakana-iroha",
+            ListStyleType.CjkIdeographic => "cjk-ideographic",
+            _ => "disc"
+        };
+
+    private static bool IsValidListStyleType(string value) =>
+        value.Trim().ToLowerInvariant() is
+            "none" or "disc" or "circle" or "square" or "decimal" or
+            "decimal-leading-zero" or "lower-alpha" or "lower-latin" or
+            "upper-alpha" or "upper-latin" or "lower-greek" or "lower-roman" or
+            "upper-roman" or "armenian" or "georgian" or "hebrew" or
+            "hiragana" or "katakana" or "hiragana-iroha" or "katakana-iroha" or
+            "cjk-ideographic" or "a" or "i";
 
     private static ListStylePosition ParseListStylePosition(string value)
     {
@@ -1576,7 +1884,8 @@ public class ComputedStyle
             if (lower is "none" or "hidden" or "dotted" or "dashed" or "solid" or
                     "double" or "groove" or "ridge" or "inset" or "outset")
                 OutlineStyle = ParseBorderStyle(part);
-            else if (lower is "thin" or "medium" or "thick" || IsLengthToken(lower))
+            else if (lower is "thin" or "medium" or "thick" ||
+                     CssParser.IsLengthToken(lower))
                 OutlineWidth = Math.Max(0f, ParseBorderWidth(part, fs, vw));
             else
                 SetOutlineColor(part); // colour or the 'invert' keyword
@@ -1812,26 +2121,43 @@ public class ComputedStyle
     /// parse-time expansion in CssParser.ExpandShorthand).</summary>
     private void ParseListStyleShorthand(string value)
     {
+        var type = ListStyleType.Disc;
+        var position = ListStylePosition.Outside;
+        string? image = null;
+        bool hasType = false;
+
         foreach (var part in SplitTopLevel(value))
         {
-            var lower = part.ToLowerInvariant();
-            if (lower is "disc" or "circle" or "square" or "decimal" or
-                    "decimal-leading-zero" or "lower-alpha" or "lower-latin" or
-                    "upper-alpha" or "upper-latin" or "lower-greek" or
-                    "lower-roman" or "upper-roman" or "armenian" or "georgian" or "hebrew" or
-                    "hiragana" or "katakana" or "hiragana-iroha" or "katakana-iroha" or "none")
+            string lower = part.ToLowerInvariant();
+            if (IsValidListStyleType(part))
             {
-                ListStyleType = ParseListStyleType(part);
-                OwnListStyleType = true;
+                type = ParseListStyleType(part);
+                hasType = true;
             }
             else if (lower is "inside" or "outside")
-                ListStylePosition = ParseListStylePosition(part);
-            else if (lower.StartsWith("url("))
+                position = ParseListStylePosition(part);
+            else if (ParseUrl(part) is { } listImage)
             {
-                ListStyleImage = ParseUrl(part);
-                OwnListStyleImage = true;
+                image = listImage;
+            }
+            else if (lower == "none")
+            {
+                if (!hasType)
+                {
+                    type = ListStyleType.None;
+                    hasType = true;
+                }
+            }
+            else
+            {
+                return;
             }
         }
+
+        ListStyleType = type;
+        ListStylePosition = position;
+        ListStyleImage = image;
+        OwnListStyleType = OwnListStyleImage = true;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -2051,7 +2377,16 @@ public class ComputedStyle
             case "left": Left = parent.Left; LeftPercent = parent.LeftPercent; break;
             case "float": Float = parent.Float; break;
             case "clear": Clear = parent.Clear; break;
-            case "z-index": ZIndex = parent.ZIndex; break;
+            case "page": Page = parent.Page; break;
+            case "page-break-before": PageBreakBefore = parent.PageBreakBefore; break;
+            case "page-break-after": PageBreakAfter = parent.PageBreakAfter; break;
+            case "page-break-inside": PageBreakInside = parent.PageBreakInside; break;
+            case "orphans": Orphans = parent.Orphans; break;
+            case "widows": Widows = parent.Widows; break;
+            case "z-index":
+                ZIndex = parent.ZIndex;
+                ZIndexAuto = parent.ZIndexAuto;
+                break;
 
             // === LISTS ===
             case "list-style-type":
@@ -2110,28 +2445,8 @@ public class ComputedStyle
         float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out f);
 
     /// <summary>Split on whitespace but keep parenthesised groups intact.</summary>
-    private static List<string> SplitTopLevel(string value)
-    {
-        var parts = new List<string>();
-        var sb = new System.Text.StringBuilder();
-        int depth = 0;
-        foreach (char c in value)
-        {
-            if (c == '(') depth++;
-            else if (c == ')') depth = Math.Max(0, depth - 1);
-
-            if (depth == 0 && char.IsWhiteSpace(c))
-            {
-                if (sb.Length > 0) { parts.Add(sb.ToString()); sb.Clear(); }
-            }
-            else
-            {
-                sb.Append(c);
-            }
-        }
-        if (sb.Length > 0) parts.Add(sb.ToString());
-        return parts;
-    }
+    private static List<string> SplitTopLevel(string value) =>
+        CssParser.SplitTopLevel(value);
 }
 
 public readonly record struct CssClipRect(float? Top, float? Right, float? Bottom, float? Left);
@@ -2190,7 +2505,7 @@ public enum ListStyleType
     None, Disc, Circle, Square,
     Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerGreek,
     LowerRoman, UpperRoman, Armenian, Georgian, Hebrew, Hiragana,
-    Katakana, HiraganaIroha, KatakanaIroha
+    Katakana, HiraganaIroha, KatakanaIroha, CjkIdeographic
 }
 
 public enum ListStylePosition { Inside, Outside }
