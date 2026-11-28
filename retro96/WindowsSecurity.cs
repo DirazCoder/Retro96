@@ -374,6 +374,8 @@ internal static class WindowsSecurity
     {
         get
         {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("Windows user SIDs are only available on Windows.");
             using WindowsIdentity identity = WindowsIdentity.GetCurrent();
             return identity.User?.Value
                 ?? throw new InvalidOperationException("Unable to determine the current Windows user SID.");
@@ -482,6 +484,9 @@ internal static class WindowsSecurity
 
     internal static void SweepStaleAppContainerProfiles()
     {
+        if (!OperatingSystem.IsWindows())
+            return;
+
         const string mappingsPath = @"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings";
         const string profilePrefix = "Retro96.Content.";
 
@@ -536,6 +541,9 @@ internal static class WindowsSecurity
     private static bool TryGetProcessAppContainerSid(Process process, out string? sid)
     {
         sid = null;
+        if (!OperatingSystem.IsWindows())
+            return false;
+
         IntPtr token = IntPtr.Zero;
         IntPtr tokenInfo = IntPtr.Zero;
         try
@@ -904,6 +912,9 @@ internal static class WindowsSecurity
     /// </summary>
     internal static (string ProfileName, string Sid) CreateAppContainer(TrustMode mode)
     {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("AppContainer profiles are only available on Windows.");
+
         StartupDiagnostics.Step("HOST", "CreateAppContainer called. Mode=" + mode);
         if (mode == TrustMode.Low)
             throw new ArgumentOutOfRangeException(nameof(mode));

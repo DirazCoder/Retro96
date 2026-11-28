@@ -63,6 +63,11 @@ public static class HtmlEntities
         { "ucirc", "\u00FB" }, { "uuml", "\u00FC" }, { "yacute", "\u00FD" },
         { "thorn", "\u00FE" }, { "yuml", "\u00FF" },
 
+        // Remaining HTML 4.01 Latin extended and spacing diacritics
+        { "OElig", "\u0152" }, { "oelig", "\u0153" },
+        { "Scaron", "\u0160" }, { "scaron", "\u0161" },
+        { "Yuml", "\u0178" }, { "circ", "\u02C6" }, { "tilde", "\u02DC" },
+
         // Additional entities common on 1996 pages
         { "mdash", "\u2014" }, { "ndash", "\u2013" }, { "hellip", "\u2026" },
         { "lsquo", "\u2018" }, { "rsquo", "\u2019" }, { "ldquo", "\u201C" },

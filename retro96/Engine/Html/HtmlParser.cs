@@ -82,6 +82,7 @@ public static class HtmlParser
             "s", "small", "strike", "strong", "sub", "sup",
             "tt", "u", "var"
         };
+    private const int MaxFormattingReconstructionDepth = 8;
 
     public static DomDocument Parse(string html, ParsedUrl baseUrl, CookieStore cookies,
                                     InlineScriptExecutor? onScript = null,
@@ -233,6 +234,8 @@ public static class HtmlParser
         /// <summary>Append a void (never-closed) element to the current insertion point.</summary>
         private void InsertVoid(DomElement element)
         {
+            if (TryFosterParentStrayTableElement(element))
+                return;
             if (_current != null)
                 _current.AppendChild(element);
             else
@@ -291,13 +294,11 @@ public static class HtmlParser
             if (_open.Count == 0 || _current == null)
                 return;
 
-            string top = _current.TagName;
-
-            // Any block-level start tag closes an open <p> when it is the
-            // innermost open element (the HTML 3.2 %inline content model).
-            if (ClosesP.Contains(name) && top == "p")
+            // Block-level tags close an open paragraph even through inline
+            // formatting descendants, but never across a table/cell boundary.
+            if (ClosesP.Contains(name) && IsOpenInScope("p"))
             {
-                PopOne();
+                PopUpTo("p");
                 return;
             }
 
@@ -374,7 +375,7 @@ public static class HtmlParser
                     // inside the <b> inside the old <p>. PopUpTo stops at
                     // table/cell boundaries, so this can never escape the
                     // current cell.
-                    if (IsOpenInStack("p"))
+                    if (IsOpenInScope("p"))
                         PopUpTo("p");
                     break;
 
@@ -401,6 +402,18 @@ public static class HtmlParser
         private bool IsOpen(string name) => _current != null && _current.TagName == name;
 
         private bool IsOpenInStack(string name) => _open.Any(e => e.TagName == name);
+
+        private bool IsOpenInScope(string name)
+        {
+            foreach (var element in _open)
+            {
+                if (element.TagName == name)
+                    return true;
+                if (StopBoundaries.Contains(element.TagName))
+                    return false;
+            }
+            return false;
+        }
 
         /// <summary>True when a heading is open above every boundary element.</summary>
         private bool StackHasOpenHeading()
@@ -709,7 +722,10 @@ public static class HtmlParser
             }
 
             if (_current != null)
-                _current.AppendChild(element);
+            {
+                if (!TryFosterParentStrayTableElement(element))
+                    _current.AppendChild(element);
+            }
             else
                 _doc.AppendChild(element);
 
@@ -928,6 +944,8 @@ public static class HtmlParser
             EnsureBody();
 
             var form = new DomElement("form");
+            if (element.HasAttr("action"))
+                form.SetAttr("action", element.GetAttr("action"));
             var p = new DomElement("p");
             if (element.HasAttr("prompt") && element.GetAttr("prompt") is string prompt)
                 p.AppendChild(new DomText(prompt + " "));
@@ -1214,6 +1232,9 @@ public static class HtmlParser
 
         private bool TryReconstructFormattingChain(DomElement[] snapshot, int targetDepthFromTop)
         {
+            if (targetDepthFromTop > MaxFormattingReconstructionDepth)
+                return false;
+
             var target = snapshot[targetDepthFromTop];
             var parent = target.Parent as DomElement;
             if (parent == null) return false;
@@ -1470,6 +1491,12 @@ public static class HtmlParser
         {
             if (_open.Count == 0 || _current == null)
                 return false;
+            if (_current.TagName is "script" or "style" or "noscript" or "xml" or
+                "comment" or "noembed" or "nolayer")
+                return false;
+            var openTable = _open.FirstOrDefault(element => element.TagName == "table");
+            if (openTable != null && !IsWithinElement(_current, openTable))
+                return false;
 
             if (IsAllHtmlWhitespace(data))
             {
@@ -1536,6 +1563,43 @@ public static class HtmlParser
             var textNode = new DomText(fostered);
             table.Parent.InsertBefore(textNode, table);
             return true;
+        }
+
+        private bool TryFosterParentStrayTableElement(DomElement element)
+        {
+            if (_open.Count == 0 || _current == null ||
+                element.TagName is "table" or "tbody" or "thead" or "tfoot" or
+                    "tr" or "td" or "th" or "caption" or "colgroup" or "col")
+                return false;
+
+            var openTable = _open.FirstOrDefault(openElement => openElement.TagName == "table");
+            if (openTable != null && !IsWithinElement(_current, openTable))
+                return false;
+
+            DomElement? table = null;
+            foreach (var openElement in _open)
+            {
+                if (openElement.TagName is "td" or "th" or "tr" or "caption" or "colgroup")
+                    return false;
+                if (openElement.TagName == "table")
+                {
+                    table = openElement;
+                    break;
+                }
+            }
+
+            if (table?.Parent is not { } parent)
+                return false;
+            parent.InsertBefore(element, table);
+            return true;
+        }
+
+        private static bool IsWithinElement(DomElement element, DomElement ancestor)
+        {
+            for (DomElement? current = element; current != null; current = current.Parent as DomElement)
+                if (ReferenceEquals(current, ancestor))
+                    return true;
+            return false;
         }
 
         private bool IsInsideFrameset()

@@ -153,6 +153,7 @@ public partial class Form1 : Form
 
     // Session state
     private readonly NavigationHistory _history = new();
+    private BrowserCanvas.FrameView? _lastNavigatedFrame;
 
     // Certificate-error recovery: the URL whose TLS failed, kept so the
     // error page's window.acceptCertRisk() hook (registered while this is
@@ -829,6 +830,7 @@ public partial class Form1 : Form
         // treated as a duplicate of the current entry, so Back skipped the
         // page that was actually being left.
         _txtUrl.Text = rawUrl;
+        _lastNavigatedFrame = null;
 
         if (rawUrl.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
             !_hostOpenedLocalDocument && !BrowserRuntime.AllowPageFileAccess)
@@ -1282,14 +1284,19 @@ public partial class Form1 : Form
 
         _visitedUrls.Add(url.ToAbsolute());
         document.VisitedUrls.UnionWith(_visitedUrls);
-        Size canvasSize = GetCanvasSize();
-        ResolveDocumentStyles(document, canvasSize.Width);
 
         BeginInvoke(() => _statusLabel.Text = "Fetching images…");
         await PrefetchImagesAsync(document, url, ct,
             reflowWhenLoaded: false, myGeneration, repaintWhenLoaded: false);
         if (myGeneration != _navGeneration) return;
         ApplyLoadedImageDimensions(document, url);
+
+        // The canvas may have been resized while image prefetch was awaiting.
+        // Navigation has cleared the old page at that point, so its Resize
+        // handler cannot reflow anything; sample the viewport only now, just
+        // before resolving media queries and building the first layout.
+        Size canvasSize = GetCanvasSize();
+        ResolveDocumentStyles(document, canvasSize.Width);
 
         BeginInvoke(() => _statusLabel.Text = "Laying out…");
         _pluginManager?.RaiseLoadProgress(url.ToAbsolute(), 0.9);
@@ -1948,6 +1955,7 @@ public partial class Form1 : Form
             // parse-time scripts (the document.write streaming pattern)
             // execute exactly like they do for the top-level document —
             // frames used to be parsed with NO scripting at all.
+            ConfigureFrameWindowHierarchy(view, parentView);
             var (frameInterpreter, frameState) = CreateFrameContext(view);
 
             try
@@ -2034,7 +2042,11 @@ public partial class Form1 : Form
         var interpreter = new JsInterpreter(
             frameScope,
             null,
-            navUrl => BeginInvoke(() => _ = LoadFrameAsync(view, navUrl)),
+            navUrl => BeginInvoke(() =>
+            {
+                _lastNavigatedFrame = view;
+                _ = LoadFrameAsync(view, navUrl);
+            }),
             msg => BeginInvoke(() => _statusLabel.Text = msg),
             BrowserRuntime.JavaScriptMaxExecutionMilliseconds,
             BrowserRuntime.JavaScriptMemoryLimitBytes,
@@ -2049,6 +2061,8 @@ public partial class Form1 : Form
         {
             Interpreter = interpreter,
             Canvas = _canvas,
+            TopWindowObject = view.TopWindowObject,
+            ParentWindowObject = view.ParentWindowObject,
             LastModified = DocumentBindingsState.ResolveLastModified(view.Document?.BaseUrl),
             Referrer = "",
             EmbeddedScriptInfoResolver = _canvas.EmbeddedScriptInfoResolver,
@@ -2060,6 +2074,16 @@ public partial class Form1 : Form
         interpreter.RegisterRuntimeBuiltins();
 
         return (interpreter, state);
+    }
+
+    private void ConfigureFrameWindowHierarchy(
+        BrowserCanvas.FrameView view, BrowserCanvas.FrameView? parentView)
+    {
+        var topWindow = _jsInterpreter?.WindowObject ??
+            parentView?.TopWindowObject ??
+            parentView?.Interpreter?.WindowObject;
+        view.TopWindowObject = topWindow;
+        view.ParentWindowObject = parentView?.Interpreter?.WindowObject ?? topWindow;
     }
 
     /// <summary>
@@ -2102,7 +2126,8 @@ public partial class Form1 : Form
     /// </summary>
     private void ApplyFrameContent(BrowserCanvas.FrameView view, FrameContent content,
                                    JsInterpreter frameInterpreter,
-                                   DocumentBindingsState frameState)
+                                   DocumentBindingsState frameState,
+                                   string? postData = null)
     {
         content.Document.VisitedUrls.UnionWith(_visitedUrls);
         // Replacing a frame document invalidates every nested iframe/frameset
@@ -2114,17 +2139,19 @@ public partial class Form1 : Form
         view.Document = content.Document;
         view.RootBox = content.RootBox;
         view.Url = content.AbsoluteUrl;
+        view.History.Push(new HistoryEntry(content.AbsoluteUrl, postData));
 
         // Full DOM-0 bindings for the frame document.
         frameState.Document = content.Document;
         DomBindings.RegisterAll((JsScope)frameInterpreter.GlobalScope!,
-            content.Document, new NavigationHistory(), _canvas, frameState);
+            content.Document, view.History, _canvas, frameState);
         frameInterpreter.RegisterRuntimeBuiltins();
 
         // Timers scheduled by frame scripts are driven by the canvas's
         // JS timer tick.
         view.Interpreter = frameInterpreter;
         _canvas.PrepareJavaAppletsAsync(content.Document, frameInterpreter);
+        UpdateNavigationButtons();
 
         // window.onload + element onload.
         try
@@ -2267,6 +2294,7 @@ public partial class Form1 : Form
             if (!_canvas.TryFindFrameHost(view, out var parentView, out var frameBox) || frameBox == null)
                 return;
 
+            ConfigureFrameWindowHierarchy(view, parentView);
             var (interpreter, state) = CreateFrameContext(view);
             int frameW = Math.Max(1, (int)frameBox.Width);
             int frameH = Math.Max(1, (int)frameBox.Height);
@@ -2323,7 +2351,7 @@ public partial class Form1 : Form
                 content = ApplyFramePresentation(frameElem, content, frameW, frameH);
 
             view.Scroll = Retro96.Drawing.PointF.Empty;
-            ApplyFrameContent(view, content, interpreter, state);
+            ApplyFrameContent(view, content, interpreter, state, postData);
 
             // Re-render the actual host. Nested frames cannot be found in the
             // top-level _frames dictionary; route through the parent view so
@@ -2383,7 +2411,10 @@ public partial class Form1 : Form
 
     private void OnFrameNavigationRequested(
         (BrowserCanvas Canvas, BrowserCanvas.FrameView Frame, string Url) nav)
-        => _ = LoadFrameAsync(nav.Frame, nav.Url);
+    {
+        _lastNavigatedFrame = nav.Frame;
+        _ = LoadFrameAsync(nav.Frame, nav.Url);
+    }
 
     private void SaveCurrentPageAs()
     {
@@ -2642,6 +2673,9 @@ public partial class Form1 : Form
 
     public void NavigateBack()
     {
+        if (TryNavigateFrameHistory(forward: false))
+            return;
+
         if (_history.NextBackwardIsPost &&
             MessageBox.Show(
                 "This page was produced by a form submission.  Going back " +
@@ -2658,6 +2692,9 @@ public partial class Form1 : Form
 
     public void NavigateForward()
     {
+        if (TryNavigateFrameHistory(forward: true))
+            return;
+
         if (_history.NextForwardIsPost &&
             MessageBox.Show(
                 "This page was produced by a form submission.  Going forward " +
@@ -2681,8 +2718,36 @@ public partial class Form1 : Form
 
     private void UpdateNavigationButtons()
     {
-        _btnBack.Enabled = _history.CanGoBack;
-        _btnForward.Enabled = _history.CanGoForward;
+        _btnBack.Enabled = _history.CanGoBack ||
+                            (_lastNavigatedFrame?.History.CanGoBack ?? false);
+        _btnForward.Enabled = _history.CanGoForward ||
+                               (_lastNavigatedFrame?.History.CanGoForward ?? false);
+    }
+
+    private bool TryNavigateFrameHistory(bool forward)
+    {
+        var frame = _lastNavigatedFrame;
+        if (frame == null || !_canvas.TryFindFrameHost(frame, out _, out _))
+        {
+            _lastNavigatedFrame = null;
+            return false;
+        }
+
+        var entry = forward ? frame.History.Peek(1) : frame.History.Peek(-1);
+        if (entry == null)
+            return false;
+
+        if (entry.CameFromPost &&
+            MessageBox.Show(
+                "This frame was produced by a form submission.  Returning " +
+                "to it will send the form data again.",
+                "Retro96",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Warning) != DialogResult.OK)
+            return true;
+
+        _ = LoadFrameAsync(frame, entry.Url, entry.PostData);
+        return true;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -2938,6 +3003,7 @@ public partial class Form1 : Form
         if (submit.Frame != null &&
             (string.IsNullOrEmpty(submit.Target) || submit.Target == "_self"))
         {
+            _lastNavigatedFrame = submit.Frame;
             _ = LoadFrameAsync(submit.Frame, submit.Url, submit.Body);
             return;
         }
@@ -2955,7 +3021,10 @@ public partial class Form1 : Form
         {
             var named = _canvas.FindFrameByName(submit.Target);
             if (named != null)
+            {
+                _lastNavigatedFrame = named;
                 _ = LoadFrameAsync(named, submit.Url, submit.Body);
+            }
             else
                 _ = NavigateAsync(submit.Url, submit.Body);
         }
@@ -3030,6 +3099,7 @@ public partial class Form1 : Form
         _canvas.TryFindFrameHost(view, out var parentView, out var frameBox);
         int frameW = (int)(frameBox?.Width ?? view.RootBox.Width);
         int frameH = (int)(frameBox?.Height ?? view.RootBox.Height);
+        ConfigureFrameWindowHierarchy(view, parentView);
         var (interpreter, state) = CreateFrameContext(view);
 
         string html = DecodeBody(response);

@@ -185,6 +185,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private DomElement? _focusedInput;
     // Owning frame of the focused editable field. Null means the top-level page.
     private FrameView? _focusedInputFrame;
+    private FrameView? _keyboardFocusFrame;
+    private bool _hasKeyboardFocusContext;
 
     // Value snapshot at focus time — drives the onchange-on-blur contract.
     private string? _fieldValueAtFocus;
@@ -343,6 +345,17 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private readonly Dictionary<DomElement, int> _selectRangeAnchors = new();
     private LayoutBox? _focusedFrame;
     private bool _showBoxOutlines;
+    private bool _keyboardFocusOutlineVisible;
+
+    private void SetKeyboardFocusOutlineVisible(bool visible)
+    {
+        if (_keyboardFocusOutlineVisible == visible)
+            return;
+
+        _keyboardFocusOutlineVisible = visible;
+        InvalidateDisplayLists();
+        Invalidate();
+    }
 
     // Legacy frame/iframe scrollbars are painted inside the frame itself.
     // WinForms scrollbars are reserved for the top-level page, so frame
@@ -436,6 +449,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         public required DomDocument Document;
         public required LayoutBox RootBox;
+        public Retro96.Engine.NavigationHistory History { get; } = new();
         public SizeF ContentSize = SizeF.Empty;
         public PointF Scroll = PointF.Empty;
         public string Name = "";
@@ -453,6 +467,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         /// canvas's JS timer tick alongside the page's own interpreter).
         /// </summary>
         public Retro96.Engine.Js.JsInterpreter? Interpreter;
+        public JsObject? TopWindowObject;
+        public JsObject? ParentWindowObject;
 
         /// <summary>
         /// Frames/iframes nested INSIDE this frame's document. Their boxes
@@ -869,6 +885,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // blur/change handlers from inside SetPage re-enters navigation.
         _focusedInput = null;
         _focusedInputFrame = null;
+        _keyboardFocusFrame = null;
+        _hasKeyboardFocusContext = false;
+        _keyboardFocusOutlineVisible = false;
         _focusedEmbeddedElement = null;
         _pressedEmbeddedElement = null;
         _focusedJavaAppletElement = null;
@@ -1297,6 +1316,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                previous.MinHeightPercent == null && current.MinHeightPercent == null &&
                previous.MaxHeightPercent == null && current.MaxHeightPercent == null &&
                previous.ZIndex == current.ZIndex &&
+               previous.ZIndexAuto == current.ZIndexAuto &&
                previous.Overflow == current.Overflow &&
                previous.Visibility == current.Visibility &&
                !previous.HasGeneratedBefore && current.GeneratedBefore == null &&
@@ -1547,6 +1567,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         foreach (var child in document.Children.ToList())
             child.Parent = null;
         document.Children.Clear();
+        document.MarkStyleRulesChanged();
         foreach (var child in replacement.Children.ToList())
             document.AppendChild(child);
 
@@ -2408,10 +2429,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height));
         renderer.RenderToCanvas(canvas, _rootBox, _document,
             _fontCache, _imageCache, width, height, 0f, 0f,
-            _lastHoveredElement, _blinkVisible, _showBoxOutlines, _focusedInput,
+            _lastHoveredElement, _blinkVisible, _showBoxOutlines, _document.FocusedElement,
             renderScale: 1f, clearBackground: true, gpuContext: gpuContext,
             skipAnimatedContent: true, skipAnimatedImages: true,
-            skipFixedPositioned: true);
+            skipFixedPositioned: true,
+            showFocusOutline: _keyboardFocusOutlineVisible && _keyboardFocusFrame == null);
         return recorder.EndRecording();
     }
 
@@ -2439,10 +2461,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _fontCache, _imageCache, width, height, 0f, 0f,
             view.Document.HoveredElement, _blinkVisible,
             showBoxOutlines: _showBoxOutlines,
-            focusedElement: _focusedInputFrame == view ? _focusedInput : null,
+            focusedElement: view.Document.FocusedElement,
             renderScale: 1f, clearBackground: true, gpuContext: gpuContext,
             skipAnimatedContent: true, skipAnimatedImages: true,
-            skipFixedPositioned: true);
+            skipFixedPositioned: true,
+            showFocusOutline: _keyboardFocusOutlineVisible &&
+                ReferenceEquals(_keyboardFocusFrame, view));
         return recorder.EndRecording();
     }
 
@@ -6194,10 +6218,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
         }
         else if (e.KeyCode == Keys.Enter &&
-                 _document?.FocusedElement is { } focusedElement &&
+                 FindFocusedDocument() is
+                 { Document: { } focusedDocument, Element: { } focusedElement } focused &&
                  !ReferenceEquals(focusedElement, _focusedInput))
         {
-            HandleElementClick(focusedElement, _document, _jsInterpreter, 0, 0, false);
+            HandleElementClick(focusedElement, focusedDocument, focused.Interpreter,
+                0, 0, focused.Frame != null, focused.Frame);
             e.Handled = true;
             e.SuppressKeyPress = true;
         }
@@ -7317,6 +7343,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!IsEditableField(el))
             return;
 
+        _keyboardFocusFrame = frameView;
+        _hasKeyboardFocusContext = true;
         js ??= _jsInterpreter;
         bool alreadyFocused = ReferenceEquals(_focusedInput, el);
         var focusDoc = frameView?.Document ?? _document;
@@ -7531,6 +7559,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         base.OnMouseDown(e);
 
         _dragMoved = false;
+        SetKeyboardFocusOutlineVisible(false);
 
         if (CanFocus && !Focused)
             Focus();
@@ -7732,10 +7761,40 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (TryHitFrame(x, y, out var frameHit))
         {
             var frameView = frameHit.View;
+            var previousFocus = FindFocusedDocument();
+            _keyboardFocusFrame = frameView;
+            _hasKeyboardFocusContext = true;
             var frameElement = HitTestDeepestBox(frameView.RootBox, frameHit.LocalX, frameHit.LocalY)?.Element;
 
             if (_focusedInput != null && !ReferenceEquals(frameElement, _focusedInput))
                 BlurField();
+
+            if (previousFocus.Document != null &&
+                !ReferenceEquals(previousFocus.Document, frameView.Document) &&
+                previousFocus.Element != null &&
+                ReferenceEquals(previousFocus.Document.FocusedElement, previousFocus.Element))
+            {
+                if (ReferenceEquals(_focusedInput, previousFocus.Element))
+                    BlurField(updateCssFocus: false);
+                else
+                    previousFocus.Interpreter?.FireEvent(previousFocus.Element, "onblur");
+                UpdateCssInteractionState(previousFocus.Document,
+                    previousFocus.Document.HoveredElement,
+                    previousFocus.Document.ActiveElement, null, relayout: false);
+            }
+
+            var frameFocusedElement = frameView.Document.FocusedElement;
+            if (frameFocusedElement != null &&
+                !IsSameOrAncestor(frameFocusedElement, frameElement))
+            {
+                if (ReferenceEquals(_focusedInput, frameFocusedElement))
+                    BlurField(updateCssFocus: false);
+                else
+                    frameView.Interpreter?.FireEvent(frameFocusedElement, "onblur");
+                UpdateCssInteractionState(frameView.Document,
+                    frameView.Document.HoveredElement,
+                    frameView.Document.ActiveElement, null, relayout: false);
+            }
 
             // Buttons and other form controls inside a frame get the same
             // Win95 press-in state as controls on the top-level document.
@@ -7867,6 +7926,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         _focusedFrame = null;
+        _keyboardFocusFrame = null;
+        _hasKeyboardFocusContext = true;
         var fixedHit = HitTestFixedPositionedBox(_rootBox,
             x - PaintScrollX, y - PaintScrollY);
         if (fixedHit != null)
@@ -7932,7 +7993,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 return;
             }
 
-            FocusTabStop(el);
+            FocusTabStop(el, null);
 
             // Paint the native-looking Win95 press immediately.  The chrome is
             // recorded into the cached display list, so merely invalidating the
@@ -8635,18 +8696,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 : (int)Math.Round(e.Y / EffectiveZoom);
             moveInterpreter.FireEvent(moveTarget, "onmousemove",
                 moveInterpreter.CreateMouseEvent("onmousemove", clientX, clientY, 0));
-        }
-
-        // Gesture zoom changes only the temporary visual transform. Do not let
-        // it enter CSS hover/active relayout, but still update the cursor from
-        // the current hit-test result. This keeps link/text cursors responsive
-        // while the pointer is over zoomed content.
-        bool gestureCursorOnly = IsGestureZoomActive && !_selecting && !_fieldDragging;
-        if (gestureCursorOnly)
-        {
-            UpdateCursorForHit(element, hoverFrame, frameHit, doc, overTextareaScrollbar, overSelectScrollbar, mx, my);
-            Invalidate();
-            return;
         }
 
         var hoverAnchor = element != null && element.TagName == "a"
@@ -9593,7 +9642,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             Cursor = Cursors.Default;
             SetStatus("");
         }
-        if (_lastHoveredElement != null && !IsGestureZoomActive)
+        if (_lastHoveredElement != null)
         {
             var hoverJs = _lastHoveredFrame?.Interpreter ?? _jsInterpreter;
             hoverJs?.FireEvent(_lastHoveredElement, "onmouseout");
@@ -10253,6 +10302,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private static FrameScrollMetrics GetFrameScrollMetrics(LayoutBox frameBox, FrameView view)
     {
+        const float overflowTolerance = 1.5f;
         float frameW = Math.Max(1f, frameBox.Width);
         float frameH = Math.Max(1f, frameBox.Height);
         var layoutContent = GetFrameContentSize(view.RootBox, frameW, frameH);
@@ -10274,7 +10324,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         else
             vertical = contentH > frameH + 0.5f;
 
-        horizontal = contentW > frameW + 0.5f;
+        // The frame document was laid out at frameW. Do not treat the
+        // vertical scrollbar's reserved strip as horizontal overflow: unlike
+        // the top-level page, frame content is not reflowed at viewportW here.
+        horizontal = contentW > frameW + overflowTolerance;
 
         // A visible scrollbar shrinks the usable content viewport, which can
         // in turn require the other axis. Iterate to a stable pair.
@@ -10282,9 +10335,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             float vpW = Math.Max(1f, frameW - (vertical ? bar : 0f));
             float vpH = Math.Max(1f, frameH - (horizontal ? bar : 0f));
-            bool newHorizontal = view.ScrollMode == FrameScrollMode.Yes
-                ? contentW > vpW + 0.5f
-                : horizontal || contentW > vpW + 0.5f;
+            bool newHorizontal = horizontal || contentW > frameW + overflowTolerance;
             bool newVertical = view.ScrollMode == FrameScrollMode.Yes
                 ? true
                 : vertical || contentH > vpH + 0.5f;
@@ -10295,7 +10346,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         float viewportW = Math.Max(1f, frameW - (vertical ? bar : 0f));
         float viewportH = Math.Max(1f, frameH - (horizontal ? bar : 0f));
-        float maxX = Math.Max(0f, contentW - viewportW);
+        float maxX = horizontal ? Math.Max(0f, contentW - viewportW) : 0f;
         float maxY = Math.Max(0f, contentH - viewportH);
 
         const float arrow = 16f;
@@ -11356,34 +11407,120 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         if (_document == null || _rootBox == null) return;
 
-        var controls = TabNavigation.GetSequentialFocusOrder(_document)
-            .Where(IsTabStopRendered)
-            .ToList();
+        var controls = new List<(DomElement Element, FrameView? Frame)>();
+        controls.AddRange(TabNavigation.GetSequentialFocusOrder(_document)
+            .Where(element => IsTabStopRendered(element, _rootBox))
+            .Select(element => (element, (FrameView?)null)));
+        foreach (var frame in EnumerateFrameViews())
+        {
+            controls.AddRange(TabNavigation.GetSequentialFocusOrder(frame.Document)
+                .Where(element => IsTabStopRendered(element, frame.RootBox))
+                .Select(element => (element, (FrameView?)frame)));
+        }
         if (controls.Count == 0) return;
 
-        int idx = _document.FocusedElement != null
-            ? controls.IndexOf(_document.FocusedElement)
+        var current = FindFocusedDocument();
+        int idx = current.Element != null
+            ? controls.FindIndex(item => ReferenceEquals(item.Element, current.Element) &&
+                                         ReferenceEquals(item.Frame, current.Frame))
             : -1;
-        int next = TabNavigation.GetNextIndex(idx, controls.Count, direction);
+        int next;
+        if (idx >= 0)
+        {
+            next = TabNavigation.GetNextIndex(idx, controls.Count, direction);
+        }
+        else if (current.Frame != null)
+        {
+            int firstInFrame = controls.FindIndex(item =>
+                ReferenceEquals(item.Frame, current.Frame));
+            int lastInFrame = controls.FindLastIndex(item =>
+                ReferenceEquals(item.Frame, current.Frame));
+            if (firstInFrame < 0)
+                next = TabNavigation.GetNextIndex(-1, controls.Count, direction);
+            else
+                next = direction > 0 ? firstInFrame : lastInFrame;
+        }
+        else
+        {
+            next = TabNavigation.GetNextIndex(-1, controls.Count, direction);
+        }
 
-        var target = controls[next];
-        FocusTabStop(target);
+        var (target, targetFrame) = controls[next];
+        FocusTabStop(target, targetFrame, keyboardNavigation: true);
 
-        var box = FindBoxForElement(_rootBox, target);
-        if (box != null)
+        var root = targetFrame?.RootBox ?? _rootBox;
+        var box = FindBoxForElement(root, target);
+        if (box != null && targetFrame == null)
         {
             if (box.Y < _scrollOffset.Y + 20)
                 ScrollTo((int)_scrollOffset.X, (int)box.Y - 20);
             else if (box.Y > _scrollOffset.Y + ClientSize.Height - 40)
                 ScrollTo((int)_scrollOffset.X, (int)box.Y - ClientSize.Height + 40);
         }
+        else if (box != null && targetFrame != null)
+        {
+            EnsureFrameFocusVisible(targetFrame, box);
+        }
 
         Invalidate();
     }
 
-    private bool IsTabStopRendered(DomElement element)
+    private IEnumerable<FrameView> EnumerateFrameViews()
     {
-        if (FindBoxForElement(_rootBox!, element) == null) return false;
+        if (_rootBox == null)
+            yield break;
+
+        foreach (var box in _rootBox.Descendants())
+        {
+            if (box.BoxType != BoxType.Frame ||
+                !_frames.TryGetValue(box, out var view))
+                continue;
+
+            yield return view;
+            foreach (var nested in EnumerateChildFrameViews(view))
+                yield return nested;
+        }
+    }
+
+    private static IEnumerable<FrameView> EnumerateChildFrameViews(FrameView parent)
+    {
+        foreach (var (_, child) in parent.ChildFrames
+                     .OrderBy(item => item.Box.Y)
+                     .ThenBy(item => item.Box.X))
+        {
+            yield return child;
+            foreach (var nested in EnumerateChildFrameViews(child))
+                yield return nested;
+        }
+    }
+
+    private (DomDocument? Document, DomElement? Element, FrameView? Frame,
+             JsInterpreter? Interpreter) FindFocusedDocument()
+    {
+        if (_hasKeyboardFocusContext)
+        {
+            if (_keyboardFocusFrame != null)
+                return (_keyboardFocusFrame.Document,
+                    _keyboardFocusFrame.Document.FocusedElement,
+                    _keyboardFocusFrame, _keyboardFocusFrame.Interpreter);
+            return (_document, _document?.FocusedElement, null, _jsInterpreter);
+        }
+
+        if (_document?.FocusedElement is { } focused)
+            return (_document, focused, null, _jsInterpreter);
+
+        foreach (var frame in EnumerateFrameViews())
+        {
+            if (frame.Document.FocusedElement is { } frameFocused)
+                return (frame.Document, frameFocused, frame, frame.Interpreter);
+        }
+
+        return (null, null, null, null);
+    }
+
+    private static bool IsTabStopRendered(DomElement element, LayoutBox rootBox)
+    {
+        if (FindBoxForElement(rootBox, element) == null) return false;
 
         for (DomNode? node = element; node is DomElement current; node = node.Parent)
         {
@@ -11393,28 +11530,76 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return element.Style?.Visibility != VisibilityValue.Hidden;
     }
 
-    private void FocusTabStop(DomElement target)
+    private void EnsureFrameFocusVisible(FrameView frame, LayoutBox box)
     {
-        var document = _document;
-        if (document == null || ReferenceEquals(document.FocusedElement, target)) return;
+        if (TryGetFrameBoxForView(frame, out var frameBox))
+        {
+            var metrics = GetFrameScrollMetrics(frameBox, frame);
+            float nextX = frame.Scroll.X;
+            float nextY = frame.Scroll.Y;
+            if (box.X < nextX + 20)
+                nextX = box.X - 20;
+            else if (box.X + box.Width > nextX + metrics.ViewportWidth - 20)
+                nextX = box.X + box.Width - metrics.ViewportWidth + 20;
+            if (box.Y < nextY + 20)
+                nextY = box.Y - 20;
+            else if (box.Y + box.Height > nextY + metrics.ViewportHeight - 20)
+                nextY = box.Y + box.Height - metrics.ViewportHeight + 20;
 
-        var previous = document.FocusedElement;
+            frame.Scroll.X = Math.Clamp(nextX, 0, metrics.MaxScrollX);
+            frame.Scroll.Y = Math.Clamp(nextY, 0, metrics.MaxScrollY);
+            RecomposeFrameTree(frame);
+        }
+
+        if (TryGetFrameScreenRect(frame, out var rect))
+        {
+            var viewport = GetViewportSize();
+            float nextX = _scrollOffset.X;
+            float nextY = _scrollOffset.Y;
+            if (rect.Left < 0) nextX += rect.Left;
+            else if (rect.Right > viewport.Width) nextX += rect.Right - viewport.Width;
+            if (rect.Top < 0) nextY += rect.Top;
+            else if (rect.Bottom > viewport.Height) nextY += rect.Bottom - viewport.Height;
+            if (Math.Abs(nextX - _scrollOffset.X) > 0.1f ||
+                Math.Abs(nextY - _scrollOffset.Y) > 0.1f)
+                ScrollTo((int)nextX, (int)nextY);
+        }
+    }
+
+    private void FocusTabStop(DomElement target, FrameView? targetFrame,
+                              bool keyboardNavigation = false)
+    {
+        var document = targetFrame?.Document ?? _document;
+        if (document == null) return;
+        SetKeyboardFocusOutlineVisible(keyboardNavigation);
+        var current = FindFocusedDocument();
+        if (ReferenceEquals(current.Element, target) &&
+            ReferenceEquals(current.Frame, targetFrame))
+            return;
+
+        if (current.Element != null && current.Document != null)
+        {
+            if (ReferenceEquals(_focusedInput, current.Element))
+                BlurField(updateCssFocus: false);
+            else
+                current.Interpreter?.FireEvent(current.Element, "onblur");
+
+            UpdateCssInteractionState(current.Document, current.Document.HoveredElement,
+                current.Document.ActiveElement, null, relayout: false);
+        }
+
+        _keyboardFocusFrame = targetFrame;
+        _hasKeyboardFocusContext = true;
+        var js = targetFrame?.Interpreter ?? _jsInterpreter;
         if (IsEditableField(target))
         {
-            if (previous != null && !ReferenceEquals(previous, _focusedInput))
-                _jsInterpreter?.FireEvent(previous, "onblur");
-            FocusControl(target, GetFieldText(target).Length);
+            FocusControl(target, GetFieldText(target).Length, js, targetFrame);
             return;
         }
 
-        if (_focusedInput != null)
-            BlurField();
-        else if (previous != null)
-            _jsInterpreter?.FireEvent(previous, "onblur");
-
         UpdateCssInteractionState(document, document.HoveredElement,
             document.ActiveElement, target, relayout: false);
-        _jsInterpreter?.FireEvent(target, "onfocus");
+        js?.FireEvent(target, "onfocus");
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -12472,7 +12657,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 Math.Max(1f, frameBox.Width), Math.Max(1f, frameBox.Height),
                 view.Scroll.X, view.Scroll.Y,
                 printRendering ? null : view.Document.HoveredElement, true,
-                printRendering || _focusedInputFrame != view ? null : _focusedInput,
+                printRendering ? null : view.Document.FocusedElement,
                 !printRendering && _showBoxOutlines);
         }
         finally
@@ -12525,7 +12710,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             renderer.RenderToCanvas(canvas, _rootBox, _document, _fontCache, _imageCache,
                 logicalVw, logicalVh, PaintScrollX, PaintScrollY,
-                _lastHoveredElement, _blinkVisible, _showBoxOutlines, _focusedInput,
+                _lastHoveredElement, _blinkVisible, _showBoxOutlines, _document.FocusedElement,
                 zoom, clearBackground: true);
 
             using var overlay = Graphics.FromCanvas(canvas);

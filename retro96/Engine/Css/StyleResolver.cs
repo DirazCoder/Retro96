@@ -29,8 +29,12 @@ namespace Retro96.Engine.Css;
 public static class StyleResolver
 {
     private sealed record HoverSelectorEntry(CssSelector Selector, bool RequiresLayout);
-    private sealed record HoverRuleEntry(IReadOnlyList<HoverSelectorEntry> Selectors);
-    private sealed record AuthorRuleEntry(AuthorRuleIndex Index);
+    private sealed record HoverRuleEntry(
+        IReadOnlyList<HoverSelectorEntry> Selectors, long Revision,
+        string MediaType, bool StylesDisabled, float ViewportWidth);
+    private sealed record AuthorRuleEntry(
+        AuthorRuleIndex Index, long Revision, string MediaType,
+        bool StylesDisabled, float ViewportWidth);
 
     private static readonly ConditionalWeakTable<DomDocument, HoverRuleEntry> HoverRuleCache = new();
     private static readonly ConditionalWeakTable<DomDocument, AuthorRuleEntry> AuthorRuleCache = new();
@@ -44,8 +48,9 @@ public static class StyleResolver
     internal static bool HasMatchingHoverRule(DomDocument doc)
     {
         ArgumentNullException.ThrowIfNull(doc);
-        if (!HoverRuleCache.TryGetValue(doc, out var entry))
-            entry = CacheHoverRules(doc, ReadAuthorRules(doc));
+        EnsureAuthorRuleCache(doc, out _);
+        HoverRuleCache.TryGetValue(doc, out var entry);
+        if (entry == null) return false;
         if (doc.HoveredElement == null) return false;
 
         foreach (var element in HoveredElementAndAncestors(doc.HoveredElement))
@@ -66,8 +71,9 @@ public static class StyleResolver
     internal static bool HasLayoutAffectingHoverRule(DomDocument doc)
     {
         ArgumentNullException.ThrowIfNull(doc);
-        if (!HoverRuleCache.TryGetValue(doc, out var entry))
-            entry = CacheHoverRules(doc, ReadAuthorRules(doc));
+        EnsureAuthorRuleCache(doc, out _);
+        HoverRuleCache.TryGetValue(doc, out var entry);
+        if (entry == null) return false;
         if (doc.HoveredElement == null) return false;
 
         foreach (var element in HoveredElementAndAncestors(doc.HoveredElement))
@@ -87,22 +93,36 @@ public static class StyleResolver
             yield return element;
     }
 
-    private static List<CssRule> ReadAuthorRules(DomDocument doc)
+    private static List<CssRule> ReadAuthorRules(
+        DomDocument doc, float viewportWidth = 800f)
     {
         var rules = new List<CssRule>();
+        var fontFaceRules = new List<CssFontFaceRule>();
+        var pageRules = new List<CssPageRule>();
         if (doc.AuthorStylesDisabled)
+        {
+            doc.FontFaceRules = Array.Empty<CssFontFaceRule>();
+            doc.PageRules = Array.Empty<CssPageRule>();
             return rules;
+        }
+
         foreach (var element in doc.ElementDescendants())
         {
             if (element.TagName != "style") continue;
-            if (!MediaAppliesTo(element.GetAttr("media"), doc.MediaType)) continue;
+            if (!MediaAppliesTo(element.GetAttr("media"), doc.MediaType, viewportWidth)) continue;
             foreach (var text in element.Children.OfType<DomText>())
                 if (!string.IsNullOrEmpty(text.Data))
                 {
-                    var (parsedRules, _) = CssParser.Parse(text.Data, doc.MediaType);
-                    rules.AddRange(parsedRules);
+                    var parsed = CssParser.ParseStylesheet(
+                        text.Data, doc.MediaType, viewportWidth);
+                    rules.AddRange(parsed.Rules);
+                    fontFaceRules.AddRange(parsed.FontFaceRules);
+                    pageRules.AddRange(parsed.PageRules);
                 }
         }
+
+        doc.FontFaceRules = fontFaceRules;
+        doc.PageRules = pageRules;
         return rules;
     }
 
@@ -112,27 +132,16 @@ public static class StyleResolver
     /// count, print-only sheets do not).  Mirrors the CssParser @media
     /// behaviour.
     /// </summary>
-    internal static bool MediaAppliesTo(string? media, string mediaType)
+    internal static bool MediaAppliesTo(
+        string? media, string mediaType, float viewportWidth = 800f)
     {
         if (string.IsNullOrWhiteSpace(media))
             return true;
-        foreach (var part in media.Split(',', StringSplitOptions.RemoveEmptyEntries))
-        {
-            string descriptor = part.TrimStart();
-            int tokenLength = 0;
-            while (tokenLength < descriptor.Length &&
-                   (char.IsAsciiLetterOrDigit(descriptor[tokenLength]) ||
-                    descriptor[tokenLength] == '-'))
-                tokenLength++;
-            string token = descriptor[..tokenLength];
-            if (token.Equals(mediaType, StringComparison.OrdinalIgnoreCase) ||
-                token.Equals("all", StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-        return false;
+        return CssParser.MediaQueryListApplies(media, mediaType, viewportWidth, 600f);
     }
 
-    private static HoverRuleEntry CacheHoverRules(DomDocument doc, IEnumerable<CssRule> rules)
+    private static HoverRuleEntry CacheHoverRules(
+        DomDocument doc, IEnumerable<CssRule> rules, float viewportWidth = 800f)
     {
         var selectors = rules
             .SelectMany(rule => rule.Selectors
@@ -143,7 +152,9 @@ public static class StyleResolver
                     selector, rule.Declarations.Any(declaration =>
                         !IsPaintOnlyHoverProperty(declaration.Property)))))
             .ToArray();
-        var entry = new HoverRuleEntry(selectors);
+        var entry = new HoverRuleEntry(
+            selectors, doc.StyleRulesRevision, doc.MediaType,
+            doc.AuthorStylesDisabled, viewportWidth);
         lock (HoverRuleCacheLock)
         {
             HoverRuleCache.Remove(doc);
@@ -151,6 +162,46 @@ public static class StyleResolver
             return entry;
         }
     }
+
+    private static AuthorRuleEntry EnsureAuthorRuleCache(
+        DomDocument doc, out bool refreshed, float? viewportWidth = null)
+    {
+        AuthorRuleCache.TryGetValue(doc, out var current);
+        bool currentMatches =
+            current != null &&
+            current.Revision == doc.StyleRulesRevision &&
+            current.MediaType.Equals(doc.MediaType, StringComparison.OrdinalIgnoreCase) &&
+            current.StylesDisabled == doc.AuthorStylesDisabled &&
+            (viewportWidth == null || current.ViewportWidth.Equals(viewportWidth.Value));
+        if (currentMatches)
+        {
+            refreshed = false;
+            return current!;
+        }
+
+        float effectiveViewportWidth =
+            viewportWidth ?? current?.ViewportWidth ?? 800f;
+        var rules = ReadAuthorRules(doc, effectiveViewportWidth);
+        var index = new AuthorRuleIndex(rules, doc);
+        CacheHoverRules(doc, rules, effectiveViewportWidth);
+        var entry = new AuthorRuleEntry(
+            index, doc.StyleRulesRevision, doc.MediaType,
+            doc.AuthorStylesDisabled, effectiveViewportWidth);
+
+        lock (HoverRuleCacheLock)
+        {
+            AuthorRuleCache.Remove(doc);
+            AuthorRuleCache.Add(doc, entry);
+        }
+        refreshed = true;
+        return entry;
+    }
+
+    private static bool IsAuthorRuleCacheCurrent(
+        DomDocument document, AuthorRuleEntry entry) =>
+        entry.Revision == document.StyleRulesRevision &&
+        entry.MediaType.Equals(document.MediaType, StringComparison.OrdinalIgnoreCase) &&
+        entry.StylesDisabled == document.AuthorStylesDisabled;
 
     private static bool IsPaintOnlyHoverProperty(string property) =>
         property.Trim().ToLowerInvariant() is
@@ -222,32 +273,16 @@ public static class StyleResolver
         // media types — non-screen sheets are skipped (the attribute was
         // previously ignored entirely, so print-only <style> blocks
         // applied on screen).
-        var authorRules = new List<CssRule>();
-        if (!doc.AuthorStylesDisabled)
-        {
-            foreach (var styleElem in doc.ElementDescendants())
-            {
-                if (styleElem.TagName != "style")
-                    continue;
-                if (!MediaAppliesTo(styleElem.GetAttr("media"), doc.MediaType))
-                    continue;
-                foreach (var child in styleElem.Children)
-                {
-                    if (child is DomText t && !string.IsNullOrEmpty(t.Data))
-                    {
-                        var (rules, _) = CssParser.Parse(t.Data, doc.MediaType);
-                        authorRules.AddRange(rules);
-                    }
-                }
-            }
-        }
+        var authorRules = ReadAuthorRules(doc, viewportWidth);
 
-        CacheHoverRules(doc, authorRules);
+        CacheHoverRules(doc, authorRules, viewportWidth);
         var ruleIndex = new AuthorRuleIndex(authorRules, doc);
         lock (HoverRuleCacheLock)
         {
             AuthorRuleCache.Remove(doc);
-            AuthorRuleCache.Add(doc, new AuthorRuleEntry(ruleIndex));
+            AuthorRuleCache.Add(doc, new AuthorRuleEntry(
+                ruleIndex, doc.StyleRulesRevision, doc.MediaType,
+                doc.AuthorStylesDisabled, viewportWidth));
         }
         ResolveDocument(doc, ruleIndex, viewportWidth);
     }
@@ -255,19 +290,21 @@ public static class StyleResolver
     internal static void ResolveInteractionStyles(DomDocument doc, float viewportWidth = 800f)
     {
         ArgumentNullException.ThrowIfNull(doc);
-        if (AuthorRuleCache.TryGetValue(doc, out var cached))
+        var cached = EnsureAuthorRuleCache(doc, out bool refreshed, viewportWidth);
+        if (!refreshed)
         {
             ResolveDocument(doc, cached.Index, viewportWidth);
             return;
         }
 
-        Resolve(doc, viewportWidth);
+        ResolveDocument(doc, cached.Index, viewportWidth);
     }
 
     private static void ResolveDocument(
         DomDocument doc, AuthorRuleIndex ruleIndex, float viewportWidth)
     {
-        int activeBaseFontSize = doc.BaseFontSize;
+        doc.BaseFontSize = 3;
+        int activeBaseFontSize = 3;
         ResolveNode(doc, null, ruleIndex, doc, viewportWidth, ref activeBaseFontSize);
         int quoteDepth = 0;
         ResolveGeneratedContent(
@@ -289,19 +326,34 @@ public static class StyleResolver
     {
         if (!AuthorRuleCache.TryGetValue(document, out var cached))
             return false;
+        if (!IsAuthorRuleCacheCurrent(document, cached) ||
+            !cached.ViewportWidth.Equals(viewportWidth))
+        {
+            cached = EnsureAuthorRuleCache(document, out _, viewportWidth);
+            ResolveDocument(document, cached.Index, viewportWidth);
+            return true;
+        }
 
         var parentStyle = (element.Parent as DomElement)?.Style;
-        int activeBaseFontSize = document.BaseFontSize;
-        ResolveNode(element, parentStyle, cached.Index, document,
-            viewportWidth, ref activeBaseFontSize);
+        int activeBaseFontSize = GetActiveBaseFontSizeBefore(element, document);
+        int documentBaseFontSize = document.BaseFontSize;
+        try
+        {
+            document.BaseFontSize = activeBaseFontSize;
+            ResolveNode(element, parentStyle, cached.Index, document,
+                viewportWidth, ref activeBaseFontSize);
+        }
+        finally
+        {
+            document.BaseFontSize = documentBaseFontSize;
+        }
         return true;
     }
 
     internal static bool HasMatchingImportantRule(
         DomElement element, DomDocument document, string property)
     {
-        if (!AuthorRuleCache.TryGetValue(document, out var cached))
-            return true;
+        var cached = EnsureAuthorRuleCache(document, out _);
         if (!cached.Index.HasImportantDeclaration(property))
             return false;
 
@@ -323,8 +375,7 @@ public static class StyleResolver
     internal static bool HasStyleAttributeSelector(
         DomElement element, DomDocument document)
     {
-        if (!AuthorRuleCache.TryGetValue(document, out var cached))
-            return true;
+        var cached = EnsureAuthorRuleCache(document, out _);
 
         return cached.Index.ForTag(element.TagName)
             .SelectMany(rule => rule.Selectors)
@@ -336,8 +387,8 @@ public static class StyleResolver
     internal static bool HasSiblingDependentSelector(
         DomElement element, DomDocument document, string newClass)
     {
-        return !AuthorRuleCache.TryGetValue(document, out var cached) ||
-            cached.Index.HasSiblingDependentSelector(element, newClass);
+        var cached = EnsureAuthorRuleCache(document, out _);
+        return cached.Index.HasSiblingDependentSelector(element, newClass);
     }
 
     private static readonly QuotePair[] DefaultQuotes =
@@ -346,38 +397,75 @@ public static class StyleResolver
         new("\u2018", "\u2019")
     ];
 
-    private static void ResolveGeneratedContent(
+    private static List<string> ResolveGeneratedContent(
         DomNode node, Dictionary<string, List<int>> counters, ref int quoteDepth)
     {
         if (node is DomElement element)
         {
             var style = element.Style;
-            var resetScopes = new List<string>();
-            ApplyCounterActions(counters, style?.CounterReset, reset: true, resetScopes);
-            ApplyCounterActions(counters, style?.CounterIncrement, reset: false);
-            ResolvePseudoContent(element, style?.GeneratedBefore, counters, ref quoteDepth);
+            var elementScopes = new List<string>();
+            ApplyCounterActions(counters, style?.CounterReset, reset: true, elementScopes);
+            ApplyCounterActions(
+                counters, style?.CounterIncrement, reset: false, elementScopes);
 
-            foreach (var child in element.Children)
-                ResolveGeneratedContent(child, counters, ref quoteDepth);
+            var childScopes = ResolvePseudoContent(
+                element, style?.GeneratedBefore, counters, ref quoteDepth);
+            childScopes = ResolveGeneratedChildren(
+                element.Children, counters, ref quoteDepth, childScopes);
 
-            ResolvePseudoContent(element, style?.GeneratedAfter, counters, ref quoteDepth);
-            PopCounterScopes(counters, resetScopes);
-            return;
+            var afterScopes = ResolvePseudoContent(
+                element, style?.GeneratedAfter, counters, ref quoteDepth);
+            PopCounterScopes(counters, afterScopes);
+            PopCounterScopes(counters, childScopes);
+            return elementScopes;
         }
 
-        foreach (var child in node.Children)
-            ResolveGeneratedContent(child, counters, ref quoteDepth);
+        var rootScopes = ResolveGeneratedChildren(
+            node.Children, counters, ref quoteDepth);
+        PopCounterScopes(counters, rootScopes);
+        return new List<string>();
     }
 
-    private static void ResolvePseudoContent(DomElement element, ComputedStyle? pseudo,
+    private static List<string> ResolveGeneratedChildren(
+        IEnumerable<DomNode> children, Dictionary<string, List<int>> counters,
+        ref int quoteDepth, List<string>? activeScopes = null)
+    {
+        var scopes = activeScopes ?? new List<string>();
+        foreach (var child in children)
+        {
+            if (child is DomElement element && element.Style?.CounterReset is { } resets)
+            {
+                foreach (var action in resets)
+                    PopSiblingCounterScopes(counters, scopes, action.Name);
+            }
+
+            scopes.AddRange(ResolveGeneratedContent(child, counters, ref quoteDepth));
+        }
+        return scopes;
+    }
+
+    private static void PopSiblingCounterScopes(
+        Dictionary<string, List<int>> counters, List<string> siblingScopes, string name)
+    {
+        for (int i = siblingScopes.Count - 1; i >= 0; i--)
+        {
+            if (!siblingScopes[i].Equals(name, StringComparison.Ordinal))
+                continue;
+            PopCounterScope(counters, name);
+            siblingScopes.RemoveAt(i);
+        }
+    }
+
+    private static List<string> ResolvePseudoContent(DomElement element, ComputedStyle? pseudo,
         Dictionary<string, List<int>> counters, ref int quoteDepth)
     {
         if (pseudo?.Content == null)
-            return;
+            return new List<string>();
 
         var resetScopes = new List<string>();
         ApplyCounterActions(counters, pseudo.CounterReset, reset: true, resetScopes);
-        ApplyCounterActions(counters, pseudo.CounterIncrement, reset: false);
+        ApplyCounterActions(
+            counters, pseudo.CounterIncrement, reset: false, resetScopes);
 
         var text = new System.Text.StringBuilder();
         IReadOnlyList<QuotePair> quotePairs =
@@ -434,7 +522,7 @@ public static class StyleResolver
         }
 
         pseudo.ResolvedGeneratedContentText = text.ToString();
-        PopCounterScopes(counters, resetScopes);
+        return resetScopes;
     }
 
     private static void ApplyCounterActions(
@@ -454,9 +542,11 @@ public static class StyleResolver
             else
             {
                 if (!counters.TryGetValue(action.Name, out var values) || values.Count == 0)
-                    counters[action.Name] = values = new List<int> { action.Value };
-                else
-                    values[^1] += action.Value;
+                {
+                    counters[action.Name] = values = new List<int> { 0 };
+                    resetScopes?.Add(action.Name);
+                }
+                values[^1] += action.Value;
             }
         }
     }
@@ -468,14 +558,17 @@ public static class StyleResolver
         Dictionary<string, List<int>> counters, List<string> resetScopes)
     {
         for (int i = resetScopes.Count - 1; i >= 0; i--)
-        {
-            string name = resetScopes[i];
-            if (!counters.TryGetValue(name, out var values) || values.Count == 0)
-                continue;
-            values.RemoveAt(values.Count - 1);
-            if (values.Count == 0)
-                counters.Remove(name);
-        }
+            PopCounterScope(counters, resetScopes[i]);
+    }
+
+    private static void PopCounterScope(
+        Dictionary<string, List<int>> counters, string name)
+    {
+        if (!counters.TryGetValue(name, out var values) || values.Count == 0)
+            return;
+        values.RemoveAt(values.Count - 1);
+        if (values.Count == 0)
+            counters.Remove(name);
     }
 
     private static string FormatCounter(int value, string format) =>
@@ -687,59 +780,73 @@ public static class StyleResolver
             int order = 0;
             foreach (var rule in authorRules.ForTag(elem.TagName))
             {
-                foreach (var selector in rule.Selectors)
+                var matchingSelectors = rule.Selectors
+                    .Where(selector => selector.Matches(elem))
+                    .GroupBy(selector => selector.PseudoElementName ?? "",
+                        StringComparer.OrdinalIgnoreCase);
+                foreach (var selectorGroup in matchingSelectors)
                 {
-                    if (selector.Matches(elem))
+                    var selectors = selectorGroup.ToArray();
+                    if (selectors.Length == 0)
+                        continue;
+                    string? pseudo = selectors[0].PseudoElementName;
+                    var specificity = selectors.Max(selector => selector.Specificity);
+                    foreach (var decl in rule.Declarations)
                     {
-                        string? pseudo = selector.PseudoElementName;
-                        foreach (var decl in rule.Declarations)
+                        if (pseudo != null)
                         {
-                            if (pseudo != null)
-                            {
-                                var target = decl.Important
-                                    ? pseudoImportantDecls ??= new(StringComparer.OrdinalIgnoreCase)
-                                    : pseudoNormalDecls ??= new(StringComparer.OrdinalIgnoreCase);
-                                if (!target.TryGetValue(pseudo, out var list))
-                                    target[pseudo] = list = new();
-                                list.Add((decl, selector.Specificity, order));
-                            }
-                            else if (decl.Important)
-                                (importantDecls ??= new()).Add((decl, selector.Specificity, order));
-                            else
-                                (normalDecls ??= new()).Add((decl, selector.Specificity, order));
-                            order++;
+                            var target = decl.Important
+                                ? pseudoImportantDecls ??= new(StringComparer.OrdinalIgnoreCase)
+                                : pseudoNormalDecls ??= new(StringComparer.OrdinalIgnoreCase);
+                            if (!target.TryGetValue(pseudo, out var list))
+                                target[pseudo] = list = new();
+                            list.Add((decl, specificity, order));
                         }
-                        break;
+                        else if (decl.Important)
+                            (importantDecls ??= new()).Add((decl, specificity, order));
+                        else
+                            (normalDecls ??= new()).Add((decl, specificity, order));
+                        order++;
                     }
                 }
             }
-            if (normalDecls != null)
-                foreach (var (decl, _, _) in
-                         normalDecls.OrderBy(x => x.Spec).ThenBy(x => x.Order))
-                    style.Apply(decl, parentFs, viewportWidth,
-                        parentStyle?.FontWeight ?? FontWeightValue.Normal, parentStyle);
-
             // 3. Inline STYLE= — outranks non-important author rules.
             var inlineStyle = doc.AuthorStylesDisabled ? null : elem.GetAttr("style");
-            if (!string.IsNullOrEmpty(inlineStyle))
+            var inlineDecls = string.IsNullOrEmpty(inlineStyle)
+                ? new List<CssDeclaration>()
+                : CssParser.ParseInlineStyle(inlineStyle);
+            foreach (var decl in inlineDecls)
             {
-                foreach (var decl in CssParser.ParseInlineStyle(inlineStyle))
-                {
-                    if (decl.Important)
-                        (importantDecls ??= new()).Add((decl, (1_000_000, 0, 0), int.MaxValue));
-                    else
-                        style.Apply(decl, parentFs, viewportWidth,
-                            parentStyle?.FontWeight ?? FontWeightValue.Normal, parentStyle);
-                }
+                if (decl.Important)
+                    (importantDecls ??= new()).Add((decl, (1_000_000, 0, 0), int.MaxValue));
             }
 
-            // 3b. !important tier — beats every non-important declaration,
-            //     inline included.
-            if (importantDecls != null)
-                foreach (var (decl, _, _) in
-                         importantDecls.OrderBy(x => x.Spec).ThenBy(x => x.Order))
-                    style.Apply(decl, parentFs, viewportWidth,
-                        parentStyle?.FontWeight ?? FontWeightValue.Normal, parentStyle);
+            var normalDeclarations = normalDecls?
+                .OrderBy(x => x.Spec).ThenBy(x => x.Order)
+                .Select(x => x.Decl) ?? Enumerable.Empty<CssDeclaration>();
+            var inlineNormalDeclarations = inlineDecls.Where(declaration => !declaration.Important);
+            var importantDeclarations = importantDecls?
+                .OrderBy(x => x.Spec).ThenBy(x => x.Order)
+                .Select(x => x.Decl) ?? Enumerable.Empty<CssDeclaration>();
+
+            foreach (var declaration in normalDeclarations
+                .Where(IsFontDependentDeclaration)
+                .Concat(inlineNormalDeclarations.Where(IsFontDependentDeclaration))
+                .Concat(importantDeclarations.Where(IsFontDependentDeclaration)))
+                style.Apply(declaration, parentFs, viewportWidth,
+                    parentStyle?.FontWeight ?? FontWeightValue.Normal, parentStyle);
+
+            foreach (var declaration in normalDeclarations
+                .Where(declaration => !IsFontDependentDeclaration(declaration))
+                .Concat(inlineNormalDeclarations.Where(declaration =>
+                    !IsFontDependentDeclaration(declaration)))
+                .Concat(importantDeclarations.Where(declaration =>
+                    !IsFontDependentDeclaration(declaration)))
+                )
+            {
+                style.Apply(declaration, parentFs, viewportWidth,
+                    parentStyle?.FontWeight ?? FontWeightValue.Normal, parentStyle);
+            }
 
             if (activeBaseFontSize != 3 && !style.OwnFontSize &&
                 elem.TagName is not ("h1" or "h2" or "h3" or "h4" or "h5" or "h6" or
@@ -756,6 +863,7 @@ public static class StyleResolver
             // keeps BASEFONT ahead of the <font size=+n> elements that
             // read it.
             ApplyHtmlAttributes(elem, style, doc);
+            ResolveCurrentColorBorders(style);
 
             if (style.BorderTopStyle is BorderStyleValue.None or BorderStyleValue.Hidden)
                 style.BorderTopWidth = 0f;
@@ -815,6 +923,38 @@ public static class StyleResolver
         }
     }
 
+    private static bool IsFontDependentDeclaration(CssDeclaration declaration) =>
+        declaration.Property.Trim().ToLowerInvariant() is
+            "font" or "font-family" or "font-size" or "font-weight" or
+            "font-style" or "font-variant" or "font-size-adjust" or
+            "font-stretch" or "line-height";
+
+    private static void ResolveCurrentColorBorders(ComputedStyle style)
+    {
+        if (style.BorderTopColor == Color.Empty) style.BorderTopColor = style.Color;
+        if (style.BorderRightColor == Color.Empty) style.BorderRightColor = style.Color;
+        if (style.BorderBottomColor == Color.Empty) style.BorderBottomColor = style.Color;
+        if (style.BorderLeftColor == Color.Empty) style.BorderLeftColor = style.Color;
+    }
+
+    private static int GetActiveBaseFontSizeBefore(
+        DomElement element, DomDocument document)
+    {
+        int activeBaseFontSize = 3;
+        foreach (var candidate in document.ElementDescendants())
+        {
+            if (ReferenceEquals(candidate, element))
+                break;
+            if (candidate.TagName == "basefont" &&
+                candidate.GetAttr("size") is { Length: > 0 } size)
+            {
+                activeBaseFontSize = Math.Clamp(
+                    ParseHtmlFontSize(size, 3, activeBaseFontSize), 1, 7);
+            }
+        }
+        return activeBaseFontSize;
+    }
+
     private static void ApplyPseudoStyle(
         ComputedStyle baseStyle,
         Dictionary<string, List<(CssDeclaration Decl, (int b, int c, int d) Spec, int Order)>>? normal,
@@ -830,13 +970,50 @@ public static class StyleResolver
             return;
 
         var pseudo = baseStyle.Clone();
+        bool applied = false;
         if (normalList != null)
             foreach (var (decl, _, _) in normalList.OrderBy(x => x.Spec).ThenBy(x => x.Order))
-                pseudo.Apply(decl, baseStyle.FontSize, viewportWidth, baseStyle.FontWeight, baseStyle);
+                if (IsAllowedPseudoProperty(name, decl.Property))
+                {
+                    pseudo.Apply(decl, baseStyle.FontSize, viewportWidth,
+                        baseStyle.FontWeight, baseStyle);
+                    applied = true;
+                }
         if (importantList != null)
             foreach (var (decl, _, _) in importantList.OrderBy(x => x.Spec).ThenBy(x => x.Order))
-                pseudo.Apply(decl, baseStyle.FontSize, viewportWidth, baseStyle.FontWeight, baseStyle);
-        assign(pseudo);
+                if (IsAllowedPseudoProperty(name, decl.Property))
+                {
+                    pseudo.Apply(decl, baseStyle.FontSize, viewportWidth,
+                        baseStyle.FontWeight, baseStyle);
+                    applied = true;
+                }
+        if (applied)
+            assign(pseudo);
+    }
+
+    private static bool IsAllowedPseudoProperty(string pseudo, string property)
+    {
+        string normalized = property.Trim().ToLowerInvariant();
+        bool common = normalized is "font" or "color" or "background" or
+            "text-decoration" or "vertical-align" or "text-transform" or
+            "line-height" or "text-shadow" or "clear" ||
+            normalized.StartsWith("font-", StringComparison.Ordinal) ||
+            normalized.StartsWith("background-", StringComparison.Ordinal);
+
+        if (pseudo.Equals("first-line", StringComparison.OrdinalIgnoreCase))
+            return common || normalized is "word-spacing" or "letter-spacing";
+        if (!pseudo.Equals("first-letter", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        return common ||
+            normalized is "float" or "margin" or "padding" or "border" or
+                "border-width" or "border-style" or "border-color" ||
+            normalized.StartsWith("margin-", StringComparison.Ordinal) ||
+            normalized.StartsWith("padding-", StringComparison.Ordinal) ||
+            normalized.StartsWith("border-top", StringComparison.Ordinal) ||
+            normalized.StartsWith("border-right", StringComparison.Ordinal) ||
+            normalized.StartsWith("border-bottom", StringComparison.Ordinal) ||
+            normalized.StartsWith("border-left", StringComparison.Ordinal);
     }
 
     // ─────────────────────────────────────────────────────────────────────

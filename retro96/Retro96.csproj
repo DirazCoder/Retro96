@@ -93,6 +93,8 @@
        Keeping the contract in the host also means the sandbox worker can hand the host
        assembly to PluginAssemblyLoadContext for the shared API type identity. -->
   <ItemGroup>
+    <PackageReference Include="AngleSharp" Version="1.11.0" />
+    <PackageReference Include="Scintilla5.NET" Version="7.1.1" />
     <PackageReference Include="SkiaSharp" Version="4.153.1" />
     <PackageReference Include="SkiaSharp.Views.WindowsForms" Version="4.153.1" />
     <PackageReference Include="Svg.Skia" Version="5.2.3" />

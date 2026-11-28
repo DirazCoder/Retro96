@@ -49,10 +49,19 @@ public abstract class DomNode
     {
         if (child == null) return;
         if (WouldCreateCycle(child)) return;
+        var oldDocument = child.OwnerDocument();
+        var newDocument = OwnerDocument();
+        bool affectsStyles = AffectsStyleRules(child, this);
         if (child.Parent != null)
             child.Parent.Children.Remove(child);
         child.Parent = this;
         Children.Add(child);
+        if (affectsStyles)
+        {
+            oldDocument?.MarkStyleRulesChanged();
+            if (!ReferenceEquals(oldDocument, newDocument))
+                newDocument?.MarkStyleRulesChanged();
+        }
     }
 
     public void InsertBefore(DomNode newNode, DomNode? referenceNode)
@@ -64,19 +73,37 @@ public abstract class DomNode
             return;
         }
         if (WouldCreateCycle(newNode)) return;
-        if (newNode.Parent != null)
-            newNode.Parent.Children.Remove(newNode);
 
         int idx = Children.IndexOf(referenceNode);
         if (idx < 0)
         {
             AppendChild(newNode);
+            return;
         }
-        else
+
+        var oldDocument = newNode.OwnerDocument();
+        var newDocument = OwnerDocument();
+        bool affectsStyles = AffectsStyleRules(newNode, this);
+        if (newNode.Parent != null)
+            newNode.Parent.Children.Remove(newNode);
+
+        newNode.Parent = this;
+        Children.Insert(idx, newNode);
+        if (affectsStyles)
         {
-            newNode.Parent = this;
-            Children.Insert(idx, newNode);
+            oldDocument?.MarkStyleRulesChanged();
+            if (!ReferenceEquals(oldDocument, newDocument))
+                newDocument?.MarkStyleRulesChanged();
         }
+    }
+
+    private static bool AffectsStyleRules(DomNode node, DomNode targetParent)
+    {
+        if (targetParent is DomElement { TagName: "style" })
+            return true;
+        if (node.Parent is DomElement { TagName: "style" })
+            return true;
+        return node.ElementDescendants().Any(e => e.TagName == "style");
     }
 
     /// <summary>
@@ -95,8 +122,15 @@ public abstract class DomNode
 
     public void RemoveChild(DomNode child)
     {
-        if (child != null && Children.Remove(child))
+        if (child == null) return;
+        var document = child.OwnerDocument();
+        bool affectsStyles = AffectsStyleRules(child, this);
+        if (Children.Remove(child))
+        {
             child.Parent = null;
+            if (affectsStyles)
+                document?.MarkStyleRulesChanged();
+        }
     }
 
     /// <summary>Walk the entire subtree (depth-first pre-order), including this node.</summary>
@@ -127,27 +161,35 @@ public abstract class DomNode
         return null;
     }
 
-    // CSS selector queries (first match / all matches over the subtree).
+    // CSS selector queries (first match / all matches over strict descendants).
     public DomElement? QuerySelector(string selector)
     {
         var selectors = CssSelector.ParseSelector(selector);
-        return ElementDescendants().FirstOrDefault(e => selectors.Any(s => s.Matches(e)));
+        if (selectors.Count == 0) return null;
+        return Descendants().Skip(1).OfType<DomElement>()
+            .FirstOrDefault(e => selectors.Any(s => s.Matches(e)));
     }
 
     public IEnumerable<DomElement> QuerySelectorAll(string selector)
     {
         var selectors = CssSelector.ParseSelector(selector);
-        return ElementDescendants().Where(e => selectors.Any(s => s.Matches(e)));
+        if (selectors.Count == 0) return Enumerable.Empty<DomElement>();
+        return Descendants().Skip(1).OfType<DomElement>()
+            .Where(e => selectors.Any(s => s.Matches(e)));
     }
 }
 
 /// <summary>
-/// The document node.  Carries document-wide state that the 1996 engine must
+/// The document node.  Carries document-wide state that the 1996-1999 engine must
 /// track: title, base URL/target, charset, body colour attributes, base font
 /// size (BASEFONT), visited-link set and the cookie store.
 /// </summary>
 public class DomDocument : DomNode
 {
+    public long StyleRulesRevision { get; private set; }
+
+    internal void MarkStyleRulesChanged() => StyleRulesRevision++;
+
     public string       Title        { get; set; } = "";
     public ParsedUrl?   BaseUrl      { get; set; }
     public float        TextSizeScale { get; set; } = 1f;
@@ -156,6 +198,10 @@ public class DomDocument : DomNode
     public string       QuirksMode   { get; set; } = "html32";
     public bool         AuthorStylesDisabled { get; set; }
     public string       MediaType    { get; set; } = "screen";
+    public IReadOnlyList<CssFontFaceRule> FontFaceRules { get; internal set; } =
+        Array.Empty<CssFontFaceRule>();
+    public IReadOnlyList<CssPageRule> PageRules { get; internal set; } =
+        Array.Empty<CssPageRule>();
 
     /// <summary>True when the shell executes inline scripts for this
     /// document — gates &lt;noscript&gt; visibility (hidden with JS on,
@@ -275,16 +321,24 @@ public class DomElement : DomNode
     /// <summary>Set or remove a boolean-ish attribute.</summary>
     public void SetAttr(string name, string? value)
     {
+        string? previous = GetAttr(name);
+        if (string.Equals(previous, value, StringComparison.Ordinal))
+            return;
         if (value == null) Attrs.Remove(name);
         else Attrs[name] = value;
+        if ((TagName == "style" &&
+             name.Equals("media", StringComparison.OrdinalIgnoreCase)) ||
+            (TagName == "basefont" &&
+             name.Equals("size", StringComparison.OrdinalIgnoreCase)))
+            OwnerDocument()?.MarkStyleRulesChanged();
     }
 
     /// <summary>
-    /// Concatenated text of all Text descendants.  style/script/noscript
-    /// subtrees are skipped ENTIRELY — the old walker only skipped the
-    /// element node itself and still picked up its Text children, so
-    /// script and stylesheet SOURCE leaked into every InnerText read
-    /// (button labels, option text, JS-visible innerText).
+    /// Concatenated text of all Text descendants.  Non-rendering subtrees
+    /// (style/script/noscript/xml/comment/noembed/nolayer/server) are skipped
+    /// ENTIRELY — the old walker only skipped the element node itself and
+    /// still picked up its Text children, so script, stylesheet, and data-island
+    /// SOURCE leaked into every InnerText read.
     /// </summary>
     public string InnerText
     {
@@ -306,7 +360,8 @@ public class DomElement : DomNode
                     sb.Append(textNode.Data);
                     break;
                 case DomElement elem:
-                    if (elem.TagName is not ("style" or "script" or "noscript"))
+                    if (elem.TagName is not ("style" or "script" or "noscript" or
+                        "xml" or "comment" or "noembed" or "nolayer" or "server"))
                         AppendInnerTextFrom(elem, sb);
                     break;
             }
@@ -316,7 +371,20 @@ public class DomElement : DomNode
 
 public class DomText : DomNode
 {
-    public string Data { get; set; } = "";
+    private string _data = "";
+    public string Data
+    {
+        get => _data;
+        set
+        {
+            string normalized = value ?? "";
+            if (_data == normalized)
+                return;
+            _data = normalized;
+            if (Parent is DomElement { TagName: "style" } style)
+                style.OwnerDocument()?.MarkStyleRulesChanged();
+        }
+    }
 
     public DomText()
     {
@@ -325,7 +393,7 @@ public class DomText : DomNode
 
     public DomText(string data) : this()
     {
-        Data = data;
+        _data = data ?? "";
     }
 }
 
@@ -335,7 +403,7 @@ public class DomComment : DomNode
 
     public DomComment(string text)
     {
-        Text = text;
+        Text = text ?? "";
         NodeType = NodeType.Comment;
     }
 }
@@ -346,7 +414,7 @@ public class DomDoctype : DomNode
 
     public DomDoctype(string rawText)
     {
-        RawText = rawText;
+        RawText = rawText ?? "";
         NodeType = NodeType.Doctype;
     }
 }

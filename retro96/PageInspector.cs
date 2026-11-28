@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using System.Collections.Generic;
 using System.Windows.Forms;
+using System.Globalization;
 using WinFormsTimer = System.Windows.Forms.Timer;
 using EngColor = Retro96.Drawing.Color;
 using EngColorTranslator = Retro96.Drawing.ColorTranslator;
@@ -11,6 +12,9 @@ using EngRectangleF = Retro96.Drawing.RectangleF;
 using Retro96.Engine.Css;
 using Retro96.Engine.Dom;
 using Retro96.Engine.Layout;
+using AngleSharp.Html;
+using AngleSharp.Html.Parser;
+using ScintillaNET;
 
 namespace Retro96;
 
@@ -19,21 +23,9 @@ public class PageInspector : Form
 {
     private sealed record ConsoleLine(string Level, string Message, DateTime Timestamp);
 
-    private sealed class SourceEditor : TextBox
+    private sealed class SourceEditor : Scintilla
     {
         public event Action? ApplyRequested;
-
-        protected override void OnMouseEnter(EventArgs e)
-        {
-            base.OnMouseEnter(e);
-            if (CanFocus && !Focused) Focus();
-        }
-
-        protected override void OnMouseWheel(MouseEventArgs e)
-        {
-            if (CanFocus && !Focused) Focus();
-            base.OnMouseWheel(e);
-        }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
@@ -51,6 +43,10 @@ public class PageInspector : Form
     private static readonly List<ConsoleLine> ConsoleLines = new();
     private static readonly object ConsoleLock = new();
     private static event Action? ConsoleUpdated;
+    private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "br", "img", "meta", "link", "input", "hr"
+    };
 
     // FIX: fonts were allocated per control and never disposed — Control.Dispose
     // does NOT dispose Font.  Two shared instances, disposed with the form.
@@ -95,27 +91,6 @@ public class PageInspector : Form
     private DomDocument? _inspectedDocument;
     private int _activeTab;
 
-    private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "br", "img", "meta", "link", "input", "hr"
-    };
-
-    private static readonly HashSet<string> BlockSourceElements =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            "address", "blockquote", "body", "caption", "center", "dd", "dir",
-            "div", "dl", "dt", "fieldset", "form", "frameset", "h1", "h2",
-            "h3", "h4", "h5", "h6", "head", "hr", "html", "li", "menu",
-            "ol", "p", "pre", "table", "tbody", "td", "tfoot", "th", "thead",
-            "tr", "ul"
-        };
-
-    private static readonly HashSet<string> RawTextSourceElements =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            "listing", "plaintext", "pre", "script", "style", "textarea", "xmp"
-        };
-
     public static void PublishConsole(string level, string message, DateTime timestamp)
     {
         lock (ConsoleLock)
@@ -139,7 +114,20 @@ public class PageInspector : Form
         BackColor = SystemColors.Control;
         ForeColor = Color.FromArgb(35, 42, 52);
 
-        var commands = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, Padding = new Padding(5, 3, 5, 3) };
+        var commands = new ToolStrip
+        {
+            Dock = DockStyle.Fill,
+            CanOverflow = true,
+            GripStyle = ToolStripGripStyle.Hidden,
+            Padding = new Padding(5, 2, 5, 2)
+        };
+        var findCommands = new ToolStrip
+        {
+            Dock = DockStyle.Fill,
+            CanOverflow = true,
+            GripStyle = ToolStripGripStyle.Hidden,
+            Padding = new Padding(5, 2, 5, 2)
+        };
         var refresh = new ToolStripButton("Refresh");
         var expand = new ToolStripButton("Expand all");
         var collapse = new ToolStripButton("Collapse all");
@@ -164,16 +152,20 @@ public class PageInspector : Form
         commands.Items.Add(new ToolStripSeparator());
         commands.Items.Add(expand);
         commands.Items.Add(collapse);
+        commands.Items.Add(new ToolStripSeparator());
         commands.Items.Add(parent);
         commands.Items.Add(copy);
+        commands.Items.Add(new ToolStripSeparator());
         commands.Items.Add(clearConsole);
         commands.Items.Add(clearNetwork);
-        commands.Items.Add(applySource);
         commands.Items.Add(new ToolStripSeparator());
-        commands.Items.Add(new ToolStripLabel("Find:"));
-        commands.Items.Add(_search);
-        commands.Items.Add(new ToolStripControlHost(_showBoxes));
-        commands.Items.Add(_selectionLabel);
+        commands.Items.Add(applySource);
+
+        findCommands.Items.Add(new ToolStripLabel("Find:"));
+        findCommands.Items.Add(_search);
+        findCommands.Items.Add(new ToolStripSeparator());
+        findCommands.Items.Add(new ToolStripControlHost(_showBoxes));
+        findCommands.Items.Add(_selectionLabel);
 
         refresh.Click += (s, e) => RefreshInspector();
         expand.Click += (s, e) => _tree.ExpandAll();
@@ -233,10 +225,12 @@ public class PageInspector : Form
         ConfigureTextBox(_source);
         ConfigureConsoleList();
         ConfigureSourceEditor();
-        _sources.BackColor = Color.White;
-        _sources.ForeColor = Color.FromArgb(30, 35, 42);
-        _sources.AcceptsTab = true;
-        _sources.TextChanged += (s, e) =>
+        _sources.Insert += (s, e) =>
+        {
+            if (_loadingSource) return;
+            UpdateSourceDirtyState();
+        };
+        _sources.Delete += (s, e) =>
         {
             if (_loadingSource) return;
             UpdateSourceDirtyState();
@@ -252,14 +246,19 @@ public class PageInspector : Form
 
         _summary.AutoSize = false;
         _summary.Dock = DockStyle.Top;
-        _summary.Height = 72;
-        _summary.Padding = new Padding(12, 7, 12, 5);
+        _summary.Height = 60;
+        _summary.Padding = new Padding(12, 4, 12, 4);
+        _summary.TextAlign = ContentAlignment.MiddleLeft;
+        _summary.AutoEllipsis = true;
         _summary.Font = _uiFont;
         _summary.BackColor = Color.FromArgb(245, 247, 250);
 
         _crumbs.Dock = DockStyle.Bottom;
-        _crumbs.Height = 22;
-        _crumbs.Padding = new Padding(12, 3, 12, 0);
+        _crumbs.AutoSize = false;
+        _crumbs.Height = 28;
+        _crumbs.TextAlign = ContentAlignment.MiddleLeft;
+        _crumbs.Padding = new Padding(12, 0, 12, 0);
+        _crumbs.AutoEllipsis = true;
         _crumbs.ForeColor = Color.FromArgb(80, 90, 105);
         _crumbs.BackColor = Color.FromArgb(235, 238, 243);
 
@@ -293,10 +292,26 @@ public class PageInspector : Form
             RefreshToolTab(_activeTab);
         };
 
+        var toolbar = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+        toolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        toolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        toolbar.Controls.Add(commands, 0, 0);
+        toolbar.Controls.Add(findCommands, 0, 1);
+
         Controls.Add(tabs);
         Controls.Add(_crumbs);
         Controls.Add(_summary);
-        Controls.Add(commands);
+        Controls.Add(toolbar);
 
         Load += (s, e) =>
         {
@@ -397,13 +412,24 @@ public class PageInspector : Form
             Dock = DockStyle.Top,
             Height = 36,
             BackColor = Color.FromArgb(238, 241, 245),
-            ColumnCount = 2,
+            ColumnCount = 3,
             RowCount = 1,
             Padding = new Padding(4, 2, 4, 2)
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88f));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88f));
         bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+        var formatSourceButton = new Button
+        {
+            Dock = DockStyle.Fill,
+            Text = "Format",
+            FlatStyle = FlatStyle.System,
+            AutoSize = false,
+            Margin = new Padding(3, 1, 1, 1),
+            UseVisualStyleBackColor = true
+        };
+        formatSourceButton.Click += (s, e) => FormatSource();
         _applySourcePanelButton = new Button
         {
             Dock = DockStyle.Fill,
@@ -418,13 +444,14 @@ public class PageInspector : Form
         var hint = new Label
         {
             Dock = DockStyle.Fill,
-            Text = "Editable live page source — Ctrl+S or Apply",
+            Text = "Editable live page source — Format, then Ctrl+S or Apply",
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(5, 0, 0, 0),
             ForeColor = Color.FromArgb(75, 84, 96)
         };
         bar.Controls.Add(hint, 0, 0);
-        bar.Controls.Add(_applySourcePanelButton, 1, 0);
+        bar.Controls.Add(formatSourceButton, 1, 0);
+        bar.Controls.Add(_applySourcePanelButton, 2, 0);
         panel.Controls.Add(_sources);
         panel.Controls.Add(bar);
         return panel;
@@ -444,21 +471,40 @@ public class PageInspector : Form
     private void ConfigureSourceEditor()
     {
         _sources.Dock = DockStyle.Fill;
-        _sources.Multiline = true;
         _sources.ReadOnly = false;
         _sources.Enabled = true;
         _sources.TabStop = true;
-        _sources.AcceptsTab = true;
-        _sources.ShortcutsEnabled = true;
-        _sources.ScrollBars = ScrollBars.Vertical;
-        _sources.WordWrap = true;
-        _sources.HideSelection = false;
         _sources.TabIndex = 0;
         _sources.CausesValidation = false;
-        _sources.BorderStyle = BorderStyle.Fixed3D;
-        _sources.Font = _monoFont;
+        _sources.BorderStyle = ScintillaNET.BorderStyle.FixedSingle;
         _sources.BackColor = Color.White;
         _sources.ForeColor = Color.FromArgb(30, 35, 42);
+        _sources.LexerName = "hypertext";
+        _sources.StyleResetDefault();
+        _sources.Styles[Style.Default].Font = _monoFont.Name;
+        _sources.Styles[Style.Default].Size = (int)_monoFont.Size;
+        _sources.Styles[Style.Default].ForeColor = Color.FromArgb(30, 35, 42);
+        _sources.Styles[Style.Default].BackColor = Color.White;
+        _sources.StyleClearAll();
+        _sources.Styles[Style.Html.Tag].ForeColor = Color.FromArgb(0, 92, 175);
+        _sources.Styles[Style.Html.TagEnd].ForeColor = Color.FromArgb(0, 92, 175);
+        _sources.Styles[Style.Html.Attribute].ForeColor = Color.FromArgb(121, 82, 16);
+        _sources.Styles[Style.Html.AttributeUnknown].ForeColor = Color.FromArgb(121, 82, 16);
+        _sources.Styles[Style.Html.Value].ForeColor = Color.FromArgb(163, 21, 21);
+        _sources.Styles[Style.Html.DoubleString].ForeColor = Color.FromArgb(163, 21, 21);
+        _sources.Styles[Style.Html.SingleString].ForeColor = Color.FromArgb(163, 21, 21);
+        _sources.Styles[Style.Html.Comment].ForeColor = Color.FromArgb(0, 128, 0);
+        _sources.Styles[Style.Html.Entity].ForeColor = Color.FromArgb(176, 75, 120);
+        _sources.Styles[Style.LineNumber].ForeColor = Color.FromArgb(120, 128, 140);
+        _sources.Styles[Style.LineNumber].BackColor = Color.FromArgb(245, 247, 250);
+        _sources.Margins[0].Type = MarginType.Number;
+        _sources.Margins[0].Width = 42;
+        _sources.WrapMode = WrapMode.Word;
+        _sources.TabWidth = 2;
+        _sources.IndentWidth = 2;
+        _sources.UseTabs = false;
+        _sources.TabIndents = false;
+        _sources.ScrollWidthTracking = true;
     }
 
     private void ConfigureConsoleList()
@@ -468,8 +514,8 @@ public class PageInspector : Form
         _console.FullRowSelect = true;
         _console.GridLines = false;
         _console.HideSelection = false;
-        _console.BackColor = Color.FromArgb(24, 29, 36);
-        _console.ForeColor = Color.FromArgb(225, 231, 239);
+        _console.BackColor = Color.White;
+        _console.ForeColor = Color.FromArgb(35, 42, 52);
         _console.Font = _monoFont;
         _console.Columns.Add("Time", 78);
         _console.Columns.Add("Level", 72);
@@ -478,12 +524,12 @@ public class PageInspector : Form
 
     private Control BuildConsoleView()
     {
-        var panel = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(24, 29, 36), Padding = new Padding(0) };
+        var panel = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(0) };
         _consoleFilter.Dock = DockStyle.Top;
         _consoleFilter.Height = 30;
-        _consoleFilter.BorderStyle = BorderStyle.FixedSingle;
-        _consoleFilter.BackColor = Color.FromArgb(38, 45, 55);
-        _consoleFilter.ForeColor = Color.White;
+        _consoleFilter.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
+        _consoleFilter.BackColor = Color.White;
+        _consoleFilter.ForeColor = Color.FromArgb(35, 42, 52);
         _consoleFilter.Font = _uiFont;
         _consoleFilter.PlaceholderText = "Filter console messages...";
         _consoleFilter.TextChanged += (s, e) => RefreshConsole();
@@ -529,7 +575,7 @@ public class PageInspector : Form
         return Track(menu);
     }
 
-    private ContextMenuStrip BuildTextMenu(TextBoxBase textBox)
+    private ContextMenuStrip BuildTextMenu(SourceEditor textBox)
     {
         var menu = new ContextMenuStrip();
         if (!textBox.ReadOnly)
@@ -627,8 +673,7 @@ public class PageInspector : Form
         try
         {
             _sources.Text = BuildPageSource();
-            _sources.SelectionStart = 0;
-            _sources.SelectionLength = 0;
+            _sources.SetSelection(0, 0);
         }
         finally
         {
@@ -640,6 +685,18 @@ public class PageInspector : Form
         _sourceDocument = document;
         if (_applySourceButton != null) _applySourceButton.Enabled = false;
         if (_applySourcePanelButton != null) _applySourcePanelButton.Enabled = false;
+    }
+
+    private void FormatSource()
+    {
+        string formatted = FormatHtml(_sources.Text);
+        if (string.Equals(formatted, _sources.Text, StringComparison.Ordinal))
+            return;
+
+        _sources.Text = formatted;
+        _sources.SetSelection(0, 0);
+        _sources.GotoPosition(0);
+        UpdateSourceDirtyState();
     }
 
     private void UpdateSourceDirtyState()
@@ -675,9 +732,9 @@ public class PageInspector : Form
                      line.Level.Contains(filter, StringComparison.OrdinalIgnoreCase)))
         {
             var item = new ListViewItem(new[] { line.Timestamp.ToString("HH:mm:ss"), line.Level.ToUpperInvariant(), line.Message });
-            item.ForeColor = line.Level.Equals("error", StringComparison.OrdinalIgnoreCase) ? Color.FromArgb(255, 125, 125) :
-                             line.Level.Equals("warn", StringComparison.OrdinalIgnoreCase) ? Color.FromArgb(255, 205, 115) :
-                             Color.FromArgb(225, 231, 239);
+            item.ForeColor = line.Level.Equals("error", StringComparison.OrdinalIgnoreCase) ? Color.FromArgb(176, 42, 42) :
+                             line.Level.Equals("warn", StringComparison.OrdinalIgnoreCase) ? Color.FromArgb(151, 92, 0) :
+                             _console.ForeColor;
             _console.Items.Add(item);
         }
         _console.EndUpdate();
@@ -736,24 +793,17 @@ public class PageInspector : Form
         if (doc == null) return "No document loaded.";
         var sb = new StringBuilder();
         foreach (var node in doc.Children) AppendSource(sb, node);
-        return sb.ToString();
+        return FormatHtml(sb.ToString());
     }
 
-    /// <summary>
-    /// Serialize the live DOM with block-level indentation while leaving mixed
-    /// inline and raw-text content untouched.
-    /// </summary>
     private static void AppendSource(StringBuilder sb, DomNode root)
     {
-        var stack = new Stack<(DomNode Node, bool Closing, int Depth, bool LineStart)>();
-        stack.Push((root, false, 0, false));
+        var stack = new Stack<(DomNode Node, bool Closing)>();
+        stack.Push((root, false));
 
         while (stack.Count > 0)
         {
-            var (node, closing, depth, lineStart) = stack.Pop();
-            if (lineStart)
-                sb.AppendLine().Append(' ', depth * 2);
-
+            var (node, closing) = stack.Pop();
             if (node is DomElement element)
             {
                 if (closing)
@@ -772,24 +822,9 @@ public class PageInspector : Form
                     continue;
                 }
 
-                bool formatChildren = !RawTextSourceElements.Contains(element.TagName) &&
-                    element.Children.Any(child => child is DomElement childElement &&
-                        BlockSourceElements.Contains(childElement.TagName)) &&
-                    element.Children.All(child =>
-                        child is DomElement childElement &&
-                            BlockSourceElements.Contains(childElement.TagName) ||
-                        child is DomComment ||
-                        child is DomText textNode && string.IsNullOrWhiteSpace(textNode.Data));
-
-                stack.Push((element, true, depth, formatChildren));
+                stack.Push((element, true));
                 for (int i = element.Children.Count - 1; i >= 0; i--)
-                {
-                    var child = element.Children[i];
-                    bool childLineStart = formatChildren &&
-                        (child is DomComment || child is DomElement childElement &&
-                            BlockSourceElements.Contains(childElement.TagName));
-                    stack.Push((child, false, depth + 1, childLineStart));
-                }
+                    stack.Push((element.Children[i], false));
             }
             else if (node is DomText text)
             {
@@ -805,6 +840,19 @@ public class PageInspector : Form
                 sb.Append("<!--").Append(value).Append("-->");
             }
         }
+    }
+
+    private static string FormatHtml(string html)
+    {
+        var document = new HtmlParser().ParseDocument(html);
+        var builder = new StringBuilder(Math.Max(html.Length + 64, 256));
+        using var writer = new StringWriter(builder, CultureInfo.InvariantCulture);
+        document.ToHtml(writer, new PrettyMarkupFormatter
+        {
+            Indentation = "  ",
+            NewLine = Environment.NewLine
+        });
+        return builder.ToString().TrimEnd('\r', '\n');
     }
 
     private static string EscapeText(string value) =>
@@ -1041,7 +1089,8 @@ public class PageInspector : Form
         sb.AppendLine();
         sb.AppendLine("LAYOUT");
         sb.AppendLine($"  display           {style.Display}    visibility: {style.Visibility}");
-        sb.AppendLine($"  position          {style.Position}    float: {style.Float}    z-index: {style.ZIndex}");
+        sb.AppendLine($"  position          {style.Position}    float: {style.Float}    z-index: " +
+            $"{(style.ZIndexAuto ? "auto" : style.ZIndex.ToString(CultureInfo.InvariantCulture))}");
         sb.AppendLine($"  width / height    {Length(style.Width)} / {Length(style.Height)}");
         sb.AppendLine();
         sb.AppendLine("PAINT");

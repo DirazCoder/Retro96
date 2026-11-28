@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Retro96.Drawing;
 using System.Linq;
@@ -613,7 +614,7 @@ public static class InlineLayout
 
     private static VAlignMode GetVAlignMode(LayoutBox box)
     {
-        var style = box.Element?.Style;
+        var style = box.StyleOverride ?? box.Element?.Style;
         if (style?.OwnVerticalAlign == true)
         {
             if (style.VerticalAlignPercent.HasValue)
@@ -695,18 +696,8 @@ public static class InlineLayout
                     if (prepared.StyleOverride is { } floatStyle &&
                         ReferenceEquals(prepared.Element?.Style?.FirstLetterStyle, floatStyle))
                     {
-                        prepared.PaddingTop = ResolveInlinePadding(
-                            floatStyle.PaddingTop, floatStyle.PaddingTopPercent, containerWidth);
-                        prepared.PaddingRight = ResolveInlinePadding(
-                            floatStyle.PaddingRight, floatStyle.PaddingRightPercent, containerWidth);
-                        prepared.PaddingBottom = ResolveInlinePadding(
-                            floatStyle.PaddingBottom, floatStyle.PaddingBottomPercent, containerWidth);
-                        prepared.PaddingLeft = ResolveInlinePadding(
-                            floatStyle.PaddingLeft, floatStyle.PaddingLeftPercent, containerWidth);
-                        prepared.BorderTop = Math.Max(0f, floatStyle.BorderTopWidth);
-                        prepared.BorderRight = Math.Max(0f, floatStyle.BorderRightWidth);
-                        prepared.BorderBottom = Math.Max(0f, floatStyle.BorderBottomWidth);
-                        prepared.BorderLeft = Math.Max(0f, floatStyle.BorderLeftWidth);
+                        ApplyFirstLetterBoxModel(prepared, floatStyle, containerWidth,
+                            applyVerticalPadding: true);
                         floatOuterWidth += prepared.PaddingLeft + prepared.PaddingRight
                             + prepared.BorderLeft + prepared.BorderRight;
                         floatHeight = Math.Max(floatHeight, floatContentHeight)
@@ -742,15 +733,32 @@ public static class InlineLayout
                         frag.Y = startY;
                         continue;
                     }
+                    bool isFirstLetter = frag.StyleOverride is { } firstLetterStyle &&
+                        ReferenceEquals(frag.Element?.Style?.FirstLetterStyle, firstLetterStyle);
+                    if (isFirstLetter)
+                        ApplyFirstLetterBoxModel(frag, frag.StyleOverride!, containerWidth,
+                            applyVerticalPadding: false);
                     MeasureBox(frag, out float w, out float h, out float asc,
                         out float contentHeight, out float leadingTop);
+                    if (isFirstLetter)
+                    {
+                        float horizontalChrome = frag.PaddingLeft + frag.PaddingRight
+                            + frag.BorderLeft + frag.BorderRight;
+                        float verticalChrome = frag.PaddingTop + frag.PaddingBottom
+                            + frag.BorderTop + frag.BorderBottom;
+                        w += horizontalChrome;
+                        h += verticalChrome;
+                        asc += frag.PaddingTop + frag.BorderTop;
+                        contentHeight += verticalChrome;
+                        leadingTop += frag.PaddingTop + frag.BorderTop;
+                    }
                     bool atomic = frag.Element?.TagName == "spacer"
                                   || frag.BoxType is BoxType.Replaced or BoxType.InlineBlock or BoxType.Frame
                                   || frag.ReplacedImage != null;
                     items.Add(new MeasuredItem(frag, w, h, asc, contentHeight, leadingTop,
                         GetVAlignMode(frag), atomic,
-                        atomic ? frag.MarginLeft : 0f,
-                        atomic ? frag.MarginRight : 0f));
+                        atomic || isFirstLetter ? frag.MarginLeft : 0f,
+                        atomic || isFirstLetter ? frag.MarginRight : 0f));
                     lastWasSpace = isSpace;
                 }
             }
@@ -1300,9 +1308,14 @@ public static class InlineLayout
             box.X = x + it.MarginL;
             if (!it.Atomic)
             {
+                bool isFirstLetterBox = box.StyleOverride is { } boxStyle &&
+                    ReferenceEquals(box.Element?.Style?.FirstLetterStyle, boxStyle);
                 box.Width = Math.Max(0f, it.W -
                     box.PaddingLeft - box.PaddingRight - box.BorderLeft - box.BorderRight);
-                box.Height = it.H;
+                box.Height = isFirstLetterBox
+                    ? Math.Max(0f, it.H - box.PaddingTop - box.PaddingBottom -
+                        box.BorderTop - box.BorderBottom)
+                    : it.H;
             }
 
             float contentY;
@@ -1333,7 +1346,9 @@ public static class InlineLayout
             // complete replaced box (border and padding included), so their
             // computed contentY is already the border-box top. Text runs
             // measure their content box and need the top chrome subtracted.
-            box.Y = it.Atomic
+            bool isFirstLetterFragment = box.StyleOverride is { } firstLetterStyle &&
+                ReferenceEquals(box.Element?.Style?.FirstLetterStyle, firstLetterStyle);
+            box.Y = it.Atomic || isFirstLetterFragment
                 ? contentY
                 : contentY - box.BorderTop - box.PaddingTop;
 
@@ -1558,9 +1573,12 @@ public static class InlineLayout
         var elementStyle = element?.Style;
         var style = elementStyle?.FirstLetterStyle;
         string text = box.TextRun ?? "";
+        bool supportsFirstLetter = elementStyle?.Display is
+            DisplayValue.Block or DisplayValue.ListItem or DisplayValue.InlineBlock or
+            DisplayValue.TableCell or DisplayValue.TableCaption or DisplayValue.RunIn;
         bool isGeneratedBefore = elementStyle?.GeneratedBefore is { } beforeStyle &&
             ReferenceEquals(box.StyleOverride, beforeStyle);
-        if (style == null || element == null || text.Length == 0 ||
+        if (style == null || element == null || !supportsFirstLetter || text.Length == 0 ||
             box.Parent == null || appliedElements.Contains(element) ||
             box.StyleOverride != null && !isGeneratedBefore)
         {
@@ -1569,8 +1587,17 @@ public static class InlineLayout
         }
 
         int first = 0;
-        while (first < text.Length && char.IsWhiteSpace(text[first])) first++;
+        while (first < text.Length && IsCollapsibleCssWhitespace(text[first])) first++;
         if (first >= text.Length)
+        {
+            yield return box;
+            yield break;
+        }
+
+        int firstLetterEnd = isGeneratedBefore
+            ? first + GetTextElementLength(text, first)
+            : FindFirstLetterEnd(text, first);
+        if (firstLetterEnd <= first)
         {
             yield return box;
             yield break;
@@ -1579,13 +1606,13 @@ public static class InlineLayout
         appliedElements.Add(element);
         var firstBox = new LayoutBox(box.Element, BoxType.Inline)
         {
-            TextRun = text[first].ToString(),
+            TextRun = text[first..firstLetterEnd],
             Parent = box.Parent,
             StyleOverride = style,
             IsFloated = style.Float is FloatValue.Left or FloatValue.Right,
             FloatSide = style.Float
         };
-        var rest = text[..first] + text[(first + 1)..];
+        var rest = text[..first] + text[firstLetterEnd..];
         var restBox = new LayoutBox(box.Element, BoxType.Inline)
         {
             TextRun = rest,
@@ -1602,6 +1629,97 @@ public static class InlineLayout
         if (rest.Length > 0)
             yield return restBox;
     }
+
+    private static bool IsCollapsibleCssWhitespace(char value) =>
+        value is ' ' or '\t' or '\n' or '\r' or '\f';
+
+    private static int FindFirstLetterEnd(string text, int start)
+    {
+        int index = start;
+        bool hasLetter = false;
+        while (index < text.Length)
+        {
+            int length = GetTextElementLength(text, index);
+            var category = GetUnicodeCategory(text, index);
+            if (IsFirstLetterPunctuation(category))
+            {
+                index += length;
+                continue;
+            }
+
+            if (hasLetter || category is not (System.Globalization.UnicodeCategory.UppercaseLetter or
+                System.Globalization.UnicodeCategory.LowercaseLetter or
+                System.Globalization.UnicodeCategory.TitlecaseLetter or
+                System.Globalization.UnicodeCategory.ModifierLetter or
+                System.Globalization.UnicodeCategory.OtherLetter or
+                System.Globalization.UnicodeCategory.DecimalDigitNumber))
+                break;
+
+            hasLetter = true;
+            index += length;
+        }
+
+        return hasLetter ? index : 0;
+    }
+
+    private static int GetTextElementLength(string text, int index)
+    {
+        int length = char.IsHighSurrogate(text[index]) && index + 1 < text.Length &&
+            char.IsLowSurrogate(text[index + 1]) ? 2 : 1;
+        while (index + length < text.Length &&
+               CharUnicodeInfo.GetUnicodeCategory(text, index + length) is
+                   UnicodeCategory.NonSpacingMark or
+                   UnicodeCategory.SpacingCombiningMark or
+                   UnicodeCategory.EnclosingMark)
+        {
+            int markLength = char.IsHighSurrogate(text[index + length]) &&
+                index + length + 1 < text.Length &&
+                char.IsLowSurrogate(text[index + length + 1]) ? 2 : 1;
+            length += markLength;
+        }
+        return length;
+    }
+
+    private static System.Globalization.UnicodeCategory GetUnicodeCategory(
+        string text, int index) =>
+        CharUnicodeInfo.GetUnicodeCategory(text, index);
+
+    private static bool IsFirstLetterPunctuation(
+        System.Globalization.UnicodeCategory category) =>
+        category is UnicodeCategory.ConnectorPunctuation or
+            UnicodeCategory.DashPunctuation or
+            UnicodeCategory.OpenPunctuation or
+            UnicodeCategory.ClosePunctuation or
+            UnicodeCategory.InitialQuotePunctuation or
+            UnicodeCategory.FinalQuotePunctuation or
+            UnicodeCategory.OtherPunctuation;
+
+    private static void ApplyFirstLetterBoxModel(
+        LayoutBox box, ComputedStyle style, float containingWidth,
+        bool applyVerticalPadding)
+    {
+        box.MarginLeft = ResolveInlineMargin(
+            style.MarginLeft, style.MarginLeftPercent, containingWidth);
+        box.MarginRight = ResolveInlineMargin(
+            style.MarginRight, style.MarginRightPercent, containingWidth);
+        box.PaddingTop = applyVerticalPadding
+            ? ResolveInlinePadding(style.PaddingTop, style.PaddingTopPercent, containingWidth)
+            : 0f;
+        box.PaddingRight = ResolveInlinePadding(
+            style.PaddingRight, style.PaddingRightPercent, containingWidth);
+        box.PaddingBottom = applyVerticalPadding
+            ? ResolveInlinePadding(style.PaddingBottom, style.PaddingBottomPercent, containingWidth)
+            : 0f;
+        box.PaddingLeft = ResolveInlinePadding(
+            style.PaddingLeft, style.PaddingLeftPercent, containingWidth);
+        box.BorderTop = Math.Max(0f, style.BorderTopWidth);
+        box.BorderRight = Math.Max(0f, style.BorderRightWidth);
+        box.BorderBottom = Math.Max(0f, style.BorderBottomWidth);
+        box.BorderLeft = Math.Max(0f, style.BorderLeftWidth);
+    }
+
+    private static float ResolveInlineMargin(float value, float? percent, float containingWidth) =>
+        percent.HasValue ? containingWidth * percent.Value / 100f : value;
 
     private static float GetAvailableWidth(float containerX, float y,
                                             float containerWidth, FloatContext? floats)
