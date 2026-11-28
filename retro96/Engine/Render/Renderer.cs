@@ -27,10 +27,10 @@ namespace Retro96.Engine.Render;
 /// default border on linked images, and a sunken frame placeholder for
 /// frame boxes whose child documents the shell paints over them.
 /// </summary>
-public class Renderer
+public class Renderer : IDisposable
 {
-    private HashSet<LayoutBox>? _deferredNegativeZIndexBoxes;
-    private bool _paintingDeferredNegativeZIndexBoxes;
+    private HashSet<LayoutBox>? _deferredStackedBoxes;
+    private bool _paintingDeferredStackingEntry;
     private HashSet<LayoutBox>? _deferredOverflowTextBoxes;
 
     private static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
@@ -59,9 +59,10 @@ public class Renderer
     private static readonly SkiaTextOptions ButtonText = new(
         SKTextAlign.Center, verticalCenter: true, clip: true, ellipsis: true);
 
-    // Reuse immutable fill/stroke paints for the common CSS colours.
-    private static readonly Dictionary<Color, SKPaint> _fillPaints = new();
-    private static readonly Dictionary<(Color Color, int Width), SKPaint> _strokePaints = new();
+    // Instance-scoped fill/stroke paint caches so offscreen background renders
+    // never race with UI-thread GPU canvas repaints.
+    private readonly Dictionary<Color, SKPaint> _fillPaints = new();
+    private readonly Dictionary<(Color Color, int Width), SKPaint> _strokePaints = new();
 
     // Marquee timing is scoped to this renderer/document rather than tied to
     // process uptime. BEHAVIOR=slide therefore starts at the entry edge when
@@ -112,10 +113,10 @@ public class Renderer
         BlendMode = SKBlendMode.SrcOver
     };
 
-    private static SKPaint FillPaintFor(Color c)
+    private SKPaint FillPaintFor(Color c)
     {
         if (_fillPaints.TryGetValue(c, out var paint)) return paint;
-        if (_fillPaints.Count > 64)
+        if (_fillPaints.Count > 256)
         {
             foreach (var value in _fillPaints.Values) value.Dispose();
             _fillPaints.Clear();
@@ -125,11 +126,11 @@ public class Renderer
         return paint;
     }
 
-    private static SKPaint StrokePaintFor(Color c, int width = 1)
+    private SKPaint StrokePaintFor(Color c, int width = 1)
     {
         var key = (c, Math.Max(1, width));
         if (_strokePaints.TryGetValue(key, out var paint)) return paint;
-        if (_strokePaints.Count > 128)
+        if (_strokePaints.Count > 512)
         {
             foreach (var value in _strokePaints.Values) value.Dispose();
             _strokePaints.Clear();
@@ -137,6 +138,14 @@ public class Renderer
         paint = CreateStrokePaint(c, key.Item2);
         _strokePaints[key] = paint;
         return paint;
+    }
+
+    public void Dispose()
+    {
+        foreach (var value in _fillPaints.Values) value.Dispose();
+        _fillPaints.Clear();
+        foreach (var value in _strokePaints.Values) value.Dispose();
+        _strokePaints.Clear();
     }
 
     private sealed class SkiaRenderContext : IDisposable
@@ -768,45 +777,92 @@ public class Renderer
         return false;
     }
 
+    private static bool IsPositionedBox(LayoutBox box)
+    {
+        var style = box.Element?.Style;
+        return style?.Position is PositionValue.Absolute or PositionValue.Fixed or PositionValue.Relative &&
+               (box.Element == null || ReferenceEquals(box.Element.LayoutBox, box));
+    }
+
+    private static bool EstablishesStackingContext(LayoutBox box, bool isRoot)
+    {
+        if (isRoot) return true;
+        var style = box.Element?.Style;
+        if (style == null || !IsPositionedBox(box))
+            return false;
+        return !style.ZIndexAuto;
+    }
+
     private static IEnumerable<LayoutBox> PaintOrder(LayoutBox box)
     {
         var children = box.Children;
         if (children.Count < 2)
             return children;
 
-        static (int Phase, int ZIndex) StackingOrder(LayoutBox child)
+        static int InFlowPhase(LayoutBox child)
         {
-            var style = child.Element?.Style;
-            bool positioned = style?.Position is PositionValue.Absolute or
-                PositionValue.Fixed or PositionValue.Relative;
-            int zIndex = style?.ZIndex ?? 0;
-            int phase = !positioned ? 1 :
-                zIndex < 0 ? 0 :
-                zIndex == 0 ? 2 : 3;
-            return (phase, positioned ? zIndex : 0);
+            if (!IsPositionedBox(child))
+                return 0;
+            int z = child.Element?.Style?.ZIndex ?? 0;
+            if (z < 0) return -1;
+            if (z == 0) return 1;
+            return 2;
         }
 
-        var previousOrder = StackingOrder(children[0]);
         bool alreadyOrdered = true;
+        int prevPhase = InFlowPhase(children[0]);
+        int prevZ = IsPositionedBox(children[0]) ? (children[0].Element?.Style?.ZIndex ?? 0) : 0;
         for (int i = 1; i < children.Count; i++)
         {
-            var order = StackingOrder(children[i]);
-            if (order.CompareTo(previousOrder) < 0)
+            int phase = InFlowPhase(children[i]);
+            int z = IsPositionedBox(children[i]) ? (children[i].Element?.Style?.ZIndex ?? 0) : 0;
+            if (phase < prevPhase || (phase == prevPhase && z < prevZ))
             {
                 alreadyOrdered = false;
                 break;
             }
-            previousOrder = order;
+            prevPhase = phase;
+            prevZ = z;
         }
 
         if (alreadyOrdered)
             return children;
 
         return children.Select((child, index) => (child, index))
-            .OrderBy(p => StackingOrder(p.child).Phase)
-            .ThenBy(p => StackingOrder(p.child).ZIndex)
+            .OrderBy(p => InFlowPhase(p.child))
+            .ThenBy(p => IsPositionedBox(p.child) ? (p.child.Element?.Style?.ZIndex ?? 0) : 0)
             .ThenBy(p => p.index)
             .Select(p => p.child);
+    }
+
+    private static void CollectStackingContextParticipants(
+        LayoutBox contextRoot,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)> negative,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)> positive)
+    {
+        int order = 0;
+        void Walk(LayoutBox current)
+        {
+            foreach (var child in current.Children)
+            {
+                int myOrder = order++;
+                if (IsPositionedBox(child))
+                {
+                    int z = child.Element?.Style?.ZIndex ?? 0;
+                    if (z < 0)
+                        negative.Add((child, z, myOrder));
+                    else if (z > 0)
+                        positive.Add((child, z, myOrder));
+
+                    if (EstablishesStackingContext(child, isRoot: false))
+                        continue;
+                }
+
+                Walk(child);
+            }
+        }
+
+        Walk(contextRoot);
     }
 
     private void PaintDocument(SkiaRenderContext g, LayoutBox rootBox, FontCache fonts,
@@ -819,26 +875,15 @@ public class Renderer
         var previousDeferred = _deferredNegativeZIndexBoxes;
         bool previousPass = _paintingDeferredNegativeZIndexBoxes;
         var previousOverflowText = _deferredOverflowTextBoxes;
-        var deferred = CollectRootNegativeZIndexBoxes(rootBox);
         var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
             skipAnimatedContent, skipFixedPositioned);
         try
         {
-            _deferredNegativeZIndexBoxes = deferred;
+            _deferredNegativeZIndexBoxes = new HashSet<LayoutBox>();
             _deferredOverflowTextBoxes = overflowText;
-            if (deferred.Count > 0)
-            {
-                _paintingDeferredNegativeZIndexBoxes = true;
-                foreach (var box in deferred.OrderBy(
-                    box => box.Element?.Style?.ZIndex ?? 0))
-                    PaintBox(g, box, fonts, images, hoveredElement, blinkVisible,
-                        focusedElement, skipAnimatedContent, skipAnimatedImages,
-                        skipFixedPositioned);
-                _paintingDeferredNegativeZIndexBoxes = false;
-            }
 
-            PaintBox(g, rootBox, fonts, images, hoveredElement, blinkVisible,
-                focusedElement, skipAnimatedContent, skipAnimatedImages,
+            PaintStackingContext(g, rootBox, isRoot: true, fonts, images, hoveredElement,
+                blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
                 skipFixedPositioned);
 
             foreach (var box in overflowText)
@@ -852,6 +897,43 @@ public class Renderer
             _deferredNegativeZIndexBoxes = previousDeferred;
             _paintingDeferredNegativeZIndexBoxes = previousPass;
             _deferredOverflowTextBoxes = previousOverflowText;
+        }
+    }
+
+    private void PaintStackingContext(SkiaRenderContext g, LayoutBox contextRoot, bool isRoot,
+                                      FontCache fonts, ImageCache images,
+                                      DomElement? hoveredElement, bool blinkVisible,
+                                      DomElement? focusedElement, bool skipAnimatedContent,
+                                      bool skipAnimatedImages, bool skipFixedPositioned)
+    {
+        var negative = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
+        var positive = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
+        CollectStackingContextParticipants(contextRoot, negative, positive);
+
+        if (_deferredNegativeZIndexBoxes != null)
+        {
+            foreach (var item in negative) _deferredNegativeZIndexBoxes.Add(item.Box);
+            foreach (var item in positive) _deferredNegativeZIndexBoxes.Add(item.Box);
+        }
+
+        PaintBoxWithClipAndFixed(g, contextRoot, fonts, images, hoveredElement, blinkVisible,
+            focusedElement, skipAnimatedContent, skipAnimatedImages, skipFixedPositioned,
+            negativeParticipants: negative);
+
+        foreach (var item in positive.OrderBy(x => x.ZIndex).ThenBy(x => x.TreeOrder))
+        {
+            bool prev = _paintingDeferredNegativeZIndexBoxes;
+            _paintingDeferredNegativeZIndexBoxes = true;
+            try
+            {
+                PaintBox(g, item.Box, fonts, images, hoveredElement, blinkVisible,
+                    focusedElement, skipAnimatedContent, skipAnimatedImages,
+                    skipFixedPositioned);
+            }
+            finally
+            {
+                _paintingDeferredNegativeZIndexBoxes = prev;
+            }
         }
     }
 
@@ -946,34 +1028,6 @@ public class Renderer
         return false;
     }
 
-    private static HashSet<LayoutBox> CollectRootNegativeZIndexBoxes(LayoutBox rootBox)
-    {
-        var deferred = new HashSet<LayoutBox>();
-        foreach (var box in rootBox.Descendants())
-        {
-            var style = box.Element?.Style;
-            if (style == null || style.ZIndex >= 0 ||
-                style.Position is not (PositionValue.Absolute or PositionValue.Relative))
-                continue;
-
-            bool insideStackingContext = false;
-            for (var ancestor = box.Parent; ancestor != null; ancestor = ancestor.Parent)
-            {
-                var ancestorStyle = ancestor.Element?.Style;
-                if (ancestorStyle?.Position is PositionValue.Absolute or PositionValue.Relative &&
-                    !ancestorStyle.ZIndexAuto)
-                {
-                    insideStackingContext = true;
-                    break;
-                }
-            }
-
-            if (!insideStackingContext)
-                deferred.Add(box);
-        }
-        return deferred;
-    }
-
     private void PaintBox(SkiaRenderContext g, LayoutBox box, FontCache fonts,
                           ImageCache images, DomElement? hoveredElement,
                           bool blinkVisible, DomElement? focusedElement = null,
@@ -981,6 +1035,31 @@ public class Renderer
                           bool skipFixedPositioned = false)
     {
         if (box == null) return;
+        if (!_paintingDeferredNegativeZIndexBoxes &&
+            _deferredNegativeZIndexBoxes?.Contains(box) == true)
+            return;
+
+        if (EstablishesStackingContext(box, isRoot: false))
+        {
+            PaintStackingContext(g, box, isRoot: false, fonts, images, hoveredElement,
+                blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                skipFixedPositioned);
+            return;
+        }
+
+        PaintBoxWithClipAndFixed(g, box, fonts, images, hoveredElement, blinkVisible,
+            focusedElement, skipAnimatedContent, skipAnimatedImages, skipFixedPositioned,
+            negativeParticipants: null);
+    }
+
+    private void PaintBoxWithClipAndFixed(
+        SkiaRenderContext g, LayoutBox box, FontCache fonts,
+        ImageCache images, DomElement? hoveredElement,
+        bool blinkVisible, DomElement? focusedElement,
+        bool skipAnimatedContent, bool skipAnimatedImages,
+        bool skipFixedPositioned,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)>? negativeParticipants)
+    {
         var style = box.Element?.Style;
         bool fixedPosition = IsFixedPrincipalBox(box);
         if (skipFixedPositioned && fixedPosition)
@@ -995,7 +1074,7 @@ public class Renderer
             {
                 PaintBoxCore(g, box, fonts, images, hoveredElement, blinkVisible,
                     focusedElement, skipAnimatedContent, skipAnimatedImages,
-                    skipFixedPositioned);
+                    skipFixedPositioned, negativeParticipants);
                 return;
             }
 
@@ -1012,7 +1091,7 @@ public class Renderer
                     Math.Max(0f, right - left), Math.Max(0f, bottom - top)));
                 PaintBoxCore(g, box, fonts, images, hoveredElement, blinkVisible,
                     focusedElement, skipAnimatedContent, skipAnimatedImages,
-                    skipFixedPositioned);
+                    skipFixedPositioned, negativeParticipants);
             }
             finally
             {
@@ -1030,12 +1109,10 @@ public class Renderer
                               ImageCache images, DomElement? hoveredElement,
                               bool blinkVisible, DomElement? focusedElement = null,
                               bool skipAnimatedContent = false, bool skipAnimatedImages = false,
-                              bool skipFixedPositioned = false)
+                              bool skipFixedPositioned = false,
+                              List<(LayoutBox Box, int ZIndex, int TreeOrder)>? negativeParticipants = null)
     {
         if (box == null) return;
-        if (!_paintingDeferredNegativeZIndexBoxes &&
-            _deferredNegativeZIndexBoxes?.Contains(box) == true)
-            return;
 
         if (box.Element?.Style?.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
             return;
@@ -1081,6 +1158,26 @@ public class Renderer
             // (never affects layout).
             PaintOutline(g, box);
         }
+
+        if (negativeParticipants is { Count: > 0 })
+        {
+            foreach (var item in negativeParticipants.OrderBy(x => x.ZIndex).ThenBy(x => x.TreeOrder))
+            {
+                bool prev = _paintingDeferredNegativeZIndexBoxes;
+                _paintingDeferredNegativeZIndexBoxes = true;
+                try
+                {
+                    PaintBox(g, item.Box, fonts, images, hoveredElement, blinkVisible,
+                        focusedElement, skipAnimatedContent, skipAnimatedImages,
+                        skipFixedPositioned);
+                }
+                finally
+                {
+                    _paintingDeferredNegativeZIndexBoxes = prev;
+                }
+            }
+        }
+
         // <marquee> — IE/NN extension: the block lays out normally, but the
         // content is repainted through a horizontal scroll transform clipped
         // to the marquee's border box.
@@ -2967,7 +3064,7 @@ public class Renderer
                         ownerDoc.VisitedUrls.Contains(
                             ownerDoc.BaseUrl == null ? href :
                             (ownerDoc.BaseUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase)
-                                ? FileUrls.Resolve(ownerDoc.BaseUrl, href)
+                                ? ParsedUrl.Parse(FileUrls.Resolve(ownerDoc.BaseUrl, href)).ToAbsolute()
                                 : ownerDoc.BaseUrl.Resolve(href).ToAbsolute()));
                 }
                 catch
@@ -2997,16 +3094,6 @@ public class Renderer
             }
         }
 
-        var fontColorElem = FindAncestorElement(elemForStyle, "font");
-        if (fontColorElem?.GetAttr("color") is { } fcAttr &&
-            (!isLink ||
-             (!linkHasAuthorColor && linkAnchor != null &&
-              IsSameOrAncestor(linkAnchor, fontColorElem))))
-        {
-            Color fc = ParseHtmlColor(fcAttr);
-            if (fc != Color.Empty) textColor = fc;
-        }
-
         var contentRect = box.ContentRect;
         if (!float.IsFinite(contentRect.X) || !float.IsFinite(contentRect.Y) ||
             !float.IsFinite(contentRect.Width) || !float.IsFinite(contentRect.Height) ||
@@ -3033,12 +3120,6 @@ public class Renderer
         var sf = TypographicText;
 
         PaintTextShadows(g, contentRect.X, textY, text, font, style, fonts, sf);
-
-        if (text.Contains("VISITOR") || text.Contains("COUNT") || text.Contains("0 0 0") || text.Contains("["))
-            Retro96.DebugLog.Write($"[paintdbg] text=\"{text}\" box.X={box.X:F1} " +
-                $"contentRect.X={contentRect.X:F1} box.Width={box.Width:F1} " +
-                $"parent.X={box.Parent?.X:F1} parent.Width={box.Parent?.Width:F1} " +
-                $"style.TextAlign={style.TextAlign}");
 
         if (style.FontVariant == FontVariantValue.SmallCaps)
             PaintSmallCapsText(g, contentRect.X, textY, text, style, fonts, textColor, sf);
@@ -4388,10 +4469,17 @@ public class Renderer
             PaintRichButtonContent(g, richContent, fonts, textRect, disabled, text);
         else
         {
+            string displayText = style.TextTransform switch
+            {
+                TextTransform.Uppercase => text.ToUpperInvariant(),
+                TextTransform.Lowercase => text.ToLowerInvariant(),
+                TextTransform.Capitalize => CapitalizeWords(text),
+                _ => text
+            };
             var font = ResolveFont(fonts, style);
             using var brush = CreateFillPaint(disabled ? Color.Gray
                 : style.OwnColor ? EffectiveTextColor(style) : Color.Black);
-            g.DrawString(text, font, brush, textRect, ButtonText);
+            g.DrawString(displayText, font, brush, textRect, ButtonText);
         }
     }
 
@@ -4424,7 +4512,15 @@ public class Renderer
                 }
                 if (normalized.Length > 0)
                 {
-                    string text = GlyphSubstitution.MapGlyphs(normalized.ToString());
+                    string raw = normalized.ToString();
+                    string transformed = inherited.TextTransform switch
+                    {
+                        TextTransform.Uppercase => raw.ToUpperInvariant(),
+                        TextTransform.Lowercase => raw.ToLowerInvariant(),
+                        TextTransform.Capitalize => CapitalizeWords(raw),
+                        _ => raw
+                    };
+                    string text = GlyphSubstitution.MapGlyphs(transformed);
                     var font = ResolveFont(fonts, inherited);
                     runs.Add((text, font, inherited, font.SkFont.MeasureText(text)));
                 }
@@ -4636,7 +4732,7 @@ public class Renderer
             }
 
             float markerSize = Math.Clamp((style.FontSize > 0f ? style.FontSize : 16f) * 0.45f, 7f, 9f);
-            float cx = box.X - 10f;
+            float cx = inside ? insideX + markerSize * 0.5f + 2f : box.X - 10f;
             float markerLineHeight = firstContent?.Height > 0f
                 ? firstContent.Height
                 : font.GetHeight();
@@ -4657,7 +4753,8 @@ public class Renderer
                 string label = marker + ".";
                 var markerFont = ResolveFontForText(fonts, style, label);
                 var size = g.MeasureString(label, markerFont);
-                g.DrawString(label, markerFont, brush, box.X - size.Width - 4f, markerY, TypographicText);
+                float markerRight = inside ? insideX + 16f : box.X - 4f;
+                g.DrawString(label, markerFont, brush, markerRight - size.Width, markerY, TypographicText);
                 return;
             }
 
@@ -4962,22 +5059,6 @@ public class Renderer
     /// <summary>Parses #rrggbb, #rgb, and named HTML colours.</summary>
     internal static Color ParseHtmlColor(string value)
     {
-        if (string.IsNullOrWhiteSpace(value))
-            return Color.Empty;
-
-        try
-        {
-            value = value.Trim();
-            if (value.StartsWith("#", StringComparison.Ordinal) && value.Length == 4)
-            {
-                char r = value[1], g = value[2], b = value[3];
-                value = $"#{r}{r}{g}{g}{b}{b}";
-            }
-            return ColorTranslator.FromHtml(value);
-        }
-        catch
-        {
-            return Color.Empty;
-        }
+        return StyleResolver.ParseHtmlColor(value) ?? Color.Empty;
     }
 }
