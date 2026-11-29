@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using Retro96.Drawing;
 
 namespace Retro96.Engine.Render;
@@ -9,10 +12,27 @@ namespace Retro96.Engine.Render;
 /// </summary>
 public static class SelectionOverlay
 {
-    public static List<RectangleF> MergeSpans(IEnumerable<RectangleF> spans)
+    private const float LineTolerance = 1.5f;
+    private const float JoinTolerance = 2f;
+
+    public static List<RectangleF> MergeSpans(IEnumerable<RectangleF>? spans)
     {
-        var ordered = spans.ToList();
-        if (ordered.Count == 0) return [];
+        if (spans == null)
+            return [];
+
+        var ordered = new List<RectangleF>();
+        foreach (var rect in spans)
+        {
+            if (!float.IsFinite(rect.X) || !float.IsFinite(rect.Y) ||
+                !float.IsFinite(rect.Width) || !float.IsFinite(rect.Height))
+                continue;
+            if (rect.Width <= 0f || rect.Height <= 0f)
+                continue;
+            ordered.Add(rect);
+        }
+
+        if (ordered.Count == 0)
+            return [];
 
         ordered.Sort((a, b) =>
         {
@@ -20,17 +40,17 @@ public static class SelectionOverlay
             return y != 0 ? y : a.X.CompareTo(b.X);
         });
 
-        var merged = new List<RectangleF>();
+        var merged = new List<RectangleF>(ordered.Count);
         RectangleF current = ordered[0];
-        const float lineTolerance = 1.5f;
-        const float joinTolerance = 2f;
+        float lineY = current.Y;
+        float lineHeight = current.Height;
 
         for (int i = 1; i < ordered.Count; i++)
         {
             var next = ordered[i];
-            bool sameLine = Math.Abs(next.Y - current.Y) <= lineTolerance &&
-                Math.Abs(next.Height - current.Height) <= lineTolerance;
-            bool touching = next.X <= current.Right + joinTolerance;
+            bool sameLine = Math.Abs(next.Y - lineY) <= LineTolerance &&
+                            Math.Abs(next.Height - lineHeight) <= LineTolerance;
+            bool touching = next.X <= current.Right + JoinTolerance;
 
             if (sameLine && touching)
             {
@@ -38,12 +58,14 @@ public static class SelectionOverlay
                 float top = Math.Min(current.Y, next.Y);
                 float bottom = Math.Max(current.Bottom, next.Bottom);
                 current = new RectangleF(current.X, top,
-                    right - current.X, bottom - top);
+                    Math.Max(0f, right - current.X), Math.Max(0f, bottom - top));
             }
             else
             {
                 merged.Add(current);
                 current = next;
+                lineY = current.Y;
+                lineHeight = current.Height;
             }
         }
 

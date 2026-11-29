@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -18,10 +19,18 @@ internal static class SandboxProtocol
     public const int MaxFetchBodyBytes = 8 * 1024 * 1024;
     public const int MaxFileBytes = 32 * 1024 * 1024;
 
+    private const int DefaultLineBuilderCapacity = 512;
+    private const int MaxRetainedLineBuilderCapacity = 64 * 1024;
+
     public static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = false,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        NumberHandling = JsonNumberHandling.Strict,
+        AllowTrailingCommas = false,
+        ReadCommentHandling = JsonCommentHandling.Disallow,
+        MaxDepth = 16,
         WriteIndented = false
     };
 
@@ -91,26 +100,50 @@ internal static class SandboxProtocol
         SemaphoreSlim writeLock,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(op))
-            throw new ArgumentException("Sandbox IPC operation name is required.", nameof(op));
+        ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(writeLock);
+
+        if (string.IsNullOrWhiteSpace(op) || op.Length > 128)
+            throw new ArgumentException("Sandbox IPC operation name is invalid.", nameof(op));
         if (id is null)
             throw new ArgumentNullException(nameof(id));
 
-        string json = JsonSerializer.Serialize(
+        // Serialize into a pooled/bounded MemoryStream first so oversized payloads
+        // are rejected before acquiring the pipe lock and without allocating a
+        // giant contiguous string on the Large Object Heap.
+        using var buffer = new MemoryStream();
+        await JsonSerializer.SerializeAsync(
+            buffer,
             new Envelope(
                 op,
                 id,
-                payload == null ? null : JsonSerializer.SerializeToElement(payload, JsonOptions)),
-            JsonOptions);
+                payload is null ? null : JsonSerializer.SerializeToElement(payload, JsonOptions)),
+            JsonOptions,
+            cancellationToken).ConfigureAwait(false);
 
-        if (json.Length > MaxLineCharacters)
-            throw new InvalidOperationException("Sandbox IPC message is too large");
+        if (buffer.Length > MaxLineCharacters)
+            throw new InvalidOperationException("Sandbox IPC message is too large.");
+
+        buffer.WriteByte((byte)'\n');
 
         await writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await writer.WriteLineAsync(json).ConfigureAwait(false);
-            await writer.FlushAsync().ConfigureAwait(false);
+            // Flush any buffered StreamWriter state before writing UTF-8 bytes directly
+            // to the underlying pipe stream, avoiding double-buffering overhead.
+            await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            if (buffer.TryGetBuffer(out ArraySegment<byte> segment))
+            {
+                await writer.BaseStream.WriteAsync(segment.AsMemory(), cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                buffer.Position = 0;
+                await buffer.CopyToAsync(writer.BaseStream, cancellationToken).ConfigureAwait(false);
+            }
+
+            await writer.BaseStream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -118,25 +151,23 @@ internal static class SandboxProtocol
         }
     }
 
-    public static T? GetPayload<T>(Envelope envelope) =>
-        envelope.Payload.HasValue
+    public static T? GetPayload<T>(Envelope envelope)
+    {
+        ArgumentNullException.ThrowIfNull(envelope);
+        return envelope.Payload.HasValue
             ? envelope.Payload.Value.Deserialize<T>(JsonOptions)
             : default;
+    }
 
     /// <summary>
     /// Bounded, line-oriented envelope reader for the sandbox IPC pipe.
     ///
-    /// This replaces StreamReader.ReadLineAsync + a length check, which buffers an
-    /// entire line in memory before the size check can run — a misbehaving peer
-    /// could otherwise exhaust the reader's process with a single oversized line.
-    /// This reader rejects lines above SandboxProtocol.MaxLineCharacters while
-    /// they are still being received, so memory stays bounded by the protocol
-    /// limit.
+    /// Rejects lines above <see cref="MaxLineCharacters"/> while they are still
+    /// being received so memory stays bounded by the protocol limit.
     ///
     /// One instance must be used exclusively for one stream direction and one
     /// reader task at a time. After a read is cancelled, the underlying reader is
-    /// no longer usable (the abandoned native read may still complete); callers
-    /// only cancel during teardown.
+    /// no longer usable; callers only cancel during teardown.
     /// </summary>
     internal sealed class EnvelopeReader
     {
@@ -144,9 +175,10 @@ internal static class SandboxProtocol
 
         private readonly TextReader _reader;
         private readonly char[] _chunk = new char[ChunkCharacters];
-        private readonly StringBuilder _line = new(512);
+        private StringBuilder _line = new(DefaultLineBuilderCapacity);
         private int _chunkLength;
         private int _chunkPosition;
+        private int _reading;
 
         public EnvelopeReader(TextReader reader)
         {
@@ -154,31 +186,48 @@ internal static class SandboxProtocol
         }
 
         /// <summary>Reads and parses one envelope; returns null when the peer closes the pipe.</summary>
-        public async Task<SandboxProtocol.Envelope?> ReadAsync(CancellationToken cancellationToken)
+        public async Task<Envelope?> ReadAsync(CancellationToken cancellationToken)
         {
-            string? line;
-            do
-            {
-                line = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
-                if (line is null)
-                    return null; // peer closed the pipe
-            }
-            while (line.Length == 0); // tolerate blank lines
+            if (Interlocked.CompareExchange(ref _reading, 1, 0) != 0)
+                throw new InvalidOperationException("EnvelopeReader does not support concurrent ReadAsync calls.");
 
-            SandboxProtocol.Envelope? envelope;
             try
             {
-                envelope = JsonSerializer.Deserialize<SandboxProtocol.Envelope>(line, SandboxProtocol.JsonOptions);
+                string? line;
+                do
+                {
+                    line = await ReadLineAsync(cancellationToken).ConfigureAwait(false);
+                    if (line is null)
+                        return null; // peer closed the pipe
+                }
+                while (line.Length == 0); // tolerate blank lines
+
+                Envelope? envelope;
+                try
+                {
+                    envelope = JsonSerializer.Deserialize<Envelope>(line, JsonOptions);
+                }
+                catch (JsonException ex)
+                {
+                    throw new InvalidOperationException("Malformed sandbox IPC message.", ex);
+                }
+
+                if (envelope is null || string.IsNullOrWhiteSpace(envelope.Op) || envelope.Id is null)
+                    throw new InvalidOperationException("Malformed sandbox IPC message.");
+
+                return envelope;
             }
-            catch (JsonException ex)
+            finally
             {
-                throw new InvalidOperationException("Malformed sandbox IPC message.", ex);
+                // Release oversized internal buffers after large file/fetch transfers
+                // so a single 32 MiB payload does not pin ~64 MiB for the session lifetime.
+                if (_line.Capacity > MaxRetainedLineBuilderCapacity)
+                    _line = new StringBuilder(DefaultLineBuilderCapacity);
+                else
+                    _line.Clear();
+
+                Volatile.Write(ref _reading, 0);
             }
-
-            if (envelope is null || string.IsNullOrWhiteSpace(envelope.Op))
-                throw new InvalidOperationException("Malformed sandbox IPC message.");
-
-            return envelope;
         }
 
         private async Task<string?> ReadLineAsync(CancellationToken cancellationToken)
@@ -210,7 +259,7 @@ internal static class SandboxProtocol
         private string TakeLine()
         {
             string line = _line.ToString();
-            return line.Length > 0 && line[line.Length - 1] == '\r'
+            return line.Length > 0 && line[^1] == '\r'
                 ? line[..^1] // normalize \r\n
                 : line;
         }
@@ -218,7 +267,7 @@ internal static class SandboxProtocol
         private void AppendBounded(int index, int count)
         {
             if (count == 0) return;
-            if (_line.Length + count > SandboxProtocol.MaxLineCharacters)
+            if (_line.Length + count > MaxLineCharacters)
                 throw new InvalidOperationException("Sandbox IPC message is too large.");
             _line.Append(_chunk, index, count);
         }
@@ -228,11 +277,9 @@ internal static class SandboxProtocol
             _chunkPosition = 0;
             _chunkLength = 0;
 
-            // TextReader.ReadAsync is not natively cancellable; WaitAsync abandons
-            // the read on cancellation, which is acceptable only because
-            // cancellation is used exclusively during teardown.
-            Task<int> read = _reader.ReadAsync(_chunk, 0, _chunk.Length);
-            int count = await read.WaitAsync(cancellationToken).ConfigureAwait(false);
+            // TextReader.ReadAsync(Memory<char>, CancellationToken) natively supports
+            // cancellation on modern .NET runtimes where supported by the underlying stream.
+            int count = await _reader.ReadAsync(_chunk.AsMemory(0, _chunk.Length), cancellationToken).ConfigureAwait(false);
             _chunkLength = count;
             return count;
         }

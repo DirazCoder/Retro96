@@ -30,7 +30,7 @@ namespace Retro96.Engine.Render;
 public class Renderer : IDisposable
 {
     private HashSet<LayoutBox>? _deferredStackedBoxes;
-    private bool _paintingDeferredStackingEntry;
+    private LayoutBox? _paintingDeferredStackingEntry;
     private HashSet<LayoutBox>? _deferredOverflowTextBoxes;
 
     private static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
@@ -429,6 +429,7 @@ public class Renderer : IDisposable
     private string? _baseUrl;
     private float _scrollX, _scrollY;
     private float _viewportWidth, _viewportHeight;
+    private bool _pageScrollTransformApplied;
 
     // fontCache/imageCache are accepted for shell API compatibility; the
     // per-call Render(...) arguments are the ones used for painting.
@@ -460,6 +461,7 @@ public class Renderer : IDisposable
         _scrollY = scrollY;
         _viewportWidth = viewportWidth;
         _viewportHeight = viewportHeight;
+        _pageScrollTransformApplied = false;
 
         renderScale = float.IsFinite(renderScale) ? Math.Clamp(renderScale, 0.25f, 4f) : 1f;
 
@@ -559,6 +561,8 @@ public class Renderer : IDisposable
         _viewportWidth = Math.Max(1f, viewportWidth);
         _viewportHeight = Math.Max(1f, viewportHeight);
         renderScale = float.IsFinite(renderScale) ? Math.Clamp(renderScale, 0.25f, 4f) : 1f;
+        bool previousPageScrollTransform = _pageScrollTransformApplied;
+        _pageScrollTransformApplied = true;
 
         float docWidth = Math.Max(rootBox.Width, _viewportWidth);
         float docHeight = Math.Max(rootBox.Height, _viewportHeight);
@@ -575,11 +579,11 @@ public class Renderer : IDisposable
                 canvas.DrawRect(SKRect.Create(0f, 0f, _viewportWidth, _viewportHeight), FillPaintFor(pageBackground));
 
             using var g = new SkiaRenderContext(canvas, gpuContext);
-            PaintBodyBackgroundImage(document, images, g, docWidth, docHeight);
             canvas.Save();
             try
             {
                 canvas.Translate(-_scrollX, -_scrollY);
+                PaintBodyBackgroundImage(document, images, g, docWidth, docHeight);
                 PaintDocument(g, rootBox, fonts, images, hoveredElement, blinkVisible, focusedElement,
                     skipAnimatedContent, skipAnimatedImages, skipFixedPositioned,
                     showFocusOutline);
@@ -604,6 +608,7 @@ public class Renderer : IDisposable
         finally
         {
             canvas.RestoreToCount(state);
+            _pageScrollTransformApplied = previousPageScrollTransform;
         }
     }
 
@@ -710,25 +715,8 @@ public class Renderer : IDisposable
 
     private static Color ResolveBodyBackgroundColor(DomDocument? doc)
     {
-        var body = doc?.ElementDescendants()
-                       .FirstOrDefault(e => e.TagName == "body");
-        if (body == null) return Color.White;
-
-        Color fill = Color.White;
-
-        string? bgColor = body.GetAttr("bgcolor");
-        if (!string.IsNullOrEmpty(bgColor))
-        {
-            Color parsed = ParseHtmlColor(bgColor);
-            if (parsed != Color.Empty) fill = parsed;
-        }
-        else if (body.Style?.BackgroundColor is { } c &&
-                 c != Color.Transparent && c != Color.Empty)
-        {
-            fill = c;
-        }
-
-        return fill;
+        var source = ResolveCanvasBackgroundElement(doc);
+        return source == null ? Color.White : ResolveElementBackgroundColor(source);
     }
 
     private void PaintBodyBackgroundImage(DomDocument? doc,
@@ -737,12 +725,12 @@ public class Renderer : IDisposable
         if (!BrowserRuntime.ImagesEnabled ||
             BrowserRuntime.Settings.BackgroundMode == BackgroundMode.Force) return;
 
-        var body = doc?.ElementDescendants().FirstOrDefault(e => e.TagName == "body");
-        if (body == null) return;
+        var source = ResolveCanvasBackgroundElement(doc);
+        if (source == null) return;
 
-        string? bgAttr = body.GetAttr("background");
+        string? bgAttr = source.GetAttr("background");
         string? bgImg = !string.IsNullOrEmpty(bgAttr) ? bgAttr
-            : ParseCssUrl(body.Style?.BackgroundImage);
+            : ParseCssUrl(source.Style?.BackgroundImage);
         if (string.IsNullOrEmpty(bgImg)) return;
 
         try
@@ -757,13 +745,48 @@ public class Renderer : IDisposable
             var frame = images.GetCurrentFrame(absolute) ?? decoded.Frames[0];
             if (frame.Width <= 0 || frame.Height <= 0) return;
 
-            var style = body.Style?.Clone() ?? new ComputedStyle();
+            var style = source.Style?.Clone() ?? new ComputedStyle();
             style.BackgroundImage = bgImg;
-            if (string.IsNullOrEmpty(body.Style?.BackgroundImage))
+            if (string.IsNullOrEmpty(source.Style?.BackgroundImage))
                 style.BackgroundRepeat = BackgroundRepeat.Repeat;
             PaintBackgroundImage(g, new RectangleF(0, 0, w, h), frame, style);
         }
         catch { }
+    }
+
+    private static DomElement? ResolveCanvasBackgroundElement(DomDocument? doc)
+    {
+        if (doc == null) return null;
+
+        var root = doc.ElementDescendants().FirstOrDefault(element => element.TagName == "html");
+        bool rootHasBackground = root is not null &&
+            (!string.IsNullOrEmpty(root.GetAttr("background")) ||
+             root.Style is { } rootStyle &&
+             ((rootStyle.OwnBackground &&
+               rootStyle.BackgroundColor != Color.Transparent &&
+              rootStyle.BackgroundColor != Color.Empty ||
+              !string.IsNullOrEmpty(rootStyle.BackgroundImage) &&
+              rootStyle.BackgroundImage != "none")));
+        if (rootHasBackground)
+            return root;
+
+        return doc.ElementDescendants().FirstOrDefault(element => element.TagName == "body")
+            ?? root;
+    }
+
+    private static Color ResolveElementBackgroundColor(DomElement element)
+    {
+        string? colorAttribute = element.GetAttr("bgcolor");
+        if (!string.IsNullOrEmpty(colorAttribute))
+        {
+            Color parsed = ParseHtmlColor(colorAttribute);
+            if (parsed != Color.Empty) return parsed;
+        }
+
+        var color = element.Style?.BackgroundColor ?? Color.Transparent;
+        return color == Color.Transparent || color == Color.Empty
+            ? Color.White
+            : color;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -838,6 +861,7 @@ public class Renderer : IDisposable
     private static void CollectStackingContextParticipants(
         LayoutBox contextRoot,
         List<(LayoutBox Box, int ZIndex, int TreeOrder)> negative,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)> zero,
         List<(LayoutBox Box, int ZIndex, int TreeOrder)> positive)
     {
         int order = 0;
@@ -853,6 +877,8 @@ public class Renderer : IDisposable
                         negative.Add((child, z, myOrder));
                     else if (z > 0)
                         positive.Add((child, z, myOrder));
+                    else
+                        zero.Add((child, z, myOrder));
 
                     if (EstablishesStackingContext(child, isRoot: false))
                         continue;
@@ -872,8 +898,9 @@ public class Renderer : IDisposable
                                bool skipFixedPositioned = false,
                                bool showFocusOutline = true)
     {
+                               PruneMarqueeState(rootBox);
         var previousDeferred = _deferredStackedBoxes;
-        bool previousPass = _paintingDeferredStackingEntry;
+        var previousPass = _paintingDeferredStackingEntry;
         var previousOverflowText = _deferredOverflowTextBoxes;
         var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
             skipAnimatedContent, skipFixedPositioned);
@@ -907,12 +934,14 @@ public class Renderer : IDisposable
                                       bool skipAnimatedImages, bool skipFixedPositioned)
     {
         var negative = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
+        var zero = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
         var positive = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
-        CollectStackingContextParticipants(contextRoot, negative, positive);
+        CollectStackingContextParticipants(contextRoot, negative, zero, positive);
 
         if (_deferredStackedBoxes != null)
         {
             foreach (var item in negative) _deferredStackedBoxes.Add(item.Box);
+            foreach (var item in zero) _deferredStackedBoxes.Add(item.Box);
             foreach (var item in positive) _deferredStackedBoxes.Add(item.Box);
         }
 
@@ -920,20 +949,51 @@ public class Renderer : IDisposable
             focusedElement, skipAnimatedContent, skipAnimatedImages, skipFixedPositioned,
             negativeParticipants: negative);
 
+        foreach (var item in zero.OrderBy(x => x.TreeOrder))
+            PaintStackingParticipant(g, item.Box, fonts, images, hoveredElement,
+                blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                skipFixedPositioned);
+
         foreach (var item in positive.OrderBy(x => x.ZIndex).ThenBy(x => x.TreeOrder))
+            PaintStackingParticipant(g, item.Box, fonts, images, hoveredElement,
+                blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                skipFixedPositioned);
+    }
+
+    private void PaintStackingParticipant(
+        SkiaRenderContext g, LayoutBox box, FontCache fonts, ImageCache images,
+        DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement,
+        bool skipAnimatedContent, bool skipAnimatedImages, bool skipFixedPositioned)
+    {
+        var previous = _paintingDeferredStackingEntry;
+        _paintingDeferredStackingEntry = box;
+        try
         {
-            bool prev = _paintingDeferredStackingEntry;
-            _paintingDeferredStackingEntry = true;
-            try
-            {
-                PaintBox(g, item.Box, fonts, images, hoveredElement, blinkVisible,
-                    focusedElement, skipAnimatedContent, skipAnimatedImages,
-                    skipFixedPositioned);
-            }
-            finally
-            {
-                _paintingDeferredStackingEntry = prev;
-            }
+            PaintBox(g, box, fonts, images, hoveredElement, blinkVisible,
+                focusedElement, skipAnimatedContent, skipAnimatedImages,
+                skipFixedPositioned);
+        }
+        finally
+        {
+            _paintingDeferredStackingEntry = previous;
+        }
+    }
+
+    private void PruneMarqueeState(LayoutBox rootBox)
+    {
+        var active = rootBox.Descendants()
+            .Select(box => box.Element)
+            .Where(element => element?.TagName == "marquee")
+            .ToHashSet();
+        if (rootBox.Element?.TagName == "marquee")
+            active.Add(rootBox.Element);
+
+        foreach (var element in _marqueeStartTicks.Keys
+                     .Where(element => !active.Contains(element)).ToArray())
+        {
+            _marqueeStartTicks.Remove(element);
+            _marqueeBounces.Remove(element);
+            _marqueeFinished.Remove(element);
         }
     }
 
@@ -1035,8 +1095,8 @@ public class Renderer : IDisposable
                           bool skipFixedPositioned = false)
     {
         if (box == null) return;
-        if (!_paintingDeferredStackingEntry &&
-            _deferredStackedBoxes?.Contains(box) == true)
+        if (_deferredStackedBoxes?.Contains(box) == true &&
+            !ReferenceEquals(box, _paintingDeferredStackingEntry))
             return;
 
         if (EstablishesStackingContext(box, isRoot: false))
@@ -1070,7 +1130,8 @@ public class Renderer : IDisposable
             if (fixedPosition)
                 g.Canvas.Translate(_scrollX, _scrollY);
 
-            if (style?.Position == PositionValue.Static || style?.Clip is not { } clip)
+            if (style?.Position is not (PositionValue.Absolute or PositionValue.Fixed) ||
+                style.Clip is not { } clip)
             {
                 PaintBoxCore(g, box, fonts, images, hoveredElement, blinkVisible,
                     focusedElement, skipAnimatedContent, skipAnimatedImages,
@@ -1163,8 +1224,8 @@ public class Renderer : IDisposable
         {
             foreach (var item in negativeParticipants.OrderBy(x => x.ZIndex).ThenBy(x => x.TreeOrder))
             {
-                bool prev = _paintingDeferredStackingEntry;
-                _paintingDeferredStackingEntry = true;
+                var prev = _paintingDeferredStackingEntry;
+                _paintingDeferredStackingEntry = item.Box;
                 try
                 {
                     PaintBox(g, item.Box, fonts, images, hoveredElement, blinkVisible,
@@ -1183,7 +1244,6 @@ public class Renderer : IDisposable
         // to the marquee's border box.
         if (box.Element?.TagName == "marquee" && BrowserRuntime.MarqueeEnabled)
         {
-            PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
             PaintMarqueeContent(g, box, fonts, images, hoveredElement,
                 blinkVisible, focusedElement);
             return;
@@ -1321,77 +1381,108 @@ public class Renderer : IDisposable
     }
 
     internal float GetMarqueeTranslationX(LayoutBox marqueeBox, long now)
+        => GetMarqueeTranslation(marqueeBox, now).X;
+
+    internal PointF GetMarqueeTranslation(LayoutBox marqueeBox, long now)
     {
         var elem = marqueeBox.Element;
-        if (elem == null) return 0f;
+        if (elem == null) return PointF.Empty;
         var rect = marqueeBox.ContentRect;
-        if (rect.Width <= 0f || rect.Height <= 0f) return 0f;
+        if (rect.Width <= 0f || rect.Height <= 0f) return PointF.Empty;
 
         float contentW = 0f;
+        float contentH = 0f;
         foreach (var child in marqueeBox.Children)
+        {
             contentW = Math.Max(contentW,
-                child.X + child.BorderLeft + child.PaddingLeft + child.Width - marqueeBox.X);
-        if (contentW <= 0f) return 0f;
+                child.BorderRect.Right - rect.Left);
+            contentH = Math.Max(contentH,
+                child.BorderRect.Bottom - rect.Top);
+        }
+        bool vertical = elem.GetAttrOrDefault("direction", "left").Trim()
+            .Equals("up", StringComparison.OrdinalIgnoreCase) ||
+            elem.GetAttrOrDefault("direction", "left").Trim()
+            .Equals("down", StringComparison.OrdinalIgnoreCase);
+        float contentExtent = vertical ? contentH : contentW;
+        float viewportExtent = vertical ? rect.Height : rect.Width;
+        if (contentExtent <= 0f) return PointF.Empty;
 
         float scrollAmount = Math.Clamp(elem.GetAttrInt("scrollamount", 6), 1, 4096);
-        int scrollDelay = Math.Clamp(elem.GetAttrInt("scrolldelay", 85), 1, 60_000);
+        int minimumDelay = elem.HasAttr("truespeed") ? 1 : 60;
+        int scrollDelay = Math.Clamp(elem.GetAttrInt("scrolldelay", 85),
+            minimumDelay, 60_000);
         string behavior = elem.GetAttrOrDefault("behavior", "scroll").Trim().ToLowerInvariant();
-        bool rightward = elem.GetAttrOrDefault("direction", "left").Trim().ToLowerInvariant() == "right";
+        string direction = elem.GetAttrOrDefault("direction", "left").Trim().ToLowerInvariant();
+        bool towardEnd = vertical ? direction == "down" : direction == "right";
+        int loopCount = elem.GetAttrInt("loop", -1);
         float pxPerMs = scrollAmount / (float)scrollDelay *
             BrowserRuntime.MarqueeSpeedPercent / 100f;
         long elapsedMs = GetMarqueeElapsedMs(elem, now);
+        float distance = elapsedMs * pxPerMs;
+        float translation;
 
         switch (behavior)
         {
             case "alternate":
                 {
-                    float span = Math.Max(1f, rect.Width - contentW);
-                    long cycleMs = Math.Max(1L,
-                        (long)Math.Ceiling((2f * span) / Math.Max(0.0001f, pxPerMs)));
-                    float pos = (elapsedMs % cycleMs) * pxPerMs;
-                    if (pos > span) pos = 2f * span - pos;
+                    float span = Math.Max(1f, viewportExtent - contentExtent);
+                    float cycleDistance = 2f * span;
+                    bool finished = loopCount >= 0 &&
+                        distance >= cycleDistance * loopCount;
+                    float pos = finished ? 0f : distance % cycleDistance;
+                    if (pos > span) pos = cycleDistance - pos;
 
-                    // BEHAVIOR=alternate — each span-length of travel is a
-                    // direction reversal (a bounce).  Fire onbounce once per
-                    // new turnaround without spamming every paint frame.
-                    long travelSteps = (long)Math.Floor(
-                        (elapsedMs % cycleMs) * pxPerMs / span);
+                    long travelSteps = (long)Math.Floor(distance / span);
+                    if (loopCount >= 0)
+                        travelSteps = Math.Min(travelSteps, (long)loopCount * 2L);
                     if (travelSteps > _marqueeBounces.GetValueOrDefault(elem))
                     {
                         _marqueeBounces[elem] = travelSteps;
                         RaiseMarqueeEvent(elem, "onbounce");
                     }
 
-                    return rightward ? pos : (rect.Width - contentW) - pos;
+                    if (finished && _marqueeFinished.Add(elem))
+                        RaiseMarqueeEvent(elem, "onfinish");
+
+                    translation = towardEnd
+                        ? pos
+                        : viewportExtent - contentExtent - pos;
+                    break;
                 }
 
             case "slide":
                 {
-                    // Slide is one pass only: enter fully from the requested
-                    // edge, travel across the marquee viewport, then stop at the
-                    // resting edge. Never modulo the elapsed time.
-                    float done = Math.Clamp(elapsedMs * pxPerMs, 0f, rect.Width);
+                    float done = Math.Clamp(distance, 0f, viewportExtent);
 
-                    // The single traversal reaching the resting edge is the
-                    // slide "loop completion" — fire onfinish exactly once.
-                    if (done >= rect.Width && !_marqueeFinished.Contains(elem))
+                    if (done >= viewportExtent && !_marqueeFinished.Contains(elem))
                     {
                         _marqueeFinished.Add(elem);
                         RaiseMarqueeEvent(elem, "onfinish");
                     }
 
-                    return rightward ? -contentW + done : rect.Width - done;
+                    translation = towardEnd
+                        ? -contentExtent + done
+                        : viewportExtent - done;
+                    break;
                 }
 
             default: // scroll
                 {
-                    float travel = rect.Width + contentW;
-                    long cycleMs = Math.Max(1L,
-                        (long)Math.Ceiling(travel / Math.Max(0.0001f, pxPerMs)));
-                    float pos = (elapsedMs % cycleMs) * pxPerMs;
-                    return rightward ? -contentW + pos : rect.Width - pos;
+                    float travel = viewportExtent + contentExtent;
+                    bool finished = loopCount >= 0 &&
+                        distance >= travel * loopCount;
+                    float pos = finished ? (loopCount == 0 ? 0f : travel)
+                        : distance % travel;
+                    if (finished && _marqueeFinished.Add(elem))
+                        RaiseMarqueeEvent(elem, "onfinish");
+                    translation = towardEnd
+                        ? -contentExtent + pos
+                        : viewportExtent - pos;
+                    break;
                 }
         }
+
+        return vertical ? new PointF(0f, translation) : new PointF(translation, 0f);
     }
 
     /// <summary>
@@ -1417,14 +1508,21 @@ public class Renderer : IDisposable
         }
 
         float contentW = 0f;
+        float contentH = 0f;
         foreach (var child in box.Children)
+        {
             contentW = Math.Max(contentW,
-                child.X + child.BorderLeft + child.PaddingLeft + child.Width - box.X);
-        if (contentW <= 0f) return;
+                child.BorderRect.Right - rect.Left);
+            contentH = Math.Max(contentH,
+                child.BorderRect.Bottom - rect.Top);
+        }
+        if (contentW <= 0f && contentH <= 0f) return;
 
         string behavior = elem.GetAttrOrDefault("behavior", "scroll").Trim().ToLowerInvariant();
-        bool rightward = elem.GetAttrOrDefault("direction", "left").Trim().ToLowerInvariant() == "right";
-        float translationX = GetMarqueeTranslationX(box, Environment.TickCount64);
+        string direction = elem.GetAttrOrDefault("direction", "left").Trim().ToLowerInvariant();
+        bool vertical = direction is "up" or "down";
+        bool towardEnd = vertical ? direction == "down" : direction == "right";
+        var translation = GetMarqueeTranslation(box, Environment.TickCount64);
 
         // The marquee is repainted every display frame directly onto the GPU.
         // Feeding a glyph run a continuously-changing fractional X position can
@@ -1435,25 +1533,33 @@ public class Renderer : IDisposable
         // the text samples a stable raster position while still advancing at the
         // display refresh cadence.
         float deviceScaleX = MathF.Abs(g.Canvas.TotalMatrix.ScaleX);
+        float deviceScaleY = MathF.Abs(g.Canvas.TotalMatrix.ScaleY);
         if (!float.IsFinite(deviceScaleX) || deviceScaleX < 0.01f)
             deviceScaleX = 1f;
-        float devicePixel = 1f / deviceScaleX;
-        translationX = MathF.Round(translationX / devicePixel) * devicePixel;
+        if (!float.IsFinite(deviceScaleY) || deviceScaleY < 0.01f)
+            deviceScaleY = 1f;
+        float devicePixelX = 1f / deviceScaleX;
+        float devicePixelY = 1f / deviceScaleY;
+        translation.X = MathF.Round(translation.X / devicePixelX) * devicePixelX;
+        translation.Y = MathF.Round(translation.Y / devicePixelY) * devicePixelY;
 
-        float travel = rect.Width + contentW;
+        float travel = vertical ? rect.Height + contentH : rect.Width + contentW;
 
         int marqueeState = g.Save();
         try
         {
             g.SetClip(rect, SKClipOperation.Intersect);
-            g.Canvas.Translate(translationX, 0f);
+            g.Canvas.Translate(translation.X, translation.Y);
+            PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
             foreach (var child in PaintOrder(box))
                 PaintBox(g, child, fonts, images, hoveredElement, blinkVisible, focusedElement, false);
 
             if (behavior == "scroll")
             {
-                float secondDx = rightward ? -travel : travel;
-                g.Canvas.Translate(secondDx, 0f);
+                float secondOffset = towardEnd ? -travel : travel;
+                g.Canvas.Translate(vertical ? 0f : secondOffset,
+                    vertical ? secondOffset : 0f);
+                PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
                 foreach (var child in PaintOrder(box))
                     PaintBox(g, child, fonts, images, hoveredElement, blinkVisible, focusedElement, false);
             }
@@ -1474,6 +1580,7 @@ public class Renderer : IDisposable
     /// </summary>
     internal void RenderAnimatedImageToCanvas(SKCanvas canvas, LayoutBox box,
                                               DomDocument document, ImageCache images,
+                                              FontCache fonts,
                                               GRContext? gpuContext = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
@@ -1483,7 +1590,7 @@ public class Renderer : IDisposable
 
         _baseUrl = document.BaseUrl?.ToAbsolute();
         using var g = new SkiaRenderContext(canvas, gpuContext);
-        PaintImage(g, box, images);
+        PaintImage(g, box, images, fonts);
     }
 
     /// <summary>Paints one animation subtree directly into the caller's GPU canvas.
@@ -1569,10 +1676,11 @@ public class Renderer : IDisposable
                 rect.X, rect.Y, rect.Width, rect.Height);
             return;
         }
-        // The document canvas paints the body background over the page origin.
-        // Painting it again here would restart repeated tiles at the body's
-        // margin and cover the canvas-origin tiles with the body color.
-        if (box.Element.TagName == "body")
+        // The root or body background is propagated to the canvas. Do not
+        // repaint that source at its element box; a non-source body paints
+        // normally when the root element supplies the canvas background.
+        if (ReferenceEquals(
+                ResolveCanvasBackgroundElement(box.Element.OwnerDocument()), box.Element))
             return;
         if (rect.Width <= 0 || rect.Height <= 0) return;
 
@@ -1638,8 +1746,12 @@ public class Renderer : IDisposable
         float ih = image.Height;
         if (iw <= 0 || ih <= 0) return;
 
-        float positionX = style.BackgroundFixed ? _scrollX : rect.X;
-        float positionY = style.BackgroundFixed ? _scrollY : rect.Y;
+        float positionX = style.BackgroundFixed
+            ? (_pageScrollTransformApplied ? _scrollX : 0f)
+            : rect.X;
+        float positionY = style.BackgroundFixed
+            ? (_pageScrollTransformApplied ? _scrollY : 0f)
+            : rect.Y;
         float positionWidth = style.BackgroundFixed ? _viewportWidth : rect.Width;
         float positionHeight = style.BackgroundFixed ? _viewportHeight : rect.Height;
         float anchorX = style.BackgroundPositionXLength.HasValue
@@ -1808,13 +1920,25 @@ public class Renderer : IDisposable
             return;
         }
 
-        PaintBorderSide(g, borderRect, box.BorderTop, style.BorderTopStyle,
-                        topColor, BorderSide.Top, localBackground,
-                        BorderCornerInset(box.BorderTop, style.BorderTopStyle, topColor,
-                                          box.BorderLeft, style.BorderLeftStyle, leftColor),
-                        BorderCornerInset(box.BorderTop, style.BorderTopStyle, topColor,
-                                          box.BorderRight, style.BorderRightStyle, rightColor),
-                        style.OwnBorderTopStyle);
+        var legend = elem.TagName == "fieldset" &&
+                     style.BorderTopStyle is not (BorderStyleValue.None or BorderStyleValue.Hidden)
+            ? FindFieldsetLegend(box)
+            : null;
+        if (legend == null)
+        {
+            PaintBorderSide(g, borderRect, box.BorderTop, style.BorderTopStyle,
+                            topColor, BorderSide.Top, localBackground,
+                            BorderCornerInset(box.BorderTop, style.BorderTopStyle, topColor,
+                                              box.BorderLeft, style.BorderLeftStyle, leftColor),
+                            BorderCornerInset(box.BorderTop, style.BorderTopStyle, topColor,
+                                              box.BorderRight, style.BorderRightStyle, rightColor),
+                            style.OwnBorderTopStyle);
+        }
+        else
+        {
+            PaintFieldsetTopBorder(g, borderRect, box.BorderTop, style.BorderTopStyle,
+                topColor, localBackground, style.OwnBorderTopStyle, legend.BorderRect);
+        }
         PaintBorderSide(g, borderRect, box.BorderRight, style.BorderRightStyle,
                         rightColor, BorderSide.Right, localBackground,
                         BorderCornerInset(box.BorderRight, style.BorderRightStyle, rightColor,
@@ -1837,15 +1961,38 @@ public class Renderer : IDisposable
                                           box.BorderBottom, style.BorderBottomStyle, bottomColor),
                         style.OwnBorderLeftStyle);
 
-        if (elem.TagName == "fieldset" &&
-            style.BorderTopStyle is not (BorderStyleValue.None or BorderStyleValue.Hidden) &&
-            FindFieldsetLegend(box) is { } legend)
+    }
+
+    private static void PaintFieldsetTopBorder(
+        SkiaRenderContext g, RectangleF rect, float width, BorderStyleValue style,
+        Color color, Color background, bool authoredStyle, RectangleF legendRect)
+    {
+        float gapLeft = Math.Clamp(legendRect.Left - 2f, rect.Left, rect.Right);
+        float gapRight = Math.Clamp(legendRect.Right + 2f, rect.Left, rect.Right);
+        int state = g.Save();
+        try
         {
-            var legendRect = legend.BorderRect;
-            var topBorderGap = new RectangleF(
-                legendRect.Left - 2f, borderRect.Top,
-                legendRect.Width + 4f, box.BorderTop);
-            g.FillRectangle(FillPaintFor(localBackground), topBorderGap);
+            g.SetClip(new RectangleF(rect.Left, rect.Top,
+                Math.Max(0f, gapLeft - rect.Left), width), SKClipOperation.Intersect);
+            PaintBorderSide(g, rect, width, style, color, BorderSide.Top,
+                background, 0f, 0f, authoredStyle);
+        }
+        finally
+        {
+            g.Restore(state);
+        }
+
+        state = g.Save();
+        try
+        {
+            g.SetClip(new RectangleF(gapRight, rect.Top,
+                Math.Max(0f, rect.Right - gapRight), width), SKClipOperation.Intersect);
+            PaintBorderSide(g, rect, width, style, color, BorderSide.Top,
+                background, 0f, 0f, authoredStyle);
+        }
+        finally
+        {
+            g.Restore(state);
         }
     }
 
@@ -1923,11 +2070,7 @@ public class Renderer : IDisposable
     // ── CSS2 outline (Task 9) ────────────────────────────────────────────
 
     /// <summary>
-    /// Paints the CSS2 outline: a ring around the border box, offset 2px
-    /// from the border edge (outline-offset itself is CSS2.1 — the period
-    /// engines used a fixed 2px gap).  The stroke sits OUTSIDE the offset
-    /// gap.  <c>outline-color: invert</c> (the CSS2 initial) paints black —
-    /// true pixel inversion is out of scope (documented).  Dotted/dashed
+    /// Paints a CSS outline ring around the border box. Dotted/dashed
     /// outlines use round dots and CSS-scaled dashes.
     /// </summary>
     private static void PaintOutline(SkiaRenderContext g, LayoutBox box)
@@ -1941,15 +2084,16 @@ public class Renderer : IDisposable
         var rect = GetTableGridBorderRect(box);
         if (rect.Width <= 0 || rect.Height <= 0) return;
 
-        const float OutlineOffset = 2f;
+        const float OutlineOffset = 0f;
         float w = Math.Max(1f, style.OutlineWidth);
         float x = rect.X - OutlineOffset - w / 2f;
         float y = rect.Y - OutlineOffset - w / 2f;
         float width = rect.Width + 2f * (OutlineOffset + w / 2f);
         float height = rect.Height + 2f * (OutlineOffset + w / 2f);
 
+        Color background = ResolveLocalBackground(box.Element, Color.White);
         Color color = style.OutlineColorInvert
-            ? Color.Black                       // 'invert' → black (documented)
+            ? RelativeLuminance(background) < 0.5f ? Color.White : Color.Black
             : BorderColorOrBlack(style.OutlineColor);
 
         if (style.OutlineStyle == BorderStyleValue.Dotted)
@@ -2005,13 +2149,20 @@ public class Renderer : IDisposable
         if (bounds is not { } focusRect)
             return;
 
-        const float outlineWidth = 2f;
-        const float outlineOffset = 2f;
+        const float outlineWidth = 1f;
+        const float outlineOffset = 0f;
         float x = focusRect.X - outlineOffset - outlineWidth / 2f;
         float y = focusRect.Y - outlineOffset - outlineWidth / 2f;
         float width = focusRect.Width + 2f * (outlineOffset + outlineWidth / 2f);
         float height = focusRect.Height + 2f * (outlineOffset + outlineWidth / 2f);
-        using var pen = CreateStrokePaint(Color.FromArgb(255, 77, 144, 254), outlineWidth);
+        using var dash = SKPathEffect.CreateDash([1f, 1f], 0f);
+        Color background = ResolveLocalBackground(focusedElement,
+            Color.White);
+        Color focusColor = RelativeLuminance(background) < 0.5f
+            ? Color.White
+            : Color.Black;
+        using var pen = CreateStrokePaint(focusColor, outlineWidth);
+        pen.PathEffect = dash;
         g.DrawRectangle(pen, x, y, width, height);
     }
 
@@ -2342,13 +2493,6 @@ public class Renderer : IDisposable
             }
 
             PaintSunkenRect(context, rect, 2, inputFace);
-            if (ReferenceEquals(element, focusedElement) &&
-                !HasAuthoredControlBorder(style))
-            {
-                using var focusOutline = CreateStrokePaint(Color.FromArgb(0, 0, 128), 1);
-                context.DrawRectangle(focusOutline, rect.X - 1f, rect.Y - 1f,
-                    rect.Width + 1f, rect.Height + 1f);
-            }
         }
     }
 
@@ -2614,11 +2758,12 @@ public class Renderer : IDisposable
             return;
         }
 
-        PaintSimpleSide(g, rect, w, bStyle, color, side, nearCornerWidth, farCornerWidth);
+        PaintSimpleSide(g, rect, Math.Max(1f, width), bStyle, color, side,
+            nearCornerWidth, farCornerWidth);
     }
 
     private static void PaintDottedSide(
-        SkiaRenderContext g, RectangleF rect, int diameter, Color color,
+        SkiaRenderContext g, RectangleF rect, float diameter, Color color,
         BorderSide side, float nearCornerWidth, float farCornerWidth)
     {
         bool horizontal = side is BorderSide.Top or BorderSide.Bottom;
@@ -2655,7 +2800,7 @@ public class Renderer : IDisposable
     }
 
     /// <summary>Draws border scanlines with mitered endpoints and CSS-scaled dash spacing.</summary>
-    private static void PaintSimpleSide(SkiaRenderContext g, RectangleF rect, int w,
+    private static void PaintSimpleSide(SkiaRenderContext g, RectangleF rect, float w,
         BorderStyleValue style, Color color, BorderSide side,
         float nearCornerWidth, float farCornerWidth)
     {
@@ -2717,7 +2862,7 @@ public class Renderer : IDisposable
         }
     }
 
-    private static PointF[] GetBorderPolygon(RectangleF rect, int width, BorderSide side,
+    private static PointF[] GetBorderPolygon(RectangleF rect, float width, BorderSide side,
         float nearCornerWidth, float farCornerWidth)
     {
         float maxCorner = side is BorderSide.Top or BorderSide.Bottom ? rect.Width : rect.Height;
@@ -2967,13 +3112,13 @@ public class Renderer : IDisposable
                 switch (box.Element.TagName)
                 {
                     case "img":
-                        PaintImage(g, box, images);
+                        PaintImage(g, box, images, fonts);
                         return;
                     case "object":
                         if (box.Element.GetAttr("type")?.StartsWith("image/", StringComparison.OrdinalIgnoreCase) == true &&
                             !string.IsNullOrEmpty(box.Element.GetAttr("data")))
                         {
-                            PaintObjectImage(g, box, images);
+                            PaintObjectImage(g, box, images, fonts);
                             return;
                         }
                         PaintFallbackContent(g, box);
@@ -2993,7 +3138,7 @@ public class Renderer : IDisposable
                             if (label.Length == 0)
                                 label = box.Element.GetAttr("value") ?? "Button";
                             PaintButton(g, box, fonts, GlyphSubstitution.MapGlyphs(label),
-                                box.Element);
+                                box.Element, images);
                             return;
                         }
                     case "hr":
@@ -3050,6 +3195,7 @@ public class Renderer : IDisposable
         var linkAnchor = FindAncestorElement(elemForStyle, "a");
         bool isLink = linkAnchor?.HasAttr("href") == true;
         bool linkHasAuthorColor = linkAnchor?.Style?.OwnColor == true;
+        Color? linkDecorationColor = null;
 
         if (isLink)
         {
@@ -3091,7 +3237,12 @@ public class Renderer : IDisposable
                         textColor = docLink;
                 }
 
+                linkDecorationColor = linkHasAuthorColor
+                    ? EffectiveTextColor(linkAnchor!.Style!)
+                    : textColor;
             }
+            else if (linkAnchor?.Style is { } anchorStyle)
+                linkDecorationColor = EffectiveTextColor(anchorStyle);
         }
 
         var contentRect = box.ContentRect;
@@ -3128,30 +3279,53 @@ public class Renderer : IDisposable
         else
             g.DrawString(text, font, brush, contentRect.X, textY, sf);
 
-        // Text decoration.  HTML links carry their UA underline through
-        // descendant inline elements such as <font>, even though
-        // text-decoration itself is not a normal inherited CSS property.
-        // Use the anchor's final computed decoration so `a { text-decoration:
-        // none }` still removes it.
-        var deco = style.TextDecoration;
-        if (isLink && linkAnchor?.Style?.TextDecoration.HasFlag(TextDecoration.Underline) == true)
-            deco |= TextDecoration.Underline;
+        var decorationOrigins = new List<DomElement>();
+        for (var origin = elemForStyle; origin != null; origin = origin.Parent as DomElement)
+            decorationOrigins.Add(origin);
+        decorationOrigins.Reverse();
+
+        var decorations = new Dictionary<TextDecoration, Color>();
+        foreach (var origin in decorationOrigins)
+        {
+            var originStyle = ReferenceEquals(origin, elemForStyle)
+                ? style
+                : origin.Style;
+            if (originStyle == null) continue;
+
+            var decoration = originStyle.TextDecoration;
+            if (isLink && ReferenceEquals(origin, linkAnchor) &&
+                linkAnchor?.Style?.TextDecoration.HasFlag(TextDecoration.Underline) == true)
+                decoration |= TextDecoration.Underline;
+            Color decorationColor = isLink && ReferenceEquals(origin, linkAnchor) &&
+                                    linkDecorationColor.HasValue
+                ? linkDecorationColor.Value
+                : EffectiveTextColor(originStyle);
+            foreach (var flag in new[]
+                     {
+                         TextDecoration.Underline,
+                         TextDecoration.LineThrough,
+                         TextDecoration.Overline
+                     })
+            {
+                if (decoration.HasFlag(flag))
+                    decorations.TryAdd(flag, decorationColor);
+            }
+        }
 
         // A blank (space-only) run that sits at the EDGE of a link draws no
         // glyphs, so decorating it leaves a stray "_" stub.  But a blank
         // run BETWEEN two words is the gap in "Sign the Guestbook" and MUST
         // stay decorated, or the underline turns into dashed "_ _ _".
-        if (deco != TextDecoration.None && IsBlankRun(box) && !BridgedByText(box))
-            deco = TextDecoration.None;
+        if (decorations.Count > 0 && IsBlankRun(box) && !BridgedByText(box))
+            decorations.Clear();
 
-        if (deco != TextDecoration.None)
+        if (decorations.Count > 0)
         {
             // Span the fragment's FULL advance width (spaces included) so
             // underline/decoration renders as one continuous line instead
             // of the dashed "_  _  _" the per-word measurement produced.
             float lineRight = contentRect.X + Math.Max(box.Width, 0f);
             if (!float.IsFinite(lineRight)) return;
-            var decoP = StrokePaintFor(textColor);
             float deviceScale = MathF.Abs(g.Canvas.TotalMatrix.ScaleX);
             if (!float.IsFinite(deviceScale) || deviceScale < 0.01f)
                 deviceScale = 1f;
@@ -3159,20 +3333,24 @@ public class Renderer : IDisposable
             float lineLeft = contentRect.X - overlap;
             lineRight += overlap;
 
-            if (deco.HasFlag(TextDecoration.Underline))
+            foreach (var (deco, decorationColor) in decorations)
             {
-                float uy = textY + font.GetHeight() - 1;
-                g.DrawLine(decoP, lineLeft, uy, lineRight, uy);
-            }
-            if (deco.HasFlag(TextDecoration.LineThrough))
-            {
-                float sy = textY + font.GetHeight() / 2f;
-                g.DrawLine(decoP, lineLeft, sy, lineRight, sy);
-            }
-            if (deco.HasFlag(TextDecoration.Overline))
-            {
-                g.DrawLine(decoP, lineLeft, textY,
-                    lineRight, textY);
+                var decoP = StrokePaintFor(decorationColor);
+                if (deco == TextDecoration.Underline)
+                {
+                    float uy = textY + font.GetHeight() - 1;
+                    g.DrawLine(decoP, lineLeft, uy, lineRight, uy);
+                }
+                else if (deco == TextDecoration.LineThrough)
+                {
+                    float sy = textY + font.GetHeight() / 2f;
+                    g.DrawLine(decoP, lineLeft, sy, lineRight, sy);
+                }
+                else if (deco == TextDecoration.Overline)
+                {
+                    g.DrawLine(decoP, lineLeft, textY,
+                        lineRight, textY);
+                }
             }
         }
     }
@@ -3212,11 +3390,7 @@ public class Renderer : IDisposable
         for (int i = shadows.Count - 1; i >= 0; i--)
         {
             var shadow = shadows[i];
-            using var blur = shadow.Blur > 0f
-                ? SKMaskFilter.CreateBlur(SKBlurStyle.Normal, shadow.Blur)
-                : null;
             using var paint = CreateFillPaint(shadow.Color);
-            paint.MaskFilter = blur;
 
             int state = g.Save();
             try
@@ -3353,8 +3527,11 @@ public class Renderer : IDisposable
         var family = style.FontFamily is { Count: > 0 } ? style.FontFamily : DefaultFontFamily;
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        var smallFont = fonts.Resolve(family, smallSize, (int)style.FontWeight, italic, oblique);
-        var fullFont = fonts.Resolve(family, style.FontSize > 0f ? style.FontSize : 16f, (int)style.FontWeight, italic, oblique);
+        var smallFont = fonts.ResolveForCss(family, smallSize, (int)style.FontWeight,
+            italic, oblique, style.FontSizeAdjust, style.FontStretch);
+        var fullFont = fonts.ResolveForCss(family,
+            style.FontSize > 0f ? style.FontSize : 16f, (int)style.FontWeight,
+            italic, oblique, style.FontSizeAdjust, style.FontStretch);
         using var runBrush = CreateFillPaint(color);
 
         int i = 0;
@@ -3449,7 +3626,8 @@ public class Renderer : IDisposable
         float size = style.FontSize > 0f ? style.FontSize : 16f;
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        return fonts.Resolve(family, size, (int)style.FontWeight, italic, oblique);
+        return fonts.ResolveForCss(family, size, (int)style.FontWeight,
+            italic, oblique, style.FontSizeAdjust, style.FontStretch);
     }
 
     private static Font ResolveFontForText(FontCache fonts, ComputedStyle style, string text)
@@ -3458,7 +3636,8 @@ public class Renderer : IDisposable
         float size = style.FontSize > 0f ? style.FontSize : 16f;
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        return fonts.ResolveForText(family, size, (int)style.FontWeight, italic, oblique, text);
+        return fonts.ResolveForCss(family, size, (int)style.FontWeight,
+            italic, oblique, style.FontSizeAdjust, style.FontStretch, text);
     }
 
     /// <summary>Unset/transparent text colours render black, not invisible.</summary>
@@ -3470,7 +3649,8 @@ public class Renderer : IDisposable
 
     // ── Images ────────────────────────────────────────────────────────────
 
-    private void PaintImage(SkiaRenderContext g, LayoutBox box, ImageCache images)
+    private void PaintImage(SkiaRenderContext g, LayoutBox box, ImageCache images,
+                            FontCache fonts)
     {
         if (!BrowserRuntime.ImagesEnabled) return;
 
@@ -3507,12 +3687,19 @@ public class Renderer : IDisposable
         if (frame != null)
             g.DrawImage(frame, drawRect);
         else
-            DrawBrokenImage(g, box, drawRect);
+            DrawBrokenImage(g, box, drawRect, fonts);
 
         // Linked images with no BORDER attribute get the 2-px link-coloured
         // border (era default) — broken images too.  The pen is centred on
         // the path, so inset by 1 to keep the border inside the box.
-        if (box.BorderLeft <= 0 && !elem.HasAttr("border") && dw >= 4 && dh >= 4 &&
+        var imageStyle = elem.Style;
+        bool authoredBorder = imageStyle is not null &&
+            (imageStyle.OwnBorderTopStyle || imageStyle.OwnBorderRightStyle ||
+             imageStyle.OwnBorderBottomStyle || imageStyle.OwnBorderLeftStyle ||
+             imageStyle.OwnBorderTopWidth || imageStyle.OwnBorderRightWidth ||
+             imageStyle.OwnBorderBottomWidth || imageStyle.OwnBorderLeftWidth);
+        if (box.BorderLeft <= 0 && !elem.HasAttr("border") && !authoredBorder &&
+            dw >= 4 && dh >= 4 &&
             FindAncestorElement(elem, "a")?.HasAttr("href") == true)
         {
             var doc = elem.OwnerDocument();
@@ -3522,7 +3709,8 @@ public class Renderer : IDisposable
         }
     }
 
-    private void PaintObjectImage(SkiaRenderContext g, LayoutBox box, ImageCache images)
+    private void PaintObjectImage(SkiaRenderContext g, LayoutBox box, ImageCache images,
+                                  FontCache fonts)
     {
         if (!BrowserRuntime.ImagesEnabled) return;
 
@@ -3533,7 +3721,7 @@ public class Renderer : IDisposable
             g.DrawImage(frame, rect);
         else
             DrawBrokenImage(g, box, new RectangleF(rect.X, rect.Y,
-                Math.Max(16f, rect.Width), Math.Max(16f, rect.Height)));
+                Math.Max(16f, rect.Width), Math.Max(16f, rect.Height)), fonts);
     }
 
     private bool TryGetFrame(ImageCache images, string absoluteUrl, out Bitmap? frame)
@@ -3570,7 +3758,8 @@ public class Renderer : IDisposable
         return false;
     }
 
-    private void DrawBrokenImage(SkiaRenderContext g, LayoutBox box, RectangleF br)
+    private void DrawBrokenImage(SkiaRenderContext g, LayoutBox box, RectangleF br,
+                                 FontCache fonts)
     {
         g.FillRectangle(FillPaintFor(Color.LightGray), br);
         g.DrawRectangle(StrokePaintFor(Color.DarkGray), br.X, br.Y, br.Width - 1, br.Height - 1);
@@ -3587,8 +3776,7 @@ public class Renderer : IDisposable
         string? alt = box.Element?.GetAttr("alt");
         if (!string.IsNullOrEmpty(alt))
         {
-            using var font = new Font(FontFamily.GenericSansSerif, 11f, FontStyle.Regular,
-                GraphicsUnit.Pixel);
+            var font = fonts.Resolve(["Arial", "sans-serif"], 11f, 400, false);
             float textX = br.X + iconSize + 3;
             float textWidth = Math.Max(br.Right - textX,
                 font.SkFont.MeasureText(alt) + 1f);
@@ -3634,12 +3822,17 @@ public class Renderer : IDisposable
             case "reset":
             case "button":
                 PaintButton(g, box, fonts,
-                    elem.GetAttr("value") ?? (type == "submit" ? "Submit Query" : "Button"));
+                    elem.GetAttr("value") ?? (type switch
+                    {
+                        "submit" => "Submit Query",
+                        "reset" => "Reset",
+                        _ => "Button"
+                    }));
                 return;
 
             case "image":
                 // Image inputs render their SRC image just like <img>
-                PaintImage(g, box, images);
+                PaintImage(g, box, images, fonts);
                 return;
 
             case "file":
@@ -3648,14 +3841,10 @@ public class Renderer : IDisposable
 
             default:    // text, password, and unknown → text field
                 string value = elem.GetAttr("value") ?? "";
-                bool isPlaceholder = value.Length == 0 &&
-                    !string.IsNullOrEmpty(elem.GetAttr("placeholder"));
-                if (isPlaceholder)
-                    value = elem.GetAttr("placeholder")!;
-                else if (type == "password")
+                if (type == "password")
                     value = new string('*', value.Length);
                 PaintTextControl(g, box, fonts, style, value, isFocused,
-                    type == "password", isPlaceholder);
+                    type == "password", isPlaceholder: false);
                 return;
         }
     }
@@ -4120,28 +4309,30 @@ public class Renderer : IDisposable
         float x = rect.X + (rect.Width - size) / 2;
         float y = rect.Y + (rect.Height - size) / 2;
         bool disabled = box.Element?.HasAttr("disabled") == true;
+        Color face = disabled ? Color.FromArgb(0xE0, 0xE0, 0xE0) : Color.White;
         Color controlColor = disabled ? Color.Gray : Color.Black;
 
         bool isChecked = box.Element!.HasAttr("checked");
+        var controlRect = new RectangleF(x, y, size, size);
+        PaintSunkenRect(g, controlRect, 2, face);
 
         if (isRadio)
         {
-            using var pen = CreateStrokePaint(controlColor, 1);
-            g.DrawEllipse(pen, x, y, size, size);
             if (isChecked)
                 using (var brush = CreateFillPaint(controlColor))
                     g.FillEllipse(brush,
-                    x + size * 0.3f, y + size * 0.3f, size * 0.4f, size * 0.4f);
+                    x + size * 0.32f, y + size * 0.32f,
+                    size * 0.36f, size * 0.36f);
         }
         else
         {
-            using var pen = CreateStrokePaint(controlColor, 1);
-            g.DrawRectangle(pen, x, y, size, size);
             if (isChecked)
             {
-                using var checkPen = CreateStrokePaint(controlColor, 2);
-                g.DrawLine(checkPen, x + 2, y + 2, x + size - 2, y + size - 2);
-                g.DrawLine(checkPen, x + size - 2, y + 2, x + 2, y + size - 2);
+                using var checkPen = CreateStrokePaint(controlColor, 2f, antialias: false);
+                g.DrawLine(checkPen, x + size * 0.2f, y + size * 0.5f,
+                    x + size * 0.42f, y + size * 0.72f);
+                g.DrawLine(checkPen, x + size * 0.42f, y + size * 0.72f,
+                    x + size * 0.82f, y + size * 0.25f);
             }
         }
     }
@@ -4168,7 +4359,10 @@ public class Renderer : IDisposable
         var options = rows.Where(r => r.Option != null).Select(r => r.Option!).ToList();
 
         Color selectFaceColor = disabled
-            ? Color.FromArgb(0xE0, 0xE0, 0xE0) : Color.White;
+            ? Color.FromArgb(0xE0, 0xE0, 0xE0)
+            : style.OwnBackground && style.BackgroundColor != Color.Transparent
+                ? style.BackgroundColor
+                : Color.White;
         using var faceBrush = CreateFillPaint(selectFaceColor);
         g.FillRectangle(faceBrush, rect.X, rect.Y, rect.Width, rect.Height);
         if (HasAuthoredControlBorder(style))
@@ -4190,8 +4384,9 @@ public class Renderer : IDisposable
             // Group headers render bold-ish (a heavier weight of the control
             // font), like the era dropdowns.
             var headerFamily = style.FontFamily is { Count: > 0 } ? style.FontFamily : DefaultFontFamily;
-            var headerFont = fonts.Resolve(headerFamily,
-                Math.Max(1f, style.FontSize), 700, false, false);
+            var headerFont = fonts.ResolveForCss(headerFamily,
+                Math.Max(1f, style.FontSize), 700, false, false,
+                style.FontSizeAdjust, style.FontStretch);
 
             int displayRows = Math.Min(visibleRows, rows.Count - scrollOffset);
             var state = g.Save();
@@ -4255,12 +4450,20 @@ public class Renderer : IDisposable
         var sf = new SkiaTextOptions(
             SKTextAlign.Left, verticalCenter: true, clip: true, ellipsis: true);
 
+        const float arrowButtonWidth = 16f;
         var textRect = new RectangleF(face.X + 3, face.Y,
-                                      Math.Max(0, face.Width - 18), face.Height);
+            Math.Max(0f, face.Width - arrowButtonWidth - 4f), face.Height);
         g.DrawString(text, font, brush2, textRect, sf);
 
         // Arrow button
-        float arrowX = face.Right - 14;
+        var arrowButton = new RectangleF(
+            face.Right - arrowButtonWidth, face.Top + 1f,
+            arrowButtonWidth - 1f, Math.Max(1f, face.Height - 2f));
+        Color arrowFace = disabled
+            ? Color.FromArgb(0xD0, 0xD0, 0xD0)
+            : Color.FromArgb(0xC0, 0xC0, 0xC0);
+        PaintRaisedRect(g, arrowButton, 2, arrowFace);
+        float arrowX = arrowButton.Left + (arrowButton.Width - 8f) / 2f;
         float arrowY = face.Y + face.Height / 2;
         using var arrowBrush = CreateFillPaint(disabled ? Color.Gray : Color.Black);
         g.FillPolygon(arrowBrush, new[]
@@ -4436,7 +4639,8 @@ public class Renderer : IDisposable
     }
 
     private void PaintButton(SkiaRenderContext g, LayoutBox box, FontCache fonts,
-                             string text, DomElement? richContent = null)
+                             string text, DomElement? richContent = null,
+                             ImageCache? images = null)
     {
         var style = box.Element!.Style ?? FallbackStyle(box.Element);
         var rect = box.BorderRect;
@@ -4466,7 +4670,7 @@ public class Renderer : IDisposable
         var textRect = RectangleF.Inflate(rect, -2, -2);
         if (pressed) textRect.Offset(1, 1);
         if (richContent != null)
-            PaintRichButtonContent(g, richContent, fonts, textRect, disabled, text);
+            PaintRichButtonContent(g, richContent, fonts, images, textRect, disabled, text);
         else
         {
             string displayText = style.TextTransform switch
@@ -4484,10 +4688,10 @@ public class Renderer : IDisposable
     }
 
     private void PaintRichButtonContent(SkiaRenderContext g, DomElement button,
-                                       FontCache fonts, RectangleF rect, bool disabled,
-                                       string fallbackText)
+                                       FontCache fonts, ImageCache? images, RectangleF rect,
+                                       bool disabled, string fallbackText)
     {
-        var runs = new List<(string Text, Font Font, ComputedStyle Style, float Width)>();
+        var runs = new List<RichButtonRun>();
         bool previousWasSpace = true;
         void Visit(DomNode node, ComputedStyle inherited)
         {
@@ -4522,13 +4726,35 @@ public class Renderer : IDisposable
                     };
                     string text = GlyphSubstitution.MapGlyphs(transformed);
                     var font = ResolveFont(fonts, inherited);
-                    runs.Add((text, font, inherited, font.SkFont.MeasureText(text)));
+                    runs.Add(new RichButtonRun(text, font, inherited,
+                        font.SkFont.MeasureText(text), null, 0f, 0f));
                 }
                 return;
             }
 
             if (node is DomElement element)
+            {
                 inherited = element.Style ?? inherited;
+                if (element.TagName == "img")
+                {
+                    string? src = element.GetAttr("src");
+                    if (images != null && !string.IsNullOrEmpty(src) &&
+                        TryGetFrame(images, ImageCache.ResolveUrl(src, _baseUrl), out var frame) &&
+                        frame != null)
+                    {
+                        var imageBox = element.LayoutBox;
+                        float imageWidth = imageBox is { Width: > 0f }
+                            ? imageBox.BorderRect.Width : frame.Width;
+                        float imageHeight = imageBox is { Height: > 0f }
+                            ? imageBox.BorderRect.Height : frame.Height;
+                        var font = ResolveFont(fonts, inherited);
+                        runs.Add(new RichButtonRun(string.Empty, font, inherited,
+                            imageWidth, frame, imageWidth, imageHeight));
+                        previousWasSpace = false;
+                    }
+                    return;
+                }
+            }
             foreach (var child in node.Children)
                 Visit(child, inherited);
         }
@@ -4538,19 +4764,26 @@ public class Renderer : IDisposable
         if (runs.Count > 0 && runs[^1].Text.EndsWith(' '))
         {
             var last = runs[^1];
-            string trimmed = last.Text.TrimEnd();
-            runs[^1] = (trimmed, last.Font, last.Style,
-                last.Font.SkFont.MeasureText(trimmed));
+            if (last.Image == null)
+            {
+                string trimmed = last.Text.TrimEnd();
+                runs[^1] = last with
+                {
+                    Text = trimmed,
+                    Width = last.Font.SkFont.MeasureText(trimmed)
+                };
+            }
         }
         if (runs.Count == 0)
         {
             var font = ResolveFont(fonts, button.Style ?? FallbackStyle(button));
-            runs.Add((fallbackText, font, button.Style ?? FallbackStyle(button),
-                font.SkFont.MeasureText(fallbackText)));
+            runs.Add(new RichButtonRun(fallbackText, font, button.Style ?? FallbackStyle(button),
+                font.SkFont.MeasureText(fallbackText), null, 0f, 0f));
         }
 
         float totalWidth = runs.Sum(run => run.Width);
-        float lineHeight = runs.Max(run => run.Font.GetHeight());
+        float lineHeight = runs.Max(run => Math.Max(
+            run.Font.GetHeight(), run.ImageHeight));
         float top = rect.Top + Math.Max(0f, (rect.Height - lineHeight) * 0.5f);
         float x = rect.Left + Math.Max(0f, (rect.Width - totalWidth) * 0.5f);
         int clipState = g.Save();
@@ -4559,6 +4792,14 @@ public class Renderer : IDisposable
             g.SetClip(rect, SKClipOperation.Intersect);
             foreach (var run in runs)
             {
+                if (run.Image is { } image)
+                {
+                    float imageY = top + Math.Max(0f, (lineHeight - run.ImageHeight) / 2f);
+                    g.DrawImage(image, new RectangleF(
+                        x, imageY, run.ImageWidth, run.ImageHeight));
+                    x += run.Width;
+                    continue;
+                }
                 if (run.Text.Length == 0) continue;
                 Color color = disabled ? Color.Gray : EffectiveTextColor(run.Style);
                 using var brush = CreateFillPaint(color);
@@ -4572,11 +4813,16 @@ public class Renderer : IDisposable
                 x += run.Width;
             }
         }
+
         finally
         {
             g.Restore(clipState);
         }
     }
+
+    private readonly record struct RichButtonRun(
+        string Text, Font Font, ComputedStyle Style, float Width,
+        Bitmap? Image, float ImageWidth, float ImageHeight);
 
     // ── List markers ─────────────────────────────────────────────────────
 
@@ -4610,6 +4856,8 @@ public class Renderer : IDisposable
             markerY = firstContent.Y;
         bool inside = box.ListMarkerInside;
         float insideX = box.X + box.BorderLeft + box.PaddingLeft + 2f;
+        float insideContentStart = firstContent?.X ??
+            box.X + box.BorderLeft + box.PaddingLeft + 20f;
 
         if (style.GeneratedBefore is { Display: DisplayValue.Marker } markerStyle)
         {
@@ -4617,12 +4865,15 @@ public class Renderer : IDisposable
                 LayoutEngine.GeneratedContentText(markerStyle.Content ?? [], elem);
             if (markerText.Length > 0)
             {
-                using var markerFont = ResolveFont(fonts, markerStyle);
+                var markerFont = ResolveFont(fonts, markerStyle);
                 using var markerBrush = CreateFillPaint(EffectiveTextColor(markerStyle));
                 float markerOffset = Math.Max(0f, markerStyle.MarkerOffset);
                 float markerWidth = g.MeasureString(markerText, markerFont).Width;
+                float markerX = inside
+                    ? insideContentStart - markerWidth - 2f
+                    : box.X - markerOffset - markerWidth;
                 g.DrawString(markerText, markerFont, markerBrush,
-                    box.X - markerOffset - markerWidth, markerY, TypographicText);
+                    markerX, markerY, TypographicText);
             }
             return;
         }
@@ -4635,7 +4886,8 @@ public class Renderer : IDisposable
             string absolute = ImageCache.ResolveUrl(imageUrl, _baseUrl);
             if (TryGetFrame(images, absolute, out var frame) && frame != null)
             {
-                float markerX = inside ? insideX : box.X - frame.Width - 4f;
+                float markerX = inside ? insideContentStart - frame.Width - 2f
+                    : box.X - frame.Width - 4f - Math.Max(0f, style.MarkerOffset);
                 g.DrawImage(frame, markerX, markerY,
                     frame.Width, frame.Height);
                 return;
@@ -4677,7 +4929,9 @@ public class Renderer : IDisposable
             var sf = TypographicText;
             var markerFont = ResolveFontForText(fonts, style, label);
             var size = g.MeasureString(label, markerFont);
-            float markerRight = inside ? insideX + 16f : box.X - 4;
+            float markerRight = inside
+                ? insideX + Math.Max(16f, size.Width)
+                : box.X - 4f - Math.Max(0f, style.MarkerOffset);
             g.DrawString(label, markerFont, brush, markerRight - size.Width, markerY, sf);
             return;
         }
@@ -4732,7 +4986,8 @@ public class Renderer : IDisposable
             }
 
             float markerSize = Math.Clamp((style.FontSize > 0f ? style.FontSize : 16f) * 0.45f, 7f, 9f);
-            float cx = inside ? insideX + markerSize * 0.5f + 2f : box.X - 10f;
+            float cx = inside ? insideX + markerSize * 0.5f + 2f
+                : box.X - 10f - Math.Max(0f, style.MarkerOffset);
             float markerLineHeight = firstContent?.Height > 0f
                 ? firstContent.Height
                 : font.GetHeight();
@@ -4753,7 +5008,9 @@ public class Renderer : IDisposable
                 string label = marker + ".";
                 var markerFont = ResolveFontForText(fonts, style, label);
                 var size = g.MeasureString(label, markerFont);
-                float markerRight = inside ? insideX + 16f : box.X - 4f;
+                float markerRight = inside
+                    ? insideX + Math.Max(16f, size.Width)
+                    : box.X - 4f - Math.Max(0f, style.MarkerOffset);
                 g.DrawString(label, markerFont, brush, markerRight - size.Width, markerY, TypographicText);
                 return;
             }

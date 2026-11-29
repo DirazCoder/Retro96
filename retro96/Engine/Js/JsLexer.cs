@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 namespace Retro96.Engine.Js;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Tokens.  Every token carries AfterNewline — true when at least one line
+// Tokens. Every token carries AfterNewline — true when at least one line
 // terminator separated it from the previous token — which is what the
 // parser's automatic-semicolon-insertion and restricted productions use.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,30 +27,26 @@ public class JsLexerException : Exception
 }
 
 /// <summary>
-/// JavaScript 1.1/1.2 lexer.
+/// Strict ECMAScript 3 (ECMA-262 3rd Edition, Dec 1999) lexer with
+/// period-accurate HTML comment tolerance (&lt;!-- and --&gt;).
 ///
-/// Line terminators are skipped as whitespace but recorded, and the flag
-/// surfaces on the following token so the PARSER performs semicolon
-/// insertion (lexer-inserted semicolons break return-with-newline and
-/// postfix ++ handling — the classic restricted productions).
-///
-/// Punctuators include every compound assignment of the era (+=, <<=, …).
-/// Hex and octal literals accumulate in a double — the old long
-/// accumulator wrapped, so 0xFFFFFFFF lexed as -1.
+/// Line terminators (\n, \r, \u2028, \u2029) are recorded and surfaced on
+/// the following token via AfterNewline so the parser performs ASI and
+/// restricted production handling accurately.
 /// </summary>
 public class JsLexer
 {
     private readonly string _source;
     private int _pos;
-    private int _line;
-    private int _column;
+    private int _line = 1;
+    private int _column = 1;
     private JsToken? _previousToken;
     private bool _pendingNewline;
 
-    /// <summary>Words that the parser handles as JavaScript syntax tokens.</summary>
+    /// <summary>ES3 §7.5.2 Keywords + §7.8.1/§7.8.2 Literal tokens.</summary>
     private static readonly HashSet<string> _keywords = new(StringComparer.Ordinal)
     {
-        "break", "case", "catch", "continue", "debugger", "default", "delete", "do", "else",
+        "break", "case", "catch", "continue", "default", "delete", "do", "else",
         "false", "finally", "for", "function", "if", "in", "instanceof", "new", "null",
         "return", "switch", "this", "throw", "true", "try", "typeof", "var", "void",
         "while", "with"
@@ -56,8 +54,9 @@ public class JsLexer
 
     /// <summary>
     /// ES3 §7.5.3 FutureReservedWords — reserved in every identifier
-    /// position (var/function/param/label) but still legal as IdentifierName
-    /// after '.' and in object literal keys.
+    /// position, though legal as IdentifierName after '.' and in object
+    /// literal property names.
+    /// Note: "debugger" is a FutureReservedWord in ES3 (became a keyword in ES5).
     /// </summary>
     private static readonly HashSet<string> _futureReserved = new(StringComparer.Ordinal)
     {
@@ -88,51 +87,19 @@ public class JsLexer
 
             if (_pos >= _source.Length)
             {
-                var eof = new JsEofToken(_pos, _line, _column, _pendingNewline);
-                yield return eof;
+                yield return new JsEofToken(_pos, _line, _column, _pendingNewline);
                 yield break;
-            }
-
-            // HTML comment wrappers inside <script> raw text — the era's
-            // scripts were wrapped in <!-- ... //--> and JavaScript itself
-            // treats "<!--" as a line comment (and "-->" at line start or
-            // source start).  Without this, every wrapped script — which
-            // is most of them — failed to parse and silently died.
-            if (_source[_pos] == '<' && _pos + 3 < _source.Length &&
-                _source[_pos + 1] == '!' && _source[_pos + 2] == '-' && _source[_pos + 3] == '-')
-            {
-                ConsumeToLineEnd();
-                continue;
-            }
-            if (_source[_pos] == '-' && _pos + 2 < _source.Length &&
-                _source[_pos + 1] == '-' && _source[_pos + 2] == '>' &&
-                (_pendingNewline || _previousToken == null))
-            {
-                ConsumeToLineEnd();
-                continue;
             }
 
             bool afterNewline = _pendingNewline;
             _pendingNewline = false;
 
             int startPos = _pos, startLine = _line, startCol = _column;
-
             char current = _source[_pos];
 
             var token = LexOne(startPos, startLine, startCol, afterNewline, current);
             _previousToken = token;
             yield return token;
-        }
-    }
-
-    /// <summary>Consumes the rest of the current line (for HTML-style
-    /// script comments).</summary>
-    private void ConsumeToLineEnd()
-    {
-        while (_pos < _source.Length && _source[_pos] is not ('\n' or '\r'))
-        {
-            _pos++;
-            _column++;
         }
     }
 
@@ -144,17 +111,14 @@ public class JsLexer
         if (IsDigit(current) || (current == '.' && _pos + 1 < _source.Length && IsDigit(_source[_pos + 1])))
             return Reset(LexNumberLiteral());
 
-        if (char.IsLetter(current) || current is '_' or '$')
+        if (IsIdentifierStart(current))
             return Reset(LexIdentifierOrKeyword());
 
-        // \uXXXX escape starting an identifier (§7.6: escapes are part of
-        // identifier names)
-        if (current == '\\' && _pos + 1 < _source.Length && _source[_pos + 1] == 'u' &&
-            LooksLikeUnicodeEscape(at: _pos))
+        // ES3 §7.6: UnicodeEscapeSequence starting an IdentifierName
+        if (current == '\\' && LooksLikeUnicodeEscapeStart(_pos))
             return Reset(LexIdentifierOrKeyword());
 
-        // Regex must be checked BEFORE the punctuator — '/' would otherwise
-        // always win and regex literals could never start
+        // ES3 §7.8.5: RegularExpressionLiteral must be checked before '/' punctuator
         if (current == '/' && _pos + 1 < _source.Length &&
             _source[_pos + 1] != '/' && _source[_pos + 1] != '*' &&
             IsRegexContext())
@@ -164,7 +128,7 @@ public class JsLexer
         if (punct != null)
             return Reset(punct);
 
-        throw new JsLexerException($"Unexpected character '{current}' at line {_line}, column {_column}");
+        throw new JsLexerException($"Unexpected character '{current}' at line {startLine}, column {startCol}");
 
         JsToken Reset(JsToken t) => t with
         {
@@ -175,7 +139,31 @@ public class JsLexer
         };
     }
 
-    // ── Whitespace and comments ───────────────────────────────────────────
+    // ── Whitespace and comments (ES3 §7.2, §7.3, §7.4) ────────────────────
+
+    private static bool IsLineTerminator(char c) =>
+        c is '\n' or '\r' or '\u2028' or '\u2029';
+
+    private static bool IsWhitespace(char c)
+    {
+        // ES3 §7.2: <TAB>, <VT>, <FF>, <SP>, <NBSP>, plus Unicode category Zs
+        if (c is '\t' or '\v' or '\f' or ' ' or '\u00A0')
+            return true;
+        if (c > 0x7F && CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.SpaceSeparator)
+            return true;
+        return false;
+    }
+
+    private void AdvanceLineTerminator()
+    {
+        _pendingNewline = true;
+        if (_source[_pos] == '\r' && _pos + 1 < _source.Length && _source[_pos + 1] == '\n')
+            _pos += 2;
+        else
+            _pos++;
+        _line++;
+        _column = 1;
+    }
 
     private void SkipWhitespaceAndComments()
     {
@@ -183,45 +171,35 @@ public class JsLexer
         {
             char c = _source[_pos];
 
-            if (c is '\n' or '\r' or '\u2028' or '\u2029')
+            if (IsLineTerminator(c))
             {
-                _pendingNewline = true;
-                if (c == '\r' && _pos + 1 < _source.Length && _source[_pos + 1] == '\n')
-                {
-                    _pos += 2;
-                }
-                else
-                {
-                    _pos++;
-                }
-                _line++;
-                _column = 1;
+                AdvanceLineTerminator();
                 continue;
             }
 
-            if (c is ' ' or '\t' or '\f' or '\v' or '\u00A0' or '\uFEFF' or '\uFFFE' or '\uFFFF')
+            if (IsWhitespace(c))
             {
                 _pos++;
                 _column++;
                 continue;
             }
 
-            // Comments
+            // Standard JS comments (// and /* ... */)
             if (c == '/' && _pos + 1 < _source.Length)
             {
                 char next = _source[_pos + 1];
 
-                if (next == '/')   // line comment
+                if (next == '/')
                 {
-                    while (_pos < _source.Length && _source[_pos] is not ('\n' or '\r'))
+                    while (_pos < _source.Length && !IsLineTerminator(_source[_pos]))
                     {
                         _pos++;
                         _column++;
                     }
-                    continue;   // newline handled above on next loop
+                    continue;
                 }
 
-                if (next == '*')   // block comment
+                if (next == '*')
                 {
                     _pos += 2;
                     _column += 2;
@@ -236,19 +214,9 @@ public class JsLexer
                             terminated = true;
                             break;
                         }
-                        if (cc is '\n' or '\r')
+                        if (IsLineTerminator(cc))
                         {
-                            _pendingNewline = true;
-                            if (cc == '\r' && _pos + 1 < _source.Length && _source[_pos + 1] == '\n')
-                            {
-                                _pos += 2;
-                            }
-                            else
-                            {
-                                _pos++;
-                            }
-                            _line++;
-                            _column = 1;
+                            AdvanceLineTerminator();
                         }
                         else
                         {
@@ -262,11 +230,37 @@ public class JsLexer
                 }
             }
 
-            break;   // real token ahead
+            // 1999 era HTML comment wrappers inside <script> blocks:
+            // "<!--" acts as a single-line comment anywhere;
+            // "-->" acts as a single-line comment at the start of source or after a line terminator.
+            if (c == '<' && _pos + 3 < _source.Length &&
+                _source[_pos + 1] == '!' && _source[_pos + 2] == '-' && _source[_pos + 3] == '-')
+            {
+                while (_pos < _source.Length && !IsLineTerminator(_source[_pos]))
+                {
+                    _pos++;
+                    _column++;
+                }
+                continue;
+            }
+
+            if (c == '-' && _pos + 2 < _source.Length &&
+                _source[_pos + 1] == '-' && _source[_pos + 2] == '>' &&
+                (_pendingNewline || _previousToken == null))
+            {
+                while (_pos < _source.Length && !IsLineTerminator(_source[_pos]))
+                {
+                    _pos++;
+                    _column++;
+                }
+                continue;
+            }
+
+            break;
         }
     }
 
-    // ── Literals ──────────────────────────────────────────────────────────
+    // ── Literals (ES3 §7.8) ───────────────────────────────────────────────
 
     private JsStringToken LexStringLiteral()
     {
@@ -286,8 +280,8 @@ public class JsLexer
                 return new JsStringToken(sb.ToString(), 0, 0, 0, false);
             }
 
-            if (c is '\n' or '\r')
-                throw new JsLexerException("Unterminated string literal (newline before quote)");
+            if (IsLineTerminator(c))
+                throw new JsLexerException("Unterminated string literal (line terminator before closing quote)");
 
             if (c == '\\')
             {
@@ -304,69 +298,89 @@ public class JsLexer
                     case 't': sb.Append('\t'); _pos++; _column++; break;
                     case 'b': sb.Append('\b'); _pos++; _column++; break;
                     case 'f': sb.Append('\f'); _pos++; _column++; break;
-                    case 'v': sb.Append('\v'); _pos++; _column++; break;   // §7.8.4 \v — vertical tab
-                    case '0':
-                        {
-                            // §7.8.4 (era rule): \0 is NUL, and up to two
-                            // more octal digits extend it ('\011' is TAB).
-                            // _pos sits ON the '0'; extra digits follow it.
-                            int val = 0, digits = 0;
-                            while (digits < 2 && _pos + 1 + digits < _source.Length &&
-                                   _source[_pos + 1 + digits] is >= '0' and <= '7')
-                            {
-                                val = val * 8 + (_source[_pos + 1 + digits] - '0');
-                                digits++;
-                            }
-                            sb.Append((char)val);
-                            _pos += 1 + digits; _column += 1 + digits;
-                            break;
-                        }
+                    case 'v': sb.Append('\v'); _pos++; _column++; break;
                     case '\\': sb.Append('\\'); _pos++; _column++; break;
                     case '\'': sb.Append('\''); _pos++; _column++; break;
                     case '"': sb.Append('"'); _pos++; _column++; break;
-                    case '\n':   // line continuation — joins the lines, no ASI break
-                        _pos++; _line++; _column = 1;
-                        break;
+
+                    // LineContinuation (de facto 1999 era / ES3 Annex B)
+                    case '\n':
                     case '\r':
-                        _pos++;
-                        if (_pos < _source.Length && _source[_pos] == '\n') _pos++;
-                        _line++; _column = 1;
+                    case '\u2028':
+                    case '\u2029':
+                        if (esc == '\r' && _pos + 1 < _source.Length && _source[_pos + 1] == '\n')
+                            _pos += 2;
+                        else
+                            _pos++;
+                        _line++;
+                        _column = 1;
                         break;
+
                     case 'u':
                         {
                             if (_pos + 4 >= _source.Length)
                                 throw new JsLexerException("Invalid unicode escape sequence");
                             string hex = _source.Substring(_pos + 1, 4);
-                            if (!int.TryParse(hex, System.Globalization.NumberStyles.HexNumber,
-                                    System.Globalization.CultureInfo.InvariantCulture, out int code))
+                            if (!IsAllHex(hex))
                                 throw new JsLexerException($"Invalid unicode escape \\u{hex}");
+                            int code = int.Parse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                             sb.Append((char)code);
                             _pos += 5;
                             _column += 5;
                             break;
                         }
+
                     case 'x':
                         {
                             if (_pos + 2 >= _source.Length)
                                 throw new JsLexerException("Invalid hex escape sequence");
                             string hex2 = _source.Substring(_pos + 1, 2);
-                            if (!int.TryParse(hex2, System.Globalization.NumberStyles.HexNumber,
-                                    System.Globalization.CultureInfo.InvariantCulture, out int code2))
+                            if (!IsAllHex(hex2))
                                 throw new JsLexerException($"Invalid hex escape \\x{hex2}");
+                            int code2 = int.Parse(hex2, NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                             sb.Append((char)code2);
                             _pos += 3;
                             _column += 3;
                             break;
                         }
+
+                    case '0':
+                        {
+                            // ES3 §7.8.4: \0 followed by [0-9] is prohibited in strict ES3,
+                            // while Annex B.1.2 (1999 browsers) allows legacy octal escapes (\0..\0377).
+                            if (_pos + 1 < _source.Length && _source[_pos + 1] is >= '0' and <= '7')
+                            {
+                                int val = 0;
+                                int digits = 0;
+                                while (digits < 3 && _pos + 1 < _source.Length &&
+                                       _source[_pos + 1] is >= '0' and <= '7' &&
+                                       val * 8 + (_source[_pos + 1] - '0') <= 255)
+                                {
+                                    _pos++;
+                                    _column++;
+                                    val = val * 8 + (_source[_pos] - '0');
+                                    digits++;
+                                }
+                                sb.Append((char)val);
+                                _pos++;
+                                _column++;
+                            }
+                            else
+                            {
+                                sb.Append('\0');
+                                _pos++;
+                                _column++;
+                            }
+                            break;
+                        }
+
                     case >= '1' and <= '7':
                         {
-                            // Octal escape (\1..\7, up to three digits,
-                            // value ≤ 255 — '\400' lexes as '\40' + '0'
-                            // and '\378' as '\37' + '8', regress-177314)
+                            // ES3 Annex B.1.2: OctalEscapeSequence (\1..\377)
                             int val = esc - '0';
                             int digits = 1;
                             while (digits < 3 && _pos + 1 < _source.Length &&
-                                   _source[_pos + 1] >= '0' && _source[_pos + 1] <= '7' &&
+                                   _source[_pos + 1] is >= '0' and <= '7' &&
                                    val * 8 + (_source[_pos + 1] - '0') <= 255)
                             {
                                 _pos++;
@@ -379,8 +393,9 @@ public class JsLexer
                             _column++;
                             break;
                         }
+
                     default:
-                        // Unknown escape — the character itself (\q → q)
+                        // ES3 §7.8.4 NonEscapeCharacter: \q -> q
                         sb.Append(esc);
                         _pos++;
                         _column++;
@@ -401,9 +416,7 @@ public class JsLexer
     {
         int start = _pos;
 
-        // Hex — §7.7.3: derive the exact mathematical value first, then
-        // round to the nearest double (a naive double accumulate truncates
-        // on values that pass through unrepresentable intermediates).
+        // HexIntegerLiteral (ES3 §7.8.3)
         if (_source[_pos] == '0' && _pos + 1 < _source.Length &&
             (_source[_pos + 1] is 'x' or 'X'))
         {
@@ -418,39 +431,40 @@ public class JsLexer
             int digits = _pos - startDigits;
             if (digits == 0)
                 throw new JsLexerException("Invalid hex number");
+
             string hexRun = _source.Substring(startDigits, digits);
             double val;
             if (digits <= 15)
             {
-                // ≤ 60 bits — exact in a ulong; the cast rounds to nearest
                 val = (double)Convert.ToUInt64(hexRun, 16);
             }
             else
             {
-                var bi = System.Numerics.BigInteger.Zero;
+                var bi = BigInteger.Zero;
                 foreach (char c in hexRun)
                     bi = bi * 16 + HexValue(c);
-                val = (double)bi;   // BigInteger→double is round-to-nearest-even
+                val = (double)bi;
             }
-            // §7.8.3 note: the character after a NumericLiteral must not
-            // be IdentifierStart or a digit — "0x41in" is a SyntaxError
-            if (_pos < _source.Length && IsIdentifierStart(_source[_pos]))
-                throw new JsLexerException("identifier starts immediately after numeric literal");
+
+            if (_pos < _source.Length && (IsIdentifierStart(_source[_pos]) || IsDigit(_source[_pos])))
+                throw new JsLexerException("Identifier or digit starts immediately after numeric literal");
+
             return new JsNumberToken(val, 0, 0, 0, false);
         }
 
         bool sawDot = false, sawExp = false;
-        bool looksOctal = _source[_pos] == '0';
+        bool startsWithZero = _source[_pos] == '0';
+        bool validOctalDigits = startsWithZero;
 
         // Integer part
         while (_pos < _source.Length && IsDigit(_source[_pos]))
         {
-            if (_source[_pos] is '8' or '9') looksOctal = false;
+            if (_source[_pos] is '8' or '9') validOctalDigits = false;
             _pos++;
             _column++;
         }
 
-        // Fraction
+        // Fraction part
         if (_pos < _source.Length && _source[_pos] == '.')
         {
             sawDot = true;
@@ -458,13 +472,12 @@ public class JsLexer
             _column++;
             while (_pos < _source.Length && IsDigit(_source[_pos]))
             {
-                if (_source[_pos] is '8' or '9') looksOctal = false;
                 _pos++;
                 _column++;
             }
         }
 
-        // Exponent
+        // Exponent part
         if (_pos < _source.Length && _source[_pos] is 'e' or 'E')
         {
             int save = _pos, saveCol = _column;
@@ -487,44 +500,46 @@ public class JsLexer
             else
             {
                 _pos = save;
-                _column = saveCol;   // not an exponent — backtrack
+                _column = saveCol;
             }
         }
 
         string text = _source[start.._pos];
 
-        // §7.8.3 note: the character after a NumericLiteral must not be an
-        // IdentifierStart or a digit — "3in", "3e", "3.toString" are
-        // SyntaxErrors (identifiers may not abut numeric literals)
-        if (_pos < _source.Length && IsIdentifierStart(_source[_pos]))
-            throw new JsLexerException("identifier starts immediately after numeric literal");
+        // ES3 §7.8.3: SourceCharacter immediately following a NumericLiteral
+        // must not be an IdentifierStart or DecimalDigit.
+        if (_pos < _source.Length && (IsIdentifierStart(_source[_pos]) || IsDigit(_source[_pos])))
+            throw new JsLexerException("Identifier starts immediately after numeric literal");
 
-        // Octal (0NN, no 8/9, not followed by dot/exp — those make it decimal)
-        if (looksOctal && !sawDot && !sawExp && text.Length > 1)
+        // ES3 Annex B.1.1: OctalIntegerLiteral (0[0-7]+)
+        if (startsWithZero && !sawDot && !sawExp && text.Length > 1)
         {
-            double val = 0;
-            foreach (char c in text[1..])
-                val = val * 8 + (c - '0');
-            return new JsNumberToken(val, 0, 0, 0, false);
+            if (validOctalDigits)
+            {
+                double val = 0;
+                foreach (char c in text[1..])
+                    val = val * 8 + (c - '0');
+                return new JsNumberToken(val, 0, 0, 0, false);
+            }
+            // Note: In 1999 browsers (NN4/IE5), 08 / 09 fell back to decimal.
         }
 
-        if (!double.TryParse(text, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double numVal))
+        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double numVal))
             throw new JsLexerException($"Invalid number {text}");
+
         return new JsNumberToken(numVal, 0, 0, 0, false);
     }
 
-    /// <summary>True when <paramref name="at"/> starts a \uXXXX sequence
-    /// whose decoded char can continue an identifier (letter/underscore/$).</summary>
-    private bool LooksLikeUnicodeEscape(int at) =>
+    private bool LooksLikeUnicodeEscapeStart(int at) =>
         at + 5 < _source.Length &&
-        Uri.IsHexDigit(_source[at + 2]) && Uri.IsHexDigit(_source[at + 3]) &&
-        Uri.IsHexDigit(_source[at + 4]) && Uri.IsHexDigit(_source[at + 5]) &&
-        DecodedEscapeAt(at) is char c && (char.IsLetter(c) || c is '_' or '$');
+        _source[at] == '\\' && _source[at + 1] == 'u' &&
+        DecodedEscapeAt(at) is char c && IsIdentifierStart(c);
 
     private char? DecodedEscapeAt(int at)
     {
-        if (at + 5 >= _source.Length) return null;
+        if (at + 5 >= _source.Length || _source[at] != '\\' || _source[at + 1] != 'u')
+            return null;
+
         int value = 0;
         for (int i = 2; i <= 5; i++)
         {
@@ -544,32 +559,42 @@ public class JsLexer
 
     private JsToken LexIdentifierOrKeyword()
     {
-        int start = _pos;
-        var sb = new System.Text.StringBuilder();
+        var sb = new StringBuilder();
+        bool hasEscape = false;
+
         while (_pos < _source.Length)
         {
             char c = _source[_pos];
-            if (char.IsLetterOrDigit(c) || c is '_' or '$')
+            if (sb.Length == 0 ? IsIdentifierStart(c) : IsIdentifierPart(c))
             {
                 sb.Append(c);
                 _pos++;
                 _column++;
             }
-            else if (c == '\\' && _pos + 1 < _source.Length && _source[_pos + 1] == 'u' &&
-                     DecodedEscapeAt(_pos) is char decoded)
+            else if (c == '\\' && DecodedEscapeAt(_pos) is char decoded &&
+                     (sb.Length == 0 ? IsIdentifierStart(decoded) : IsIdentifierPart(decoded)))
             {
-                // §7.6: \uXXXX inside an identifier name
+                // ES3 §7.6: UnicodeEscapeSequence in IdentifierName
                 sb.Append(decoded);
+                hasEscape = true;
                 _pos += 6;
                 _column += 6;
             }
-            else break;
+            else
+            {
+                break;
+            }
         }
 
-        string name = sb.Length > 0 ? sb.ToString() : _source[start.._pos];
-        return _keywords.Contains(name) || _futureReserved.Contains(name)
-            ? new JsKeywordToken(name, 0, 0, 0, false)
-            : new JsIdentifierToken(name, 0, 0, 0, false);
+        string name = sb.ToString();
+
+        // Note: In ES3 §7.6, escaped reserved words like \u0069f are still
+        // treated as identifiers (or SyntaxError in strict contexts) rather
+        // than keyword tokens, so only unescaped words match keywords.
+        if (!hasEscape && (_keywords.Contains(name) || _futureReserved.Contains(name)))
+            return new JsKeywordToken(name, 0, 0, 0, false);
+
+        return new JsIdentifierToken(name, 0, 0, 0, false);
     }
 
     private JsPunctuatorToken? LexPunctuator()
@@ -578,6 +603,7 @@ public class JsLexer
         char c1 = _pos + 1 < _source.Length ? _source[_pos + 1] : '\0';
         char c2 = _pos + 2 < _source.Length ? _source[_pos + 2] : '\0';
 
+        // Strict ES3 §7.7 Punctuators & DivPunctuators ONLY
         string? p = c switch
         {
             '=' when c1 == '=' && c2 == '=' => "===",
@@ -604,9 +630,6 @@ public class JsLexer
             '|' when c1 == '|' => "||",
             '|' when c1 == '=' => "|=",
             '^' when c1 == '=' => "^=",
-            '?' when c1 == '.' => "?.",          // not JS1.1 — lex anyway
-            '=' when c1 == '>' => "=>",          // not JS1.1 — lex anyway
-            '.' when c1 == '.' && c2 == '.' => "...",
             '+' or '-' or '*' or '/' or '%' or '=' or '!' or '~' or '&' or '|' or '^'
                  or '<' or '>' or '?' or ':' or '.' or '(' or ')' or '[' or ']'
                  or '{' or '}' or ',' or ';' => c.ToString(),
@@ -631,7 +654,7 @@ public class JsLexer
         while (_pos < _source.Length)
         {
             char c = _source[_pos];
-            if (c == '\n' || c == '\r')
+            if (IsLineTerminator(c))
                 throw new JsLexerException("Unterminated regex literal");
 
             if (c == '/' && !inClass)
@@ -653,7 +676,7 @@ public class JsLexer
                 if (_pos >= _source.Length)
                     throw new JsLexerException("Unterminated regex literal");
                 char next = _source[_pos];
-                if (next is '\n' or '\r')
+                if (IsLineTerminator(next))
                     throw new JsLexerException("Unterminated regex literal");
                 patternSb.Append(next);
                 _pos++;
@@ -666,34 +689,28 @@ public class JsLexer
             _column++;
         }
 
-        // regress-173067: running off the end inside a character class must
-        // be a SyntaxError, not a silently truncated pattern
         if (!closed)
             throw new JsLexerException(inClass
-                ? "unterminated character class"
+                ? "Unterminated character class in regular expression literal"
                 : "Unterminated regex literal");
 
+        // ES3 §7.8.5: RegularExpressionFlags :: [empty] | RegularExpressionFlags IdentifierPart
         var flagsSb = new StringBuilder();
-        while (_pos < _source.Length && char.IsLetter(_source[_pos]))
+        while (_pos < _source.Length && IsIdentifierPart(_source[_pos]))
         {
             char f = _source[_pos];
             if (f is 'g' or 'i' or 'm')
             {
-                // duplicate literal flags are a SyntaxError (era message)
                 for (int j = 0; j < flagsSb.Length; j++)
                     if (flagsSb[j] == f)
-                        throw new JsLexerException($"invalid regular expression flag {f}");
+                        throw new JsLexerException($"Invalid regular expression flag '{f}'");
                 flagsSb.Append(f);
                 _pos++;
                 _column++;
             }
             else
             {
-                // a contiguous letter that is not a flag is a bad flag
-                // (/bar/a); punctuation/operators legitimately stop the loop
-                if (char.IsLetter(f))
-                    throw new JsLexerException($"invalid regular expression flag {f}");
-                break;
+                throw new JsLexerException($"Invalid regular expression flag '{f}'");
             }
         }
 
@@ -701,9 +718,7 @@ public class JsLexer
     }
 
     /// <summary>
-    /// A '/' begins a regex literal only in operator position — after
-    /// keywords, after binary operators and openers, and NOT after a value
-    /// (identifier, number, string, ')', ']', '}') where it is division.
+    /// Determines whether '/' begins a RegularExpressionLiteral vs division/div-assign.
     /// </summary>
     private bool IsRegexContext()
     {
@@ -712,10 +727,9 @@ public class JsLexer
 
         return _previousToken switch
         {
-            // VALUE keywords are values — a following '/' is division.
-            // `this / 2` / `true / 2` used to be mis-lexed as regex literals.
+            // Value-producing keywords are followed by division, not regex
             JsKeywordToken { Keyword: "this" or "true" or "false" or "null" } => false,
-            JsKeywordToken => true,   // return /rx/, typeof /rx/, etc.
+            JsKeywordToken => true, // return /rx/, typeof /rx/, throw /rx/, in /rx/, etc.
             JsIdentifierToken or JsNumberToken or JsStringToken or JsRegexLiteralToken => false,
             JsPunctuatorToken pt => pt.Punctuator is
                 "(" or "[" or "{" or "," or ";" or "!" or "~" or
@@ -730,12 +744,16 @@ public class JsLexer
 
     private static bool IsDigit(char c) => c is >= '0' and <= '9';
 
-    /// <summary>§7.6 IdentifierStart: a letter, underscore or dollar (the
-    /// ASCII rule; non-ASCII letters count via char.IsLetter).</summary>
-    private static bool IsIdentifierStart(char c) =>
-        char.IsLetter(c) || c is '_' or '$';
     private static bool IsHexDigit(char c) =>
         c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
+
+    private static bool IsAllHex(string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+            if (!IsHexDigit(s[i])) return false;
+        return true;
+    }
+
     private static int HexValue(char c) => c switch
     {
         >= '0' and <= '9' => c - '0',
@@ -743,4 +761,38 @@ public class JsLexer
         >= 'A' and <= 'F' => c - 'A' + 10,
         _ => 0
     };
+
+    /// <summary>
+    /// ES3 §7.6 IdentifierStart: UnicodeLetter | '$' | '_'
+    /// </summary>
+    private static bool IsIdentifierStart(char c)
+    {
+        if (c is '$' or '_') return true;
+        if (c <= 0x7F)
+            return c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z');
+
+        return CharUnicodeInfo.GetUnicodeCategory(c) is
+            UnicodeCategory.UppercaseLetter or
+            UnicodeCategory.LowercaseLetter or
+            UnicodeCategory.TitlecaseLetter or
+            UnicodeCategory.ModifierLetter or
+            UnicodeCategory.OtherLetter or
+            UnicodeCategory.LetterNumber;
+    }
+
+    /// <summary>
+    /// ES3 §7.6 IdentifierPart: IdentifierStart | UnicodeCombiningMark |
+    /// UnicodeDigit | UnicodeConnectorPunctuation
+    /// </summary>
+    private static bool IsIdentifierPart(char c)
+    {
+        if (IsIdentifierStart(c) || IsDigit(c)) return true;
+        if (c <= 0x7F) return false;
+
+        return CharUnicodeInfo.GetUnicodeCategory(c) is
+            UnicodeCategory.NonSpacingMark or
+            UnicodeCategory.SpacingCombiningMark or
+            UnicodeCategory.DecimalDigitNumber or
+            UnicodeCategory.ConnectorPunctuation;
+    }
 }

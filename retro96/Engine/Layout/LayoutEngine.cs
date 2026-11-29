@@ -24,57 +24,28 @@ namespace Retro96.Engine.Layout;
 ///   child content top      = child.Y + child.BorderTop  + child.PaddingTop
 ///
 /// Quirks implemented (Netscape Navigator 2 / 3, 1996):
-///   NN23       – <spacer type="horizontal">   inline spacer
-///   NN24       – <spacer type="vertical">      block  spacer
-///   NN25       – <multicol cols=N gutter=G>   balanced multi-column block
-///   NN-BLINK   – <blink>                      inline; flattened so its content
+///   NN23       – &lt;spacer type="horizontal"&gt;   inline spacer
+///   NN24       – &lt;spacer type="vertical"&gt;      block  spacer
+///   NN25       – &lt;multicol cols=N gutter=G&gt;   balanced multi-column block
+///   NN-BLINK   – &lt;blink&gt;                      inline; flattened so its content
 ///                                             is measured — the runs keep the
 ///                                             blink element so the shell timer
 ///                                             can toggle them through it
-///   NN-CENTER  – <center>                     block, centres inline runs AND block children
-///   NN-FONT    – <font size color face>       inline; attributes resolved by StyleResolver
-///   NN-NOBR    – <nobr>                       inline; no-break text
-///   NN-PRE     – <pre>/<listing>/<xmp>         literal whitespace, tab stops at 8 cols, no wrap
-///   IE-MARQUEE – <marquee>                     block; scrolled externally by the shell timer
-///   HTML32-HR  – <hr size width align>         block rule, default ALIGN=center per HTML 3.2
+///   NN-CENTER  – &lt;center&gt;                     block, centres inline runs AND block children
+///   NN-FONT    – &lt;font size color face&gt;       inline; attributes resolved by StyleResolver
+///   NN-NOBR    – &lt;nobr&gt;                       inline; no-break text
+///   NN-PRE     – &lt;pre&gt;/&lt;listing&gt;/&lt;xmp&gt;         literal whitespace, tab stops at 8 cols, no wrap
+///   IE-MARQUEE – &lt;marquee&gt;                     block; scrolled externally by the shell timer
+///   HTML32-HR  – &lt;hr size width align&gt;         block rule, default ALIGN=center per HTML 3.2
 /// </summary>
 public static class LayoutEngine
 {
-    // ─────────────────────────────────────────────────────────────────────────
-    // 1996-era defaults  (Netscape Navigator 2 / 3)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>Default body side margins (pixels).  NN2/3 used 10 px.</summary>
     private const float DefaultBodyMarginH = 10f;
     private const float DefaultBodyMarginV = 10f;
-
-    /// <summary>Tab stop width (columns) used when expanding tabs inside PRE.</summary>
     private const int PreTabStopColumns = 8;
-
-    /// <summary>
-    /// Upper bound for any single pixel length parsed from an attribute.
-    /// FIX: a hostile width="99999999" used to flow straight into the box
-    /// tree, the root extents and finally the render bitmap — a guaranteed
-    /// multi-gigabyte allocation (OOM / DoS).  32768 px is far beyond any
-    /// era-legitimate size.
-    /// </summary>
     private const float MaxAttrLength = 32768f;
-
-    /// <summary>Shared fallback container style — was a fresh allocation per block.</summary>
     private static readonly ComputedStyle DefaultStyle = new();
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Public API
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Builds the complete layout tree for a parsed DOM document.
-    /// Returns a root LayoutBox whose descendants cover the entire document.
-    /// The root box itself is an anonymous block spanning (at least) the viewport.
-    /// Its Width/Height grow past the viewport when content overflows, which is
-    /// how the shell decides to show a horizontal scrollbar — the period-correct
-    /// behaviour for wide tables, unwrapped PRE lines and oversized images.
-    /// </summary>
     public static LayoutBox BuildLayoutTree(
         DomDocument document,
         float viewportWidth,
@@ -83,32 +54,21 @@ public static class LayoutEngine
         if (document == null)
             return MakeRootBox(null, viewportWidth, viewportHeight);
 
-        // ── DomElement ↔ LayoutBox wiring (Task 9) ────────────────────────
-        // Layout trees are rebuilt from scratch on every pass, so every
-        // element reference is invalidated up front and re-published below
-        // (GenerateBoxes / BuildBodyBox / spacer / frameset construction).
-        // Elements that stop generating a box therefore never keep a stale
-        // geometry reference for JS offset* reads.
         foreach (var e in document.ElementDescendants())
         {
             e.Box = null;
             e.LayoutBox = null;
         }
 
-        // ── Frameset document? ────────────────────────────────────────────
         var frameset = FindTopLevelFrameset(document);
         if (frameset != null)
             return LayoutFrameset(frameset, 0f, 0f, viewportWidth, viewportHeight);
 
-        // ── Locate <body> (the parser infers one for tag-soup documents) ──
         var body = document.ElementDescendants().FirstOrDefault(e => e.TagName == "body");
         if (body == null)
             return MakeRootBox(null, viewportWidth, viewportHeight);
 
-        // ── Viewport root box (anonymous, never painted) ──────────────────
         var rootBox = MakeRootBox(null, viewportWidth, viewportHeight);
-
-        // ── Body box ──────────────────────────────────────────────────────
         var bodyBox = BuildBodyBox(body, rootBox, viewportWidth);
         rootBox.Children.Add(bodyBox);
 
@@ -117,17 +77,10 @@ public static class LayoutEngine
                 $"BuildLayoutTree: body DOM children={body.Children.Count} " +
                 $"({string.Join(",", body.Children.Select(n => n is DomElement de ? de.TagName : n is DomText dt ? $"text[{(dt.Data ?? "").Length}]" : n.GetType().Name))})");
 
-        // ── Generate all descendant boxes ─────────────────────────────────
         var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width);
         NormaliseAndAttach(rawChildren, bodyBox);
 
-        // ── Block layout pass ─────────────────────────────────────────────
         LayoutBlock(bodyBox, viewportWidth, viewportHeight);
-
-        // ── Expand the root to cover the full document extents ────────────
-        // (floats, wide PRE lines and oversized tables may hang past the
-        // viewport — the shell turns that into a horizontal scrollbar, it
-        // does not squeeze the content.)
         ExpandRoot(rootBox, viewportWidth, viewportHeight);
 
         if (Retro96.DebugLog.Enabled)
@@ -138,11 +91,6 @@ public static class LayoutEngine
         return rootBox;
     }
 
-    /// <summary>
-    /// The top-level frameset is the first &lt;frameset&gt; that is not nested
-    /// inside a &lt;body&gt; (pages occasionally carry junk framesets inside
-    /// body content; those are just ignored inline content, not the layout).
-    /// </summary>
     private static DomElement? FindTopLevelFrameset(DomDocument document)
     {
         foreach (var e in document.ElementDescendants())
@@ -163,15 +111,9 @@ public static class LayoutEngine
         return null;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Body box construction
-    // ─────────────────────────────────────────────────────────────────────────
-
     private static LayoutBox BuildBodyBox(
         DomElement body, LayoutBox rootBox, float viewportWidth)
     {
-        // Margins: IE-style leftmargin/topmargin (+ right/bottom variants),
-        // NN-style marginwidth/marginheight.
         int lm = Math.Max(body.GetAttrInt("leftmargin", -1),
                           body.GetAttrInt("marginwidth", -1));
         int rm = Math.Max(body.GetAttrInt("rightmargin", -1),
@@ -186,8 +128,6 @@ public static class LayoutEngine
         float attrT = tm >= 0 ? tm : DefaultBodyMarginV;
         float attrB = bm >= 0 ? bm : DefaultBodyMarginV;
 
-        // Author CSS margins override the HTML attributes (NN4 behaviour).
-        // Resolve percentage values against the containing block (the viewport for BODY).
         var style = body.Style;
         float marginL = ResolveStyleLength(style?.MarginLeft, style?.MarginLeftPercent, attrL, viewportWidth, allowNegative: true);
         float marginR = ResolveStyleLength(style?.MarginRight, style?.MarginRightPercent, attrR, viewportWidth, allowNegative: true);
@@ -209,10 +149,10 @@ public static class LayoutEngine
 
         var bodyBox = new LayoutBox(body, BoxType.Block)
         {
-            X = marginL,           // border-box origin X (margins external)
-            Y = marginT,           // border-box origin Y
+            X = marginL,
+            Y = marginT,
             Width = contentW,
-            Height = 0f,                 // set by LayoutBlock
+            Height = 0f,
             MarginTop = marginT,
             MarginRight = marginR,
             MarginBottom = marginB,
@@ -228,17 +168,10 @@ public static class LayoutEngine
             Parent = rootBox
         };
 
-        // Body's principal box publication (see the wiring note in
-        // BuildLayoutTree) — the body box is built here, not in GenerateBoxes.
-        body.LayoutBox = bodyBox;
-        body.Box = bodyBox;
-
+        PublishBox(body, bodyBox);
         return bodyBox;
     }
 
-    /// <summary>Publishes an element's principal box on both the canonical
-    /// LayoutBox property and the legacy Box slot (DomElement ↔ LayoutBox
-    /// wiring, Task 9).</summary>
     private static void PublishBox(DomElement element, LayoutBox box)
     {
         element.LayoutBox = box;
@@ -258,18 +191,6 @@ public static class LayoutEngine
         return Math.Max(0f, fallback);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Box-tree construction (recursive)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Generates a flat list of raw LayoutBox objects for every direct child
-    /// of <paramref name="element"/>.  Does NOT attach them; the caller does
-    /// that via NormaliseAndAttach.
-    /// <paramref name="inheritedPre"/> carries PRE-ness down through flattened
-    /// inline wrappers so &lt;pre&gt;&lt;b&gt;literal text&lt;/b&gt;&lt;/pre&gt;
-    /// keeps its literal whitespace.
-    /// </summary>
     private static List<LayoutBox> GenerateBoxes(
         DomElement element, LayoutBox parentBox, float containingWidth,
         bool inheritedPre = false)
@@ -280,41 +201,46 @@ public static class LayoutEngine
             || element.Style?.WhiteSpace == WhiteSpaceValue.Pre
             || element.TagName is "pre" or "listing" or "xmp" or "plaintext";
 
-        // CSS2 generated content (Task 9): the :before pseudo-element's
-        // content flows as a synthetic text run at the very start of the
-        // element's inline content.  The run keeps the element as its
-        // Element (so ancestry/hit-testing see it as element content) and
-        // carries the pseudo-element's computed style as a StyleOverride,
-        // exactly like the first-letter fragments do.
         AddGeneratedContent(element, parentBox, result, before: true);
 
         foreach (var node in element.Children)
         {
             switch (node)
             {
-                // ── Element nodes ──────────────────────────────────────────
                 case DomElement elem:
                     {
-                        // Non-visual structural elements produce no boxes at all
                         if (IsNonVisualTag(elem.TagName))
                             break;
 
-                        // Style: author-resolved → UA fallback (cached back onto
-                        // the element so the renderer can read it later)
                         var style = elem.Style ?? FallbackStyleFor(elem);
                         if (style == null)
-                            break;                      // null = "no box" (map, area)
+                            break;
 
                         if (elem.Style == null) elem.Style = style;
 
                         if (style.Display == DisplayValue.None)
-                            break;                      // display:none removes from layout
+                            break;
 
-                        // ── <spacer> (NN23 / NN24) ─────────────────────────────
                         if (elem.TagName == "spacer")
                         {
                             var spacer = CreateSpacerBox(elem, parentBox);
                             if (spacer != null) result.Add(spacer);
+                            break;
+                        }
+
+                        if (style.Display == DisplayValue.RunIn &&
+                            IsFollowedByBlockSibling(elem))
+                        {
+                            var runInBox = new LayoutBox(elem, BoxType.Inline)
+                            {
+                                Parent = parentBox,
+                                IsRunIn = true
+                            };
+                            PublishBox(elem, runInBox);
+                            var runInChildren = GenerateBoxes(elem, runInBox,
+                                containingWidth, parentIsPre);
+                            NormaliseAndAttach(runInChildren, runInBox);
+                            result.Add(runInBox);
                             break;
                         }
 
@@ -328,34 +254,14 @@ public static class LayoutEngine
                         if (elem.TagName == "object" &&
                             elem.GetAttr("classid")?.StartsWith("clsid:", StringComparison.OrdinalIgnoreCase) == true)
                         {
-                            // ActiveX class IDs are unsupported. Treat the object
-                            // as a fallback container so nested object/image content
-                            // participates in layout instead of reserving a plugin box.
                             boxType = BoxType.InlineBlock;
                         }
 
-                        // CSS2 blockifies a floated or absolutely positioned
-                        // inline box. Keeping it flattened loses its children,
-                        // float side, and out-of-flow positioning altogether.
                         if (boxType == BoxType.Inline &&
                             (style.Float != FloatValue.None ||
                              style.Position is PositionValue.Absolute or PositionValue.Fixed))
                             boxType = BoxType.Block;
 
-                        // ── Flatten inline containers ───────────────────────────
-                        // InlineLayout only measures top-level items in the inline
-                        // child list; an inline wrapper (<a>, <b>, <font>, …) has
-                        // no TextRun and no replaced content, so it would measure
-                        // as 0.  Its children are emitted directly into the flow
-                        // instead; text runs keep the inline element as their
-                        // Element so font/colour lookups still work through it.
-                        //
-                        // Exceptions that must remain real boxes:
-                        //   <br>  – InlineLayout checks TagName to break the line
-                        //   <wbr> – zero-width soft break hint (no content either)
-                        // <blink> is flattened like the rest — its content has to
-                        // reach the flow to be measured at all; the runs keep the
-                        // blink element so the shell timer can still toggle them.
                         if (boxType == BoxType.Inline
                             && elem.TagName != "br"
                             && elem.TagName != "wbr")
@@ -366,38 +272,14 @@ public static class LayoutEngine
                         }
 
                         var box = new LayoutBox(elem, boxType) { Parent = parentBox };
-
-                        // DomElement ↔ LayoutBox wiring: publish the element's
-                        // PRINCIPAL box (the canonical LayoutBox property and
-                        // the legacy Box slot DomBindings reads).  Text-run
-                        // fragments created later keep the element as their
-                        // Element but never overwrite this reference — the
-                        // assignment happens only here, at construction.
-                        elem.LayoutBox = box;
-                        elem.Box = box;
+                        PublishBox(elem, box);
 
                         ApplyStylesToBox(box, style);
                         ApplyHtmlPresentationalAttrs(box, elem, containingWidth);
 
-                        // Definition descriptions have a visible hanging
-                        // indent in the HTML 3.2 UA presentation. Keep that
-                        // invariant on the actual layout box as well as in the
-                        // computed style so no fallback path can flatten <dd>
-                        // back onto the <dt> column.
                         if (elem.TagName == "dd")
                             box.MarginLeft = Math.Max(box.MarginLeft, 40f);
 
-                        // CSS1 width/height (CSS beats the HTML attribute — the
-                        // CSS1 cascade puts presentational attributes below author
-                        // styles, exactly like NN4).  Percentage widths wait for
-                        // layout (StyleWidthPercent); pixel sizes apply now.
-                        //
-                        // IE5 quirks mode and native form controls use a
-                        // border-box authored CSS width/height. Percentage
-                        // widths and HTML width ATTRIBUTES are resolved later.
-                        // IMG quirk: an img lays out as margin+border+width+
-                        // border+margin — padding never participates at all,
-                        // so it is dropped from the box itself.
                         if (BrowserRuntime.UsesIe5BoxModelFor(elem.OwnerDocument()) &&
                             elem.TagName == "img" &&
                             (style.Width is > 0f || style.Height is > 0f))
@@ -416,33 +298,14 @@ public static class LayoutEngine
                                 box.PaddingTop + box.PaddingBottom,
                                 box.BorderTop + box.BorderBottom);
 
-                        // FIX: natural-size / aspect derivation moved AFTER the
-                        // CSS override (used to run inside the attribute pass, so
-                        // `img { width:100px }` over a natural 200×100 image kept
-                        // the attr-era 100px height — a squashed image: the CSS
-                        // width participated in nothing).
                         if (boxType == BoxType.Replaced && elem.TagName == "img")
                             ResolveImageNaturalSize(box, elem);
 
-                        // CSS2 min/max clamping — applied to whatever extent the
-                        // box now carries (authored CSS, HTML attribute or the
-                        // natural image size).  AUTO-width blocks skip it here:
-                        // their clamp runs inside ResolveAutoWidth AFTER the
-                        // container stretch, and auto heights clamp in LayoutBlock
-                        // after the content is laid out (a generation-time raise
-                        // would be mistaken for an explicit height).  Block
-                        // layout re-clamps authored extents — idempotent.
                         if (box.Width > 0f) ClampWidthToBounds(box, containingWidth);
                         if (box.Height > 0f) ClampHeightToBounds(box, 0f);
 
-                        // Replaced elements / frames do not generate child boxes
-                        // here (their visuals are painted from the element itself).
                         if (boxType != BoxType.Replaced && boxType != BoxType.Frame)
                         {
-                            // Children resolve their percentage sizes against this
-                            // box's content width when it is already known (from a
-                            // WIDTH attribute); otherwise fall back to the width
-                            // this element itself was generated against.
                             float childContaining = box.Width > 0f ? box.Width : containingWidth;
                             var childRaw = GenerateBoxes(elem, box, childContaining);
                             NormaliseAndAttach(childRaw, box);
@@ -452,30 +315,20 @@ public static class LayoutEngine
                         break;
                     }
 
-                // ── Text nodes ─────────────────────────────────────────────
                 case DomText textNode:
                     {
                         if (parentIsPre)
                         {
-                            // FIX: the leading-newline strip used to fire for EVERY
-                            // text node inside the PRE.  The era rule strips one
-                            // newline only immediately after the <pre> start tag —
-                            // a newline opening a LATER text node (after a <b>,
-                            // say) is content and used to be swallowed.
                             bool strip = ShouldStripLeadingNewline(textNode, element);
                             AddPreFormattedText(textNode.Data ?? "", element, parentBox,
                                                 result, strip);
                         }
                         else
                         {
-                            // Collapse runs of whitespace to single spaces
                             string data = CollapseWhitespace(textNode.Data ?? "");
                             if (data.Length == 0)
                                 break;
 
-                            // Text boxes reference the PARENT element so inline
-                            // formatting (<b>, <font>, <a> colours…) is visible
-                            // through box.Element.Style.
                             result.Add(new LayoutBox(element, BoxType.Inline)
                             {
                                 TextRun = Render.GlyphSubstitution.MapGlyphs(data),
@@ -487,21 +340,10 @@ public static class LayoutEngine
             }
         }
 
-        // CSS2 generated content — the :after pseudo-element's content run
-        // closes the element's inline content.
         AddGeneratedContent(element, parentBox, result, before: false);
-
         return result;
     }
 
-    /// <summary>
-    /// Emits the <c>:before</c>/<c>:after</c> generated-content text as an
-    /// inline text-run box.  Only the renderable token types contribute:
-    /// "string" tokens emit their literal text and <c>attr(x)</c> emits the
-    /// element's attribute value. The style resolver provides resolved text
-    /// for counters and quote keywords; marker pseudo-elements are painted
-    /// in the list-marker position rather than inline.
-    /// </summary>
     private static void AddGeneratedContent(
         DomElement element, LayoutBox parentBox, List<LayoutBox> result, bool before)
     {
@@ -527,7 +369,6 @@ public static class LayoutEngine
         });
     }
 
-    /// <summary>Flattens generated-content tokens to their text value.</summary>
     internal static string GeneratedContentText(List<ContentToken> tokens, DomElement element)
     {
         var sb = new StringBuilder();
@@ -541,21 +382,11 @@ public static class LayoutEngine
                 case "attr":
                     sb.Append(element.GetAttr(token.Text) ?? string.Empty);
                     break;
-                // "counter"/"counters" — no counter registry exists yet;
-                // "open-quote"/"close-quote"/"no-open-quote"/"no-close-quote"
-                // — no quote nesting depth is tracked;
-                // "uri" — generated images unsupported (era-simple).
             }
         }
         return sb.ToString();
     }
 
-    /// <summary>
-    /// The era rule: exactly ONE newline directly after the PRE start tag is
-    /// ignored.  That means the strip applies only when this text node is the
-    /// FIRST child of the pre-like element itself — not to text inside nested
-    /// inline wrappers, and not to later text nodes.
-    /// </summary>
     private static bool ShouldStripLeadingNewline(DomText node, DomElement owner)
     {
         if (!ReferenceEquals(node.Parent, owner)) return false;
@@ -565,33 +396,20 @@ public static class LayoutEngine
         return owner.Children.Count > 0 && ReferenceEquals(owner.Children[0], node);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // PRE handling — literal whitespace, tab stops, no wrapping
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Emits one text box per source line (so lines never re-wrap), separated
-    /// by synthetic &lt;br&gt; boxes.  Tabs expand to the next 8-column stop,
-    /// matching Netscape's monospace tab handling.  <paramref name="owner"/>
-    /// is the element the text runs will reference for styling.
-    /// </summary>
     private static void AddPreFormattedText(
         string data, DomElement owner, LayoutBox parentBox, List<LayoutBox> result,
         bool stripLeadingNewline)
     {
-        // Drop ONE leading newline (<pre>\n…  — the parser of the era did this)
         if (stripLeadingNewline)
         {
             if (data.StartsWith("\r\n")) data = data[2..];
             else if (data.StartsWith('\n')) data = data[1..];
         }
 
-        // Split into physical lines; a trailing newline produces a final empty
-        // segment which is dropped (it does not open another line).
         var lines = data.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         int last = lines.Length - 1;
         if (last > 0 && lines[last].Length == 0)
-            last--;                              // trailing newline — no extra line
+            last--;
 
         for (int i = 0; i <= last; i++)
         {
@@ -606,11 +424,10 @@ public static class LayoutEngine
                 });
             }
 
-            // Line separator — but never after the final line
             if (i < last)
             {
-                var brElem = new DomElement("br");   // synthetic, not in the DOM
-                brElem.Style = FallbackStyleFor(brElem);   // renderer reads Element.Style
+                var brElem = new DomElement("br");
+                brElem.Style = FallbackStyleFor(brElem);
                 result.Add(new LayoutBox(brElem, BoxType.Inline)
                 {
                     Parent = parentBox
@@ -619,7 +436,6 @@ public static class LayoutEngine
         }
     }
 
-    /// <summary>Expands tab characters to the next 8-column tab stop.</summary>
     private static string ExpandTabs(string line)
     {
         if (line.IndexOf('\t') < 0)
@@ -644,20 +460,36 @@ public static class LayoutEngine
         return sb.ToString();
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Anonymous block-box normalisation  (CSS 2.1 §9.2.1.1)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// When a block container holds both block-level and inline-level children,
-    /// each contiguous run of inline children is wrapped in an anonymous block
-    /// so that document order is preserved through the block layout pass.
-    /// Runs that consist entirely of whitespace-only text are dropped.
-    /// Whitespace runs BETWEEN inline siblings are word separators, however,
-    /// and must survive.
-    /// </summary>
     private static void NormaliseAndAttach(List<LayoutBox> rawBoxes, LayoutBox parent)
     {
+        for (int i = 0; i < rawBoxes.Count; i++)
+        {
+            var runIn = rawBoxes[i];
+            if (!runIn.IsRunIn)
+                continue;
+
+            int nextIndex = i + 1;
+            while (nextIndex < rawBoxes.Count &&
+                   rawBoxes[nextIndex].TextRun is { } text &&
+                   IsAsciiWhitespaceOnly(text))
+                nextIndex++;
+
+            if (nextIndex < rawBoxes.Count && IsBlockLevel(rawBoxes[nextIndex]))
+            {
+                var target = rawBoxes[nextIndex];
+                target.Children.InsertRange(0, runIn.Children);
+                foreach (var child in runIn.Children)
+                    child.Parent = target;
+                runIn.Children.Clear();
+                rawBoxes.RemoveAt(i--);
+            }
+            else
+            {
+                runIn.IsRunIn = false;
+                runIn.BoxType = BoxType.Block;
+            }
+        }
+
         if (rawBoxes.Count == 0)
             return;
 
@@ -666,10 +498,6 @@ public static class LayoutEngine
 
         if (!hasBlock || !hasInline)
         {
-            // Homogeneous list — attach directly.  A list whose ENTIRE content
-            // is whitespace (only possible for an all-inline list) renders
-            // nothing; individual whitespace runs inside a list that also has
-            // real content are kept (they separate words).
             if (IsAllWhitespaceRun(rawBoxes))
                 return;
 
@@ -681,7 +509,6 @@ public static class LayoutEngine
             return;
         }
 
-        // Mixed list — one anonymous block per contiguous inline run
         var inlineRun = new List<LayoutBox>();
 
         foreach (var b in rawBoxes)
@@ -708,7 +535,6 @@ public static class LayoutEngine
 
     private static void FlushAnonBlock(List<LayoutBox> inlines, LayoutBox parent)
     {
-        // Whitespace-only runs between block siblings never become boxes
         if (IsAllWhitespaceRun(inlines))
             return;
 
@@ -721,18 +547,10 @@ public static class LayoutEngine
         parent.Children.Add(anon);
     }
 
-    /// <summary>True when every box in the run is a whitespace-only text run.
-    /// NBSP (U+00A0) is NOT collapsible HTML whitespace — a paragraph whose
-    /// only content is &amp;nbsp; must still open a line.  .NET's
-    /// char.IsWhiteSpace classes U+00A0 as whitespace, so
-    /// string.IsNullOrWhiteSpace here made those paragraphs collapse.</summary>
     private static bool IsAllWhitespaceRun(List<LayoutBox> run) =>
         run.Count > 0 && run.All(b =>
             b.TextRun != null && IsAsciiWhitespaceOnly(b.TextRun));
 
-    /// <summary>HTML-collapsible whitespace is ASCII-only.  U+00A0 and any
-    /// other Unicode space-like codepoint is CONTENT by HTML rules.
-    /// internal: TableLayout needs the same rule for cell content.</summary>
     internal static bool IsAsciiWhitespaceOnly(string s)
     {
         foreach (char c in s)
@@ -744,13 +562,6 @@ public static class LayoutEngine
     internal static bool IsAsciiWhitespace(char c) =>
         c is ' ' or '\t' or '\r' or '\n' or '\f' or '\v';
 
-    /// <summary>
-    /// Block-level determination.  <hr> is block-level in flow (HTML 3.2 rules
-    /// render it as a horizontal rule occupying its own line, centred by
-    /// default).  Table cells/captions/rows are included so stray cells dropped
-    /// directly into a table by parser recovery stay recognisable to
-    /// TableLayout instead of disappearing inside anonymous wrappers.
-    /// </summary>
     private static bool IsBlockLevel(LayoutBox b) =>
         b.Element?.TagName == "hr"
         || b.BoxType is
@@ -758,16 +569,37 @@ public static class LayoutEngine
             or BoxType.Anonymous or BoxType.TableRow or BoxType.TableCell
             or BoxType.TableCaption;
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Spacer  (NN23 / NN24)
-    // ─────────────────────────────────────────────────────────────────────────
+    private static bool IsFollowedByBlockSibling(DomElement element)
+    {
+        if (element.Parent is not DomElement parent)
+            return false;
+
+        int index = parent.Children.IndexOf(element);
+        for (int i = index + 1; i < parent.Children.Count; i++)
+        {
+            if (parent.Children[i] is DomText text)
+            {
+                if (IsAsciiWhitespaceOnly(text.Data ?? ""))
+                    continue;
+                return false;
+            }
+
+            if (parent.Children[i] is not DomElement sibling)
+                continue;
+            if (IsNonVisualTag(sibling.TagName))
+                continue;
+
+            var style = sibling.Style ?? FallbackStyleFor(sibling);
+            return style?.Display is DisplayValue.Block or DisplayValue.ListItem or
+                DisplayValue.Table or DisplayValue.TableRow or DisplayValue.TableCell or
+                DisplayValue.TableCaption;
+        }
+
+        return false;
+    }
 
     private static LayoutBox? CreateSpacerBox(DomElement elem, LayoutBox parentBox)
     {
-        // SPACER TYPE values were case-insensitive in Netscape's extension.
-        // Without trimming/normalising, a page using TYPE="BLOCK" or
-        // surrounding whitespace falls through to the null case and silently
-        // contributes no layout space.
         string type = elem.GetAttrOrDefault("type", "horizontal").Trim().ToLowerInvariant();
         int size = Math.Max(0, elem.GetAttrInt("size", 0));
         int width = Math.Max(0, elem.GetAttrInt("width", size));
@@ -787,10 +619,6 @@ public static class LayoutEngine
         return box;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Style helpers
-    // ─────────────────────────────────────────────────────────────────────────
-
     private static bool IsTableFormattingParent(LayoutBox box)
     {
         if (box.BoxType is BoxType.Table or BoxType.TableRow)
@@ -806,7 +634,6 @@ public static class LayoutEngine
 
     private static BoxType DetermineBoxType(DomElement elem, ComputedStyle style)
     {
-        // Replaced content — single visual unit sized by attributes/intrinsics
         switch (elem.TagName)
         {
             case "img":
@@ -822,13 +649,10 @@ public static class LayoutEngine
             case "canvas":
                 return BoxType.Replaced;
 
-            // <iframe> is an inline frame — flows like an image but hosts a
-            // whole child document, painted by the shell into this rect.
             case "iframe":
                 return BoxType.Frame;
         }
 
-        // CSS display mapping
         return style.Display switch
         {
             DisplayValue.Table => BoxType.Table,
@@ -840,6 +664,7 @@ public static class LayoutEngine
             DisplayValue.TableCaption => BoxType.TableCaption,
             DisplayValue.ListItem => BoxType.ListItem,
             DisplayValue.Block => BoxType.Block,
+            DisplayValue.RunIn => BoxType.Block,
             DisplayValue.InlineBlock => BoxType.InlineBlock,
             DisplayValue.Compact => BoxType.Block,
             _ => BoxType.Inline
@@ -857,14 +682,9 @@ public static class LayoutEngine
         box.MarginBottomPercent = style.MarginBottomPercent;
         box.MarginLeftPercent = style.MarginLeftPercent;
 
-        // CSS1 auto margins (margin-left/right: auto) — the values flatten
-        // to 0 above; the flags carry the centring intent into layout.
         box.MarginLeftAuto = style.MarginLeftAuto;
         box.MarginRightAuto = style.MarginRightAuto;
 
-        // FIX: clamp padding/border to ≥ 0 — a negative CSS padding/border
-        // used to flow straight into every rectangle computation and the
-        // painter (negative rects, inverted geometry).
         box.PaddingTop = Math.Max(0f, style.PaddingTop);
         box.PaddingRight = Math.Max(0f, style.PaddingRight);
         box.PaddingBottom = Math.Max(0f, style.PaddingBottom);
@@ -886,8 +706,6 @@ public static class LayoutEngine
         box.IsAbsolutelyPositioned = style.Position == PositionValue.Absolute
                                   || style.Position == PositionValue.Fixed;
 
-        // CSS1 percentage width — resolved at layout against the containing
-        // block (never the viewport).
         box.StyleWidthPercent = style.WidthPercent;
     }
 
@@ -904,16 +722,9 @@ public static class LayoutEngine
         if (box.PaddingLeftPercent.HasValue) box.PaddingLeft = Math.Max(0f, basis * box.PaddingLeftPercent.Value / 100f);
     }
 
-    /// <summary>
-    /// Applies 1996-era HTML presentational attributes to a layout box — the
-    /// primary layout mechanism of the period.  Spacing and border attributes
-    /// are applied BEFORE the width/height math so percentage sizes can
-    /// account for them.
-    /// </summary>
     private static void ApplyHtmlPresentationalAttrs(
         LayoutBox box, DomElement elem, float containingWidth)
     {
-        // hspace / vspace (NN2 image spacing extension) ───────────────────
         int hspace = Math.Max(0, elem.GetAttrInt("hspace", 0));
         int vspace = Math.Max(0, elem.GetAttrInt("vspace", 0));
         if (hspace > 0)
@@ -927,8 +738,6 @@ public static class LayoutEngine
             box.MarginBottom = Math.Max(box.MarginBottom, vspace);
         }
 
-        // border on images, image inputs, and tables (HTML attribute, not CSS property).
-        // <TABLE BORDER> with no value means BORDER=1 (HTML 3.2).
         if (elem.TagName is "img" or "table" ||
             (elem.TagName == "input" &&
              elem.GetAttrOrDefault("type", "text").Trim()
@@ -937,7 +746,7 @@ public static class LayoutEngine
             int bw = elem.GetAttrInt("border", -1);
             if (bw < 0 && elem.HasAttr("border") &&
                 string.IsNullOrWhiteSpace(elem.GetAttr("border")))
-                bw = 1;                     // bare "border" attribute
+                bw = 1;
             if (bw >= 0)
             {
                 bw = Math.Min(bw, (int)MaxAttrLength);
@@ -949,7 +758,6 @@ public static class LayoutEngine
             }
         }
 
-        // width (pixels or percentage) ─────────────────────────────────────
         string? wAttr = elem.GetAttr("width");
         if (!string.IsNullOrEmpty(wAttr))
         {
@@ -968,7 +776,6 @@ public static class LayoutEngine
             }
         }
 
-        // height (pixels only at generation time; % resolved during layout) ─
         string? hAttr = elem.GetAttr("height");
         if (!string.IsNullOrEmpty(hAttr))
         {
@@ -977,8 +784,6 @@ public static class LayoutEngine
                 box.Height = parsed.Pixels;
         }
 
-        // align="left|right" floats the element (images, inline frames,
-        // objects, applets, and tables — the classic 1996 text-wrap pattern)
         if (elem.TagName is "img" or "iframe" or "object" or "applet"
                         or "embed" or "table")
         {
@@ -995,16 +800,9 @@ public static class LayoutEngine
             }
         }
 
-        // ── Default / intrinsic sizes for replaced elements ────────────────
-        // (img natural sizing lives in ResolveImageNaturalSize, called AFTER
-        // CSS sizing in GenerateBoxes — see the FIX note there.)
         switch (elem.TagName)
         {
             case "embed":
-                // LiveAudio was a plugin box. When neither dimension is
-                // supplied, the requested compatibility mode treats the tag
-                // as hidden/no-UI. If only one dimension is supplied, use the
-                // era's common 145×60 control-box fallback for the missing side.
                 if (box.Width <= 0f && box.Height <= 0f &&
                     !elem.HasAttr("width") && !elem.HasAttr("height"))
                 {
@@ -1019,9 +817,6 @@ public static class LayoutEngine
                 break;
 
             case "iframe":
-                // No WIDTH/HEIGHT → the period default frame size; without
-                // this the frame rect is 0×0 and the child document is
-                // never visible.
                 if (box.Width <= 0f) box.Width = 300f;
                 if (box.Height <= 0f) box.Height = 150f;
                 break;
@@ -1031,7 +826,7 @@ public static class LayoutEngine
                     string t = elem.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant();
                     if (t == "hidden")
                     {
-                        box.Width = 0f;   // hidden inputs take no space at all
+                        box.Width = 0f;
                         box.Height = 0f;
                         break;
                     }
@@ -1043,12 +838,9 @@ public static class LayoutEngine
                             "checkbox" or "radio" => 16f,
                             "submit" or "reset" or "button" => 80f,
                             "image" => 32f,
-                            _ => 150f  // text, password, …
+                            _ => 150f
                         };
 
-                        // Natural (label/size-driven) width computed HERE, at
-                        // box-build time, so the table column pass that follows
-                        // already sees the real control width.
                         if (!elem.HasAttr("width") &&
                             InlineLayout.ControlNaturalSize(elem, elem.Style,
                                 out float nw, out float nh))
@@ -1100,26 +892,14 @@ public static class LayoutEngine
                 break;
 
             case "hr":
-                // SIZE is the rule thickness (HTML 3.2, default 2).
-                // No WIDTH → auto → full containing width (the NN 100%
-                // default), resolved during block layout.
                 float size = ParseLengthOrPercent(elem.GetAttrOrDefault("size", "")).Pixels;
                 box.Height = Math.Max(1f, Math.Min(size > 0f ? size : 2f, MaxAttrLength));
                 break;
         }
     }
 
-    /// <summary>
-    /// Fills missing img dimensions from the decoded natural size, deriving
-    /// the second dimension by aspect ratio when only one is known.  Runs
-    /// AFTER CSS width/height so a CSS-set dimension participates in the
-    /// aspect math.  32×32 remains the not-yet-loaded placeholder.
-    /// </summary>
     private static void ResolveImageNaturalSize(LayoutBox box, DomElement elem)
     {
-        // A missing-SRC image has no natural bitmap size. Keep its broken
-        // marker and ALT text readable by expanding the fallback box to fit
-        // the label, even when a small legacy WIDTH was supplied.
         if (!elem.HasAttr("src") && !elem.HasAttr("lowsrc"))
         {
             string? alt = elem.GetAttr("alt");
@@ -1154,13 +934,10 @@ public static class LayoutEngine
                 }
             }
         }
-        if (box.Width <= 0f) box.Width = 32f;   // placeholder until load
+        if (box.Width <= 0f) box.Width = 32f;
         if (box.Height <= 0f) box.Height = 32f;
     }
 
-    /// <summary>Parses "50", "50%", "1.5" → pixels and/or percent. Invariant culture.
-    /// Pixel values are clamped to [0, MaxAttrLength] — hostile huge values
-    /// used to reach the render bitmap as-is (multi-GB allocation).</summary>
     private static (float Pixels, float? Percent) ParseLengthOrPercent(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -1178,23 +955,12 @@ public static class LayoutEngine
             : (0f, null);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // 1996-era UA stylesheet (Netscape Navigator 2 / 3 defaults)
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// ComputedStyle matching the Netscape Navigator 2/3 user-agent stylesheet
-    /// for the given element, or null for purely non-visual elements.
-    /// Only used when StyleResolver did not produce a style (synthetic docs,
-    /// error pages); the result is cached onto elem.Style by the caller.
-    /// </summary>
     private static ComputedStyle? FallbackStyleFor(DomElement elem)
     {
         var s = new ComputedStyle();
 
         switch (elem.TagName)
         {
-            // ── Headings (bold, NN size scale) ────────────────────────────
             case "h1":
                 s.Display = DisplayValue.Block; s.FontWeight = FontWeightValue.Bold;
                 s.FontSize = 32f; s.MarginTop = 14; s.MarginBottom = 14; break;
@@ -1214,13 +980,11 @@ public static class LayoutEngine
                 s.Display = DisplayValue.Block; s.FontWeight = FontWeightValue.Bold;
                 s.FontSize = 11f; s.MarginTop = 10; s.MarginBottom = 10; break;
 
-            // ── Paragraph / generic blocks ─────────────────────────────────
             case "p":
                 s.Display = DisplayValue.Block;
                 s.MarginTop = 8; s.MarginBottom = 8; break;
             case "div": s.Display = DisplayValue.Block; break;
 
-            // HTML5-era semantic elements degrade to blocks
             case "article":
             case "section":
             case "aside":
@@ -1231,18 +995,15 @@ public static class LayoutEngine
             case "figure":
                 s.Display = DisplayValue.Block; break;
 
-            // ── <center> (NN extension — block + centring) ──────────────────
             case "center":
                 s.Display = DisplayValue.Block;
                 s.TextAlign = TextAlign.Center; break;
 
-            // ── Blockquote ─────────────────────────────────────────────────
             case "blockquote":
                 s.Display = DisplayValue.Block;
                 s.MarginLeft = 40; s.MarginRight = 40;
                 s.MarginTop = 8; s.MarginBottom = 8; break;
 
-            // ── Lists ──────────────────────────────────────────────────────
             case "ul":
             case "ol":
             case "menu":
@@ -1261,7 +1022,6 @@ public static class LayoutEngine
                 s.Display = DisplayValue.Block;
                 s.MarginLeft = 40; break;
 
-            // ── Preformatted (monospace, literal whitespace) ───────────────
             case "pre":
             case "listing":
             case "xmp":
@@ -1272,7 +1032,6 @@ public static class LayoutEngine
                 s.WhiteSpace = WhiteSpaceValue.Pre;
                 s.MarginTop = 8; s.MarginBottom = 8; break;
 
-            // ── Tables ─────────────────────────────────────────────────────
             case "table":
                 s.Display = DisplayValue.Table;
                 s.MarginTop = 4; s.MarginBottom = 4; break;
@@ -1298,7 +1057,6 @@ public static class LayoutEngine
             case "colgroup":
                 s.Display = DisplayValue.None; break;
 
-            // ── Forms ───────────────────────────────────────────────────────
             case "form":
                 s.Display = DisplayValue.Block;
                 s.MarginBottom = 8; break;
@@ -1313,7 +1071,6 @@ public static class LayoutEngine
             case "label":
                 s.Display = DisplayValue.Inline; break;
 
-            // ── Replaced inline ─────────────────────────────────────────────
             case "img":
             case "object":
             case "embed":
@@ -1339,12 +1096,10 @@ public static class LayoutEngine
                                      = s.BorderBottomWidth
                                      = s.BorderLeftWidth = 2; break;
 
-            // ── <hr> ───────────────────────────────────────────────────────
             case "hr":
                 s.Display = DisplayValue.Block;
                 s.MarginTop = 4; s.MarginBottom = 4; break;
 
-            // ── Common inline elements ─────────────────────────────────────
             case "a":
             case "span":
             case "abbr":
@@ -1361,15 +1116,6 @@ public static class LayoutEngine
             case "kbd":
             case "samp":
             case "var":
-                s.Display = DisplayValue.Inline; break;
-
-            // StyleResolver is authoritative for the semantic formatting
-            // defaults above.  Do not re-apply them here: the layout pass
-            // must preserve author CSS such as `font-weight: lighter` on
-            // <b>/<strong>, `font-style: normal` on <i>/<em>, and explicit
-            // text-decoration overrides.  These formatting defaults remain
-            // available through FallbackStyleFor() for synthetic documents
-            // where no resolved style exists.
             case "b":
             case "strong":
             case "i":
@@ -1379,39 +1125,35 @@ public static class LayoutEngine
             case "s":
             case "strike":
             case "del":
+            case "font":
+            case "blink":
+            case "wbr":
+            case "br":
                 s.Display = DisplayValue.Inline; break;
 
-            // ── NN2/3 + IE extensions ──────────────────────────────────────
-            case "font": s.Display = DisplayValue.Inline; break;   // NN-FONT
-            case "blink": s.Display = DisplayValue.Inline; break;   // NN-BLINK
             case "nobr":
                 s.Display = DisplayValue.Inline;
                 s.WhiteSpace = WhiteSpaceValue.Nowrap; break;
-            case "wbr": s.Display = DisplayValue.Inline; break;
+
             case "marquee":
                 s.Display = DisplayValue.Block;
                 s.WhiteSpace = WhiteSpaceValue.Nowrap;
                 s.Overflow = OverflowValue.Hidden;
-                break;  // IE-MARQUEE
-            case "multicol": s.Display = DisplayValue.Block; break; // NN25
+                break;
+
+            case "multicol": s.Display = DisplayValue.Block; break;
             case "layer": case "ilayer": s.Display = DisplayValue.Block; break;
 
-            // ── Line break ─────────────────────────────────────────────────
-            case "br": s.Display = DisplayValue.Inline; break;
-
-            // ── Address (italic block) ─────────────────────────────────────
             case "address":
                 s.Display = DisplayValue.Block;
                 s.FontStyle = FontStyleValue.Italic;
                 s.MarginTop = 4; s.MarginBottom = 4; break;
 
-            // ── Non-visual elements (produce no box) ────────────────────────
             case "map":
             case "area":
             case "bgsound":
                 return null;
 
-            // ── Unknown elements → inline (NN2 default) ────────────────────
             default:
                 s.Display = DisplayValue.Inline; break;
         }
@@ -1419,15 +1161,6 @@ public static class LayoutEngine
         return s;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Block formatting context layout
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Block-formatting-context layout for a box and all of its in-flow
-    /// children.  Tables go through TableLayout; MULTICOL gets the balanced
-    /// column treatment; everything else flows as a plain block.
-    /// </summary>
     private static void LayoutBlock(
         LayoutBox box, float containingWidth, float containingHeight,
         FloatContext? inheritedFloats = null)
@@ -1437,15 +1170,10 @@ public static class LayoutEngine
             box.Element?.Style?.Display == DisplayValue.InlineTable)
         {
             ResolvePercentWidth(box, containingWidth);
-            // A floated table must inherit the active flow exclusion band, but it
-            // must not mutate the same FloatContext object while laying out its
-            // own cell content.  The table body and the outer flow are separate
-            // formatting contexts, even though the floats may start at the same Y.
             TableLayout.Layout(box, containingWidth, inheritedFloats?.Clone());
             return;
         }
 
-        // <multicol> — NN multi-column extension
         if (box.Element?.TagName == "multicol")
         {
             LayoutMulticolumn(box, containingWidth, containingHeight);
@@ -1460,8 +1188,6 @@ public static class LayoutEngine
                 : inheritedFloats;
         LayoutBlockChildren(box, containingWidth, containingHeight, childFloats);
 
-        // CSS2 min-height/max-height on the resolved (auto or explicit)
-        // height — the width clamp already ran inside ResolveAutoWidth.
         ClampHeightToBounds(box, containingHeight);
     }
 
@@ -1521,12 +1247,6 @@ public static class LayoutEngine
         return height;
     }
 
-    /// <summary>
-    /// Re-resolves a percentage WIDTH attribute against the now-known
-    /// containing width (the generation pass could only guess at ancestors'
-    /// content widths).  Pixel widths are left untouched and boxes without a
-    /// percentage width are never stretched here.
-    /// </summary>
     private static void ResolvePercentWidth(LayoutBox box, float containingWidth)
     {
         string? wAttr = box.Element?.GetAttr("width");
@@ -1544,11 +1264,6 @@ public static class LayoutEngine
         if (resolved > 0f) box.Width = Math.Min(resolved, MaxAttrLength);
     }
 
-    /// <summary>
-    /// Resolves a percentage HEIGHT attribute (the classic
-    /// &lt;table height="100%"&gt; trick) against the containing height.
-    /// The generation pass only ever records pixel heights.
-    /// </summary>
     private static void ResolvePercentHeight(LayoutBox box, float containingHeight)
     {
         if (containingHeight <= 0f || box.Height > 0f)
@@ -1566,27 +1281,18 @@ public static class LayoutEngine
                        - box.MarginTop - box.MarginBottom
                        - box.BorderTop - box.BorderBottom
                        - box.PaddingTop - box.PaddingBottom;
-        if (resolved > 0f) box.Height = resolved;
+        if (resolved > 0f) box.Height = Math.Min(resolved, MaxAttrLength);
     }
 
-    /// <summary>
-    /// Resolves the box's content width: an explicit percentage WIDTH attr is
-    /// re-resolved against the now-known containing width, then an unset
-    /// (zero) width stretches to fill the container minus its own
-    /// margins/borders/padding.
-    /// </summary>
     private static void ResolveAutoWidth(LayoutBox box, float containingWidth)
     {
         bool hasCssPercentageWidth = box.StyleWidthPercent.HasValue;
 
-        // CSS percentage width first — the real containing width is known
-        // only here (the generation pass would have had to guess at the
-        // ancestor chain).
         if (box.StyleWidthPercent is { } pct)
         {
             float resolved = ResolveCssContentWidth(box, containingWidth * pct / 100f);
             box.Width = Math.Min(Math.Max(0f, resolved), MaxAttrLength);
-            box.StyleWidthPercent = null;   // consumed
+            box.StyleWidthPercent = null;
         }
 
         ResolvePercentWidth(box, containingWidth);
@@ -1600,21 +1306,9 @@ public static class LayoutEngine
                 - box.PaddingLeft - box.PaddingRight);
         }
 
-        // CSS2 min/max-width applies to whatever width was resolved above
-        // (authored, percentage or auto-stretched).  Percentage bounds
-        // resolve against the containing block exactly like width %.
-        // NOTE: the anonymous-block width computed in LayoutBlockChildren
-        // needs no IE5 variant — anonymous boxes never carry padding or
-        // border, so border-box and content-box coincide for them.
         ClampWidthToBounds(box, containingWidth);
     }
 
-    /// <summary>
-    /// Resolves the authored CSS width/height into a content extent.
-    /// IE5 quirks mode and native form controls use border-box sizing; other
-    /// elements in standards mode use the authored value as their content
-    /// extent. IMG elements in quirks mode ignore padding.
-    /// </summary>
     private static float AuthoredContentExtent(DomElement elem, float authored,
         float paddingExtent, float borderExtent)
     {
@@ -1637,13 +1331,6 @@ public static class LayoutEngine
             - box.BorderLeft - box.BorderRight);
     }
 
-    /// <summary>
-    /// CSS2 min-width/max-width clamp.  In the W3C model the constraint
-    /// applies to the CONTENT width; under the IE5 quirks box model the
-    /// authored width semantics are border-box, so the clamp is applied to
-    /// the border-box extent and converted back.  Idempotent (safe to run
-    /// in both the generation pass and block layout).
-    /// </summary>
     private static void ClampWidthToBounds(LayoutBox box, float containingWidth)
     {
         var style = box.Element?.Style;
@@ -1675,12 +1362,6 @@ public static class LayoutEngine
         }
     }
 
-    /// <summary>
-    /// CSS2 min-height/max-height clamp, mirroring <see cref="ClampWidthToBounds"/>.
-    /// <paramref name="containingHeight"/> of 0 leaves percentage bounds
-    /// unresolved-at-zero (a containing height that is not yet known — the
-    /// pixel bounds still apply).
-    /// </summary>
     private static void ClampHeightToBounds(LayoutBox box, float containingHeight)
     {
         var style = box.Element?.Style;
@@ -1712,16 +1393,6 @@ public static class LayoutEngine
         }
     }
 
-    /// <summary>
-    /// The heart of block layout: one pass over the children in source order.
-    /// Consecutive inline-level children are batched into inline runs; a
-    /// block-level child flushes the pending run first so everything renders
-    /// in document order; floats are placed at the current flow Y and
-    /// registered into the shared FloatContext so later runs wrap around
-    /// them.  When several floats stack, each new float that does not fit
-    /// beside the earlier ones slides down until it finds room — the
-    /// Netscape side-by-side float behaviour.
-    /// </summary>
     private static void LayoutBlockChildren(
         LayoutBox box, float containingWidth, float containingHeight,
         FloatContext? inheritedFloats = null)
@@ -1730,17 +1401,9 @@ public static class LayoutEngine
         if (box.ListMarkerInside) contentX += 20f;
         float contentY = box.Y + box.BorderTop + box.PaddingTop;
 
-        // currentY tracks the BORDER-BOX END of the last placed in-flow
-        // child — the previous child's bottom margin is NOT consumed into
-        // it.  It is held in prevMarginBottom and collapses with the next
-        // child's margin-top (Math.Max below), which is what CSS1 margin
-        // collapsing means for adjacent siblings.
         float currentY = contentY;
-
         bool hasExplicitHeight = box.Height > 0f;
 
-        // Anonymous boxes inherit their formatting style from the real
-        // container one level up so centring/alignment survives the wrap.
         var containerStyle = box.Element?.Style
                           ?? box.Parent?.Element?.Style
                           ?? DefaultStyle;
@@ -1759,22 +1422,18 @@ public static class LayoutEngine
         {
             if (pendingInline.Count == 0) return;
 
-            // Whitespace-only runs render nothing — and they must not break
-            // margin collapsing between the blocks on either side of them.
             if (!IsAllWhitespaceRun(pendingInline))
             {
-                // Inline content has no margin-top; the pending collapsed
-                // margin from the preceding block still applies above the
-                // first line box.
                 float start = currentY + prevMarginBottom;
-                LayoutTrace.Log($"FlushInlineRun: box(tag={box.Element?.TagName},anon={box.BoxType == BoxType.Anonymous}) " +
-                    $"currentY={currentY:F1} prevMarginBottom={prevMarginBottom:F1} => start={start:F1} " +
-                    $"contentX={contentX:F1} box.Width={box.Width:F1}");
+                if (LayoutTrace.Enabled)
+                    LayoutTrace.Log($"FlushInlineRun: box(tag={box.Element?.TagName},anon={box.BoxType == BoxType.Anonymous}) " +
+                        $"currentY={currentY:F1} prevMarginBottom={prevMarginBottom:F1} => start={start:F1} " +
+                        $"contentX={contentX:F1} box.Width={box.Width:F1}");
                 float inlineHeight = LayoutInlineRun(
                     pendingInline, box.Width, contentX, start,
                     containerStyle, floatCtx, containingHeight);
                 currentY = start + inlineHeight;
-                prevMarginBottom = 0f;   // real inline content breaks collapsing
+                prevMarginBottom = 0f;
             }
 
             pendingInline.Clear();
@@ -1784,36 +1443,21 @@ public static class LayoutEngine
         {
             ResolveBoxPercentages(child, box.Width);
             if (child.IsAbsolutelyPositioned)
-                continue;   // second pass below
+                continue;
 
             if (child.IsFloated)
             {
-                // Floats sit at the current flow position — after the
-                // pending collapsed margin — but being out of flow they
-                // neither consume it nor break collapsing between the
-                // in-flow blocks around them.
-                LayoutTrace.Log($"LayoutBlockChildren: placing FLOAT tag={child.Element?.TagName} " +
-                    $"at flow currentY={currentY:F1} prevMarginBottom={prevMarginBottom:F1} " +
-                    $"=> placeY={currentY + prevMarginBottom:F1}, box.Width(container)={box.Width:F1}");
+                if (LayoutTrace.Enabled)
+                    LayoutTrace.Log($"LayoutBlockChildren: placing FLOAT tag={child.Element?.TagName} " +
+                        $"at flow currentY={currentY:F1} prevMarginBottom={prevMarginBottom:F1} " +
+                        $"=> placeY={currentY + prevMarginBottom:F1}, box.Width(container)={box.Width:F1}");
                 PlaceFloat(child, contentX, currentY + prevMarginBottom,
                            box.Width, containingHeight, floatCtx);
                 floatCtx.AddFloat(child);
-                LayoutTrace.Log($"  float placed at final X={child.X:F1} Y={child.Y:F1} " +
-                    $"W={child.Width:F1} H={child.Height:F1}");
+                if (LayoutTrace.Enabled)
+                    LayoutTrace.Log($"  float placed at final X={child.X:F1} Y={child.Y:F1} " +
+                        $"W={child.Width:F1} H={child.Height:F1}");
 
-                // FIX: PlaceFloat resolves the float's OWN top-margin
-                // offset internally (box.Y ends up at the requested Y plus
-                // its MarginTop), so a float with a non-zero top margin
-                // lands strictly below the Y this loop still thinks of as
-                // "current". If the very next sibling starts at that
-                // stale, pre-margin currentY, its content is laid out
-                // above the float's real top — GetLeftEdge/GetRightEdge
-                // correctly report "no float active yet" for that Y band,
-                // so the first line of wrapped text overlaps the float
-                // instead of stepping around it. Floats still don't
-                // consume flow height (this is NOT currentY += float
-                // height), but the next sibling must not be dated earlier
-                // than a float that has already, physically, started.
                 if (child.Y > currentY)
                     currentY = child.Y;
 
@@ -1826,11 +1470,8 @@ public static class LayoutEngine
                 continue;
             }
 
-            // Block-level child — flush the inline run that precedes it
             FlushInlineRun();
 
-            // Percentage HEIGHT ("height=100%") — resolved now that the
-            // containing height is known.
             ResolvePercentHeight(child, containingHeight);
 
             var clear = child.Element?.Style?.Clear ?? ClearValue.None;
@@ -1851,10 +1492,10 @@ public static class LayoutEngine
                     box.Width - child.MarginLeft - child.MarginRight
                              - child.BorderLeft - child.BorderRight
                              - child.PaddingLeft - child.PaddingRight);
-                LayoutTrace.Log($"LayoutBlockChildren: recursing into ANON block " +
-                    $"X={child.X:F1} Y={child.Y:F1} Width={child.Width:F1} " +
-                    $"hasFloatsInCtx={floatCtx.HasFloats} floatsSoFar=[{Environment.NewLine}" +
-                    $"{floatCtx.DebugDumpFloats()}]");
+                if (LayoutTrace.Enabled)
+                    LayoutTrace.Log($"LayoutBlockChildren: recursing into ANON block " +
+                        $"X={child.X:F1} Y={child.Y:F1} Width={child.Width:F1} " +
+                        $"hasFloatsInCtx={floatCtx.HasFloats}");
                 LayoutBlockChildren(child, child.Width, containingHeight, floatCtx);
             }
             else if (child.BoxType is BoxType.Block
@@ -1867,21 +1508,14 @@ public static class LayoutEngine
             }
             else if (child.BoxType == BoxType.Table)
             {
-                ResolvePercentWidth(child, box.Width);   // % width vs real container
+                ResolvePercentWidth(child, box.Width);
                 TableLayout.Layout(child, box.Width, floatCtx);
             }
             else if (child.BoxType == BoxType.Replaced)
             {
-                // Replaced block-level boxes (<hr>, …) never go through
-                // LayoutBlock — resolve their % / auto width here against
-                // the real containing width (auto = full width, the NN
-                // default for <hr>).
                 ResolveAutoWidth(child, box.Width);
             }
 
-            // An empty block's vertical margins collapse through the block;
-            // do not advance by its bottom margin and then collapse that same
-            // margin again with the next sibling.
             bool collapsesThrough = child.Children.Count == 0
                                  && child.Height <= 0f
                                  && child.PaddingTop == 0f
@@ -1894,9 +1528,6 @@ public static class LayoutEngine
                 continue;
             }
 
-            // CSS1 auto margins — the leftover horizontal space is
-            // distributed to the auto sides (both auto → centred, one auto
-            // → absorbs the rest).
             bool hasAutoMargins = (child.MarginLeftAuto || child.MarginRightAuto)
                                   && child.Width > 0f;
             if (hasAutoMargins)
@@ -1928,13 +1559,6 @@ public static class LayoutEngine
                 }
             }
 
-            // Centre a narrower block child when the parent is <center> /
-            // text-align:center (NN4 also centred tables this way), or when
-            // the child itself asked for ALIGN=center (classic <hr> and
-            // <table align=center> centring).  <hr> with no ALIGN defaults
-            // to center per HTML 3.2.  ALIGN=right on a block right-aligns
-            // it.  The margin box is what gets centred/right-aligned.
-            // (CSS auto margins already placed the box — they win.)
             string? selfAlign = child.Element?.GetAttr("align")?.Trim().ToLowerInvariant();
             bool centerThisChild = !hasAutoMargins
                                 && (centerBlockChildren
@@ -1986,8 +1610,6 @@ public static class LayoutEngine
 
             prevMarginBottom = child.MarginBottom;
 
-            // Border-box end — the bottom margin stays pending in
-            // prevMarginBottom so it can collapse with the next sibling.
             currentY = child.Y
                      + child.BorderTop + child.PaddingTop
                      + child.Height
@@ -2025,22 +1647,10 @@ public static class LayoutEngine
             }
         }
 
-        // Absolutely positioned children — out of flow.  They are laid out
-        // against this block's content area first (their subtree needs real
-        // geometry), then anchored to its edges; Right/Bottom anchors need
-        // the final size, so the anchor is recomputed after measurement and
-        // the tree shifted by the difference.
         foreach (var child in box.Children.Where(c => c.IsAbsolutelyPositioned))
         {
             var st = child.Element?.Style;
 
-            // Static-position fallback: where the child would have started
-            // in flow when no edge offset was specified at all (not even a
-            // percentage — a percent value counts as specified, it just
-            // isn't resolved to pixels yet; the old check only looked at
-            // the resolved Left/Top and missed LeftPercent/TopPercent, so
-            // a "left:30%" box was treated as unpositioned here even
-            // though it had a real offset).
             if (st?.Left == null && st?.LeftPercent == null &&
                 st?.Right == null && st?.RightPercent == null)
                 child.X = contentX;
@@ -2064,28 +1674,9 @@ public static class LayoutEngine
                 child.Width = TableLayout.MeasureShrinkToFitContentWidth(child, available);
             }
             LayoutBlock(child, positionedContainingBlock.Width, positionedContainingBlock.Height);
-
-            // FIX: the containing block for an absolutely positioned box is its
-            // nearest positioned ancestor (position != static), not necessarily
-            // its immediate parent. The old code always passed `box` (the direct
-            // parent), so a dialog like <div class="overlay"><div style="position:
-            // absolute; top:30%; left:30%">...</div></div> anchored to the
-            // unpositioned overlay's box instead of the page, landing wherever
-            // that overlay happened to be laid out rather than at 30%/30% of the
-            // viewport. The same containing block must also be used to resolve
-            // any WIDTH/HEIGHT percentage on the box itself (see LayoutBlock
-            // call above) — sizing against one box and positioning against a
-            // different one is how a percent-width dialog like this one ended
-            // up both the wrong size AND in the wrong place.
-            //
-            // LayoutAbsolute applies the final offset to the entire subtree. Do
-            // not apply the resulting delta again here: doing so moved the
-            // dialog twice (30% became roughly 60%, producing the detached
-            // bottom-right gray box seen on the Acme CyberCorp page).
             LayoutAbsolute(child, positionedContainingBlock);
         }
 
-        // Relatively positioned children
         foreach (var child in box.Children.Where(c =>
             c.Element is { } element &&
             element.Style?.Position == PositionValue.Relative &&
@@ -2110,16 +1701,6 @@ public static class LayoutEngine
         return null;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // MULTICOL (NN25) — balanced multi-column layout
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Netscape's &lt;multicol cols=N gutter=G&gt;: children are flowed once
-    /// at the column width, then the result is split across N balanced
-    /// columns.  This mirrors NN's behaviour (which balanced content height
-    /// across columns rather than filling each column to the page bottom).
-    /// </summary>
     private static void LayoutMulticolumn(
         LayoutBox box, float containingWidth, float containingHeight)
     {
@@ -2146,7 +1727,6 @@ public static class LayoutEngine
         bool hasExplicitHeight = box.Height > 0f;
         float colW = Math.Max(1f, (contentW - gutter * (cols - 1)) / cols);
 
-        // Single-flow pass at column width
         box.Width = colW;
         LayoutBlockChildren(box, colW, containingHeight);
         box.Width = contentW;
@@ -2166,9 +1746,6 @@ public static class LayoutEngine
             totalH = Math.Max(totalH, OuterBottom(k) - contentY);
         float target = totalH / cols;
 
-        // Assign children to columns in order, then reposition.  Column 0
-        // keeps its in-flow position; later columns are shifted so each
-        // column's first child lands on the content top.
         int cur = 0;
         float colStart = contentY;
         float colMax = contentY;
@@ -2199,33 +1776,15 @@ public static class LayoutEngine
             box.Height = Math.Max(0f, colMax - contentY);
     }
 
-    /// <summary>
-    /// Bottom of a box's painted extent including padding/border and the
-    /// bottom margin.  (Y is the border-box origin — the top margin lies
-    /// above it and is not part of the extent below.)
-    /// </summary>
     private static float OuterBottom(LayoutBox b) =>
         b.Y + b.BorderTop + b.PaddingTop
            + b.Height
            + b.PaddingBottom + b.BorderBottom + b.MarginBottom;
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Float placement
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Places a floated element at the current flow position without
-    /// consuming vertical space.  The float is laid out and sized first, then
-    /// positioned beside earlier floats on the same band; if there is no
-    /// horizontal room it slides down float-by-float until it fits.
-    /// </summary>
     private static void PlaceFloat(
         LayoutBox box, float contentX, float currentY,
         float containingWidth, float containingHeight, FloatContext floats)
     {
-        // Provisional position so the subtree lays out in the right
-        // neighbourhood; the tree is shifted by the delta once the final spot
-        // (which depends on the measured size) is known.
         float provX = contentX;
         float provY = currentY;
         box.X = provX;
@@ -2267,10 +1826,6 @@ public static class LayoutEngine
                    + box.Width;
 
         float top = currentY + box.MarginTop;
-
-        // FIX: the FIT test now includes the margins — the margin BOX has to
-        // fit in the band, not just the border box.  An hspace'd float used
-        // to be wedged into a too-narrow band and overlap its neighbour.
         float outerW = boxW + box.MarginLeft + box.MarginRight;
 
         float y = top;
@@ -2299,7 +1854,7 @@ public static class LayoutEngine
                 }
             }
             if (!placed && candidates.Count > 0)
-                y = candidates[^1];     // below every float
+                y = candidates[^1];
         }
 
         float newX;
@@ -2320,25 +1875,15 @@ public static class LayoutEngine
         float dy = y - provY;
         box.X = newX;
         box.Y = y;
-        LayoutTrace.Log($"  PlaceFloat internal: contentX={contentX:F1} currentY={currentY:F1} " +
-            $"provX={provX:F1} provY={provY:F1} boxW(afterLayout)={box.Width:F1} " +
-            $"outerW={outerW:F1} finalY={y:F1} finalX={newX:F1} dx={dx:F1} dy={dy:F1}");
+        if (LayoutTrace.Enabled)
+            LayoutTrace.Log($"  PlaceFloat internal: contentX={contentX:F1} currentY={currentY:F1} " +
+                $"provX={provX:F1} provY={provY:F1} boxW(afterLayout)={box.Width:F1} " +
+                $"outerW={outerW:F1} finalY={y:F1} finalX={newX:F1} dx={dx:F1} dy={dy:F1}");
         if (Math.Abs(dx) > 0.01f || Math.Abs(dy) > 0.01f)
             foreach (var child in box.Children)
                 OffsetBoxTree(child, dx, dy);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Absolute / relative positioning
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Walks up from <paramref name="from"/> (inclusive) to find the nearest
-    /// ancestor whose element has position: relative/absolute/fixed — that's
-    /// the CSS containing block for an absolutely positioned descendant.
-    /// Falls back to the root box (viewport) if nothing in the chain is
-    /// positioned, matching normal browser behaviour.
-    /// </summary>
     private static LayoutBox FindPositionedContainingBlock(LayoutBox from)
     {
         var current = from;
@@ -2369,11 +1914,8 @@ public static class LayoutEngine
         var style = box.Element?.Style;
         if (style == null) return;
 
-        // CSS2 positions absolute descendants against the containing block's
-        // padding box: the origin is the inner border edge, and its size
-        // includes the containing block's padding.
-        float cbPaddingX = containingBlock.X + containingBlock.BorderLeft;
-        float cbPaddingY = containingBlock.Y + containingBlock.BorderTop;
+        float cbPaddingX = containingBlock.X + containingBlock.BorderLeft - containingBlock.ScrollOffsetX;
+        float cbPaddingY = containingBlock.Y + containingBlock.BorderTop - containingBlock.ScrollOffsetY;
         float cbWidth = style.Position == PositionValue.Fixed &&
             containingBlock.ViewportWidth > 0f
                 ? containingBlock.ViewportWidth
@@ -2383,27 +1925,11 @@ public static class LayoutEngine
                 ? containingBlock.ViewportHeight
                 : containingBlock.Height + containingBlock.PaddingTop + containingBlock.PaddingBottom;
 
-        // FIX: top/left/right/bottom percentages used to be flattened to
-        // pixels back in ComputedStyle.Apply, against the page viewport
-        // width — for EVERY side, including top/bottom, which per spec
-        // resolve against the containing block's HEIGHT, not the
-        // viewport's width. That's how "top:30%; left:30%" on a dialog
-        // ended up nowhere near 30% of its actual containing block: the
-        // percentage was already gone, baked into the wrong number,
-        // before layout ever knew what box it was supposed to be relative
-        // to. TopPercent/LeftPercent/etc. carry the raw percentage through
-        // instead, resolved here against the real containingBlock now that
-        // it's known.
         float? left = style.Left ?? (style.LeftPercent is { } lp ? lp / 100f * cbWidth : null);
         float? right = style.Right ?? (style.RightPercent is { } rp ? rp / 100f * cbWidth : null);
         float? top = style.Top ?? (style.TopPercent is { } tp ? tp / 100f * cbHeight : null);
         float? bottom = style.Bottom ?? (style.BottomPercent is { } bp ? bp / 100f * cbHeight : null);
 
-        // Work out the final border-box origin first, then shift the whole
-        // subtree exactly once. The box was already laid out provisionally at
-        // its static-flow position above, so descendants need the same delta.
-        // Mutating box.X/Y and then shifting the entire tree from the caller
-        // would double-apply the offset.
         float targetX = box.X;
         float targetY = box.Y;
 
@@ -2443,21 +1969,9 @@ public static class LayoutEngine
 
         if (dx == 0f && dy == 0f) return;
 
-        // FIX: the whole SUBTREE shifts, not just the box.  The old version
-        // moved only box.X/Y — the background/border slid out from under
-        // the children, which stayed painted at the in-flow position.
         OffsetBoxTree(box, dx, dy);
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Frameset layout
-    // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Builds the frame grid for a frameset at the given position and size.
-    /// Nested &lt;frameset&gt; children recurse into their own grids, so
-    /// rows-containing-colsets (and any depth of mixing) lay out correctly.
-    /// </summary>
     private static LayoutBox LayoutFrameset(
         DomElement frameset, float x, float y, float width, float height)
     {
@@ -2466,7 +1980,9 @@ public static class LayoutEngine
             X = x,
             Y = y,
             Width = width,
-            Height = height
+            Height = height,
+            ViewportWidth = width,
+            ViewportHeight = height
         };
         PublishBox(frameset, box);
 
@@ -2476,12 +1992,9 @@ public static class LayoutEngine
         if (rows.Count == 0) rows.Add(height);
         if (cols.Count == 0) cols.Add(width);
 
-        // If the specified sizes overrun the frame, scale them back
-        // proportionally (what Netscape did with e.g. rows="60%,60%").
         NormalizeSizes(rows, height);
         NormalizeSizes(cols, width);
 
-        // Walk <frame> / nested <frameset> children in document order
         int frameIndex = 0;
         float cy = y;
 
@@ -2507,7 +2020,6 @@ public static class LayoutEngine
                 {
                     if (frameElem.TagName == "frameset")
                     {
-                        // Nested frameset — its own grid fills this slot
                         var nested = LayoutFrameset(frameElem, cx, cy, cols[c], rows[r]);
                         nested.Parent = box;
                         box.Children.Add(nested);
@@ -2527,7 +2039,7 @@ public static class LayoutEngine
                     }
                 }
 
-                cx += cols[c];   // advance even when the slot stayed empty
+                cx += cols[c];
             }
             cy += rows[r];
         }
@@ -2535,9 +2047,6 @@ public static class LayoutEngine
         return box;
     }
 
-    /// <summary>
-    /// Scales sizes down proportionally when their sum exceeds the total.
-    /// </summary>
     private static void NormalizeSizes(List<float> sizes, float total)
     {
         if (total <= 0f) return;
@@ -2551,15 +2060,6 @@ public static class LayoutEngine
         }
     }
 
-    /// <summary>
-    /// Parses a frameset rows/cols attribute into pixel sizes.
-    ///   "200"    – fixed pixels
-    ///   "50%"    – percentage of the total dimension
-    ///   "*"      – wildcard share of the remaining space
-    ///   "2*,*"   – weighted wildcard (Netscape)
-    /// Percentages and pixels that overrun the total squeeze the wildcards to
-    /// nothing rather than overflowing the frameset.
-    /// </summary>
     private static List<float> ParseFramesetSizes(string attr, float total)
     {
         if (string.IsNullOrWhiteSpace(attr))
@@ -2581,7 +2081,6 @@ public static class LayoutEngine
             }
             else if (t.EndsWith('*'))
             {
-                // weighted wildcard "N*"
                 if (float.TryParse(t[..^1], NumberStyles.Float,
                         CultureInfo.InvariantCulture, out float weight) && weight > 0f)
                 {
@@ -2605,15 +2104,12 @@ public static class LayoutEngine
             else if (float.TryParse(t, NumberStyles.Float,
                          CultureInfo.InvariantCulture, out float px))
             {
-                // FIX: clamp to [0, total] — a negative or oversized token
-                // used to poison the grid geometry directly.
                 px = Math.Clamp(px, 0f, Math.Max(0f, total));
                 sizes.Add(px);
                 used += px;
             }
             else
             {
-                // malformed token → wildcard
                 sizes.Add(0f);
                 wildcards.Add((i, 1f));
             }
@@ -2632,10 +2128,6 @@ public static class LayoutEngine
         return sizes;
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Utility
-    // ─────────────────────────────────────────────────────────────────────────
-
     private static bool IsNonVisualTag(string tag) => tag switch
     {
         "script" or "noscript" or "style" or "link" or "meta"
@@ -2647,13 +2139,6 @@ public static class LayoutEngine
         _ => false
     };
 
-    /// <summary>
-    /// Recursively shifts every box in a sub-tree by (dx, dy).
-    /// Used to centre block children / reflow multicol columns after their
-    /// final geometry is known.
-    /// FIX: iterative — the recursive version overflowed the stack on
-    /// pathologically deep DOM trees.
-    /// </summary>
     private static void OffsetBoxTree(LayoutBox box, float dx, float dy)
     {
         if (dx == 0f && dy == 0f) return;
@@ -2678,13 +2163,6 @@ public static class LayoutEngine
             ViewportWidth = w, ViewportHeight = h
         };
 
-    /// <summary>
-    /// Grows the root box to cover the full document extents (any box that
-    /// hangs past the right/bottom of the viewport — wide PRE lines, oversized
-    /// tables, floats, oversized inline frames).  The shell maps that
-    /// overflow to scrollbars instead of squeezing the layout, which is how
-    /// 1996 engines behaved.
-    /// </summary>
     private static void ExpandRoot(LayoutBox root, float viewportWidth, float viewportHeight)
     {
         float maxRight = viewportWidth;
@@ -2698,20 +2176,10 @@ public static class LayoutEngine
             if (mr.Bottom > maxBottom) maxBottom = mr.Bottom;
         }
 
-        // The document viewport is screen-width constrained. Descendants may
-        // paint beyond it, but that overflow is clipped by the canvas rather
-        // than turning the whole page into a wider horizontal scroll surface.
         root.Width = Math.Max(viewportWidth, maxRight);
         root.Height = Math.Max(viewportHeight, maxBottom);
     }
 
-    /// <summary>
-    /// Collapses runs of ASCII whitespace to a single space.  The result is
-    /// NOT trimmed: the single space between adjacent inline elements is the
-    /// word separator and must survive.  Whitespace-only nodes are kept here —
-    /// the decision to drop them belongs to the inline-run flush, which
-    /// knows whether real content surrounds them.
-    /// </summary>
     private static float CollapseMargins(float first, float second)
     {
         if (first >= 0f && second >= 0f)

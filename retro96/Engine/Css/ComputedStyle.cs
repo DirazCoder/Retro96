@@ -21,6 +21,9 @@ public class ComputedStyle
     public FontVariantValue FontVariant { get; set; } = FontVariantValue.Normal;
     public bool OwnFontWeight { get; set; }
     public bool OwnFontSize { get; set; }
+    public bool OwnFontStyle { get; set; }
+    public bool OwnFontVariant { get; set; }
+    public bool OwnTextTransform { get; set; }
 
     // === TEXT ===
     public Color Color { get; set; } = Color.Black;
@@ -306,12 +309,20 @@ public class ComputedStyle
                 FontWeight = ParseFontWeight(value, parentFontWeight);
                 OwnFontWeight = true;
                 break;
-            case "font-style": FontStyle = ParseFontStyle(value); break;
-            case "font-variant": FontVariant = ParseFontVariant(value); break;
+            case "font-style":
+                FontStyle = ParseFontStyle(value);
+                OwnFontStyle = true;
+                break;
+            case "font-variant":
+                FontVariant = ParseFontVariant(value);
+                OwnFontVariant = true;
+                break;
             case "font":
                 ParseFontShorthand(value, parentFontSize, parentFontWeight);
                 OwnFontWeight = true;
                 OwnFontSize = true;
+                OwnFontStyle = true;
+                OwnFontVariant = true;
                 break;
 
             // === TEXT ===
@@ -337,7 +348,10 @@ public class ComputedStyle
                 if (TryParseLength(value, lengthFontSize, viewportWidth, out float wordSpacing))
                     WordSpacing = wordSpacing;
                 break;
-            case "text-transform": TextTransform = ParseTextTransform(value); break;
+            case "text-transform":
+                TextTransform = ParseTextTransform(value);
+                OwnTextTransform = true;
+                break;
             case "white-space": WhiteSpace = ParseWhiteSpace(value); break;
             case "vertical-align": SetVerticalAlign(value, lengthFontSize); break;
 
@@ -600,7 +614,9 @@ public class ComputedStyle
 
             // === CSS2 FONT EXTRAS ===
             case "font-size-adjust": FontSizeAdjust = ParseFontSizeAdjust(value); break;
-            case "font-stretch": FontStretch = ParseFontStretch(value); break;
+            case "font-stretch":
+                FontStretch = ResolveFontStretch(FontStretch, ParseFontStretch(value));
+                break;
 
             // === CSS2 BIDI / TEXT ===
             case "direction": Direction = ParseDirection(value); break;
@@ -1942,6 +1958,23 @@ public class ComputedStyle
             : null;
     }
 
+    private static string? ResolveFontStretch(string? current, string? requested)
+    {
+        if (requested == null)
+            return current;
+        if (requested is not ("wider" or "narrower"))
+            return requested;
+
+        string[] levels =
+            ["ultra-condensed", "extra-condensed", "condensed", "semi-condensed",
+             "normal", "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"];
+        int currentIndex = Array.IndexOf(levels, current ?? "normal");
+        if (currentIndex < 0)
+            currentIndex = 4;
+        int delta = requested == "wider" ? 1 : -1;
+        return levels[Math.Clamp(currentIndex + delta, 0, levels.Length - 1)];
+    }
+
     private static DirectionValue ParseDirection(string value) =>
         value.Trim().ToLowerInvariant() == "rtl" ? DirectionValue.Rtl : DirectionValue.Ltr;
 
@@ -2025,7 +2058,7 @@ public class ComputedStyle
 
     /// <summary>
     /// Read a quoted CSS string starting at s[i] (the quote character),
-    /// advancing i past the closing quote.  \" \' \\ \n \t are unescaped.
+    /// advancing i past the closing quote and decoding CSS escapes.
     /// </summary>
     private static string ReadQuoted(string s, ref int i)
     {
@@ -2035,17 +2068,49 @@ public class ComputedStyle
         while (i < s.Length)
         {
             char c = s[i];
-            if (c == '\\' && i + 1 < s.Length)
+            if (c == '\\')
             {
-                char next = s[i + 1];
-                sb.Append(next switch
+                i++;
+                if (i >= s.Length)
+                    break;
+
+                char next = s[i];
+                if (next is '\r' or '\n' or '\f')
                 {
-                    '"' or '\'' or '\\' => next.ToString(),
-                    'n' => "\n",
-                    't' => "\t",
-                    _ => ""   // other escapes: dropped (era-tolerant)
-                });
-                i += 2;
+                    if (next == '\r' && i + 1 < s.Length && s[i + 1] == '\n')
+                        i++;
+                    i++;
+                    continue;
+                }
+
+                if (IsCssHexDigit(next))
+                {
+                    int start = i;
+                    int digits = 0;
+                    while (i < s.Length && digits < 6 && IsCssHexDigit(s[i]))
+                    {
+                        i++;
+                        digits++;
+                    }
+
+                    int codePoint = int.Parse(s.AsSpan(start, digits),
+                        NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                    if (i < s.Length && char.IsWhiteSpace(s[i]))
+                    {
+                        if (s[i] == '\r' && i + 1 < s.Length && s[i + 1] == '\n')
+                            i++;
+                        i++;
+                    }
+
+                    if (codePoint == 0 || codePoint > 0x10FFFF ||
+                        codePoint is >= 0xD800 and <= 0xDFFF)
+                        codePoint = 0xFFFD;
+                    sb.Append(char.ConvertFromUtf32(codePoint));
+                    continue;
+                }
+
+                sb.Append(next);
+                i++;
                 continue;
             }
             if (c == quote) { i++; break; }
@@ -2054,6 +2119,9 @@ public class ComputedStyle
         }
         return sb.ToString();
     }
+
+    private static bool IsCssHexDigit(char c) =>
+        c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
 
     /// <summary>
     /// quotes: pairs of quoted strings (\"«\" \"»\" …).  none / an odd
@@ -2182,16 +2250,16 @@ public class ComputedStyle
             case "font-family": FontFamily = new List<string>(parent.FontFamily); break;
             case "font-size": FontSize = parent.FontSize; OwnFontSize = true; break;
             case "font-weight": FontWeight = parent.FontWeight; OwnFontWeight = true; break;
-            case "font-style": FontStyle = parent.FontStyle; break;
-            case "font-variant": FontVariant = parent.FontVariant; break;
+            case "font-style": FontStyle = parent.FontStyle; OwnFontStyle = true; break;
+            case "font-variant": FontVariant = parent.FontVariant; OwnFontVariant = true; break;
             case "font-size-adjust": FontSizeAdjust = parent.FontSizeAdjust; break;
             case "font-stretch": FontStretch = parent.FontStretch; break;
             case "font":
                 FontFamily = new List<string>(parent.FontFamily);
                 FontSize = parent.FontSize; OwnFontSize = true;
                 FontWeight = parent.FontWeight; OwnFontWeight = true;
-                FontStyle = parent.FontStyle;
-                FontVariant = parent.FontVariant;
+                FontStyle = parent.FontStyle; OwnFontStyle = true;
+                FontVariant = parent.FontVariant; OwnFontVariant = true;
                 break;
 
             // === TEXT ===
@@ -2210,7 +2278,7 @@ public class ComputedStyle
                 break;
             case "letter-spacing": LetterSpacing = parent.LetterSpacing; break;
             case "word-spacing": WordSpacing = parent.WordSpacing; break;
-            case "text-transform": TextTransform = parent.TextTransform; break;
+            case "text-transform": TextTransform = parent.TextTransform; OwnTextTransform = true; break;
             case "white-space": WhiteSpace = parent.WhiteSpace; break;
             case "vertical-align":
                 VerticalAlign = parent.VerticalAlign;

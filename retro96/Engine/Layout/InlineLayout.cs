@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using Retro96.Drawing;
-using System.Linq;
 using Retro96.Engine.Css;
 using Retro96.Engine.Dom;
 
@@ -39,9 +39,6 @@ public class FloatContext
     {
         _floats.Add(floatBox);
 
-        // FIX: band extent now includes the bottom margin — text must wrap
-        // around (and clear) the float's MARGIN box, not its border box,
-        // or content rides up into the float's hspace/vspace margin.
         float top = floatBox.Y;
         float bottom = OuterBottom(floatBox);
 
@@ -51,25 +48,27 @@ public class FloatContext
                        + floatBox.Width + floatBox.PaddingRight + floatBox.BorderRight
                        + floatBox.MarginRight;
             UpdateBands(top, bottom, edge, isLeft: true);
-            LayoutTrace.Log($"AddFloat LEFT  tag={floatBox.Element?.TagName} " +
-                $"X={floatBox.X:F1} Y={floatBox.Y:F1} W={floatBox.Width:F1} " +
-                $"top={top:F1} bottom={bottom:F1} rightEdgeOfFloat={edge:F1} " +
-                $"(_floats.Count now {_floats.Count})");
+            if (LayoutTrace.Enabled)
+                LayoutTrace.Log($"AddFloat LEFT  tag={floatBox.Element?.TagName} " +
+                    $"X={floatBox.X:F1} Y={floatBox.Y:F1} W={floatBox.Width:F1} " +
+                    $"top={top:F1} bottom={bottom:F1} rightEdgeOfFloat={edge:F1} " +
+                    $"(_floats.Count now {_floats.Count})");
         }
         else
         {
             float edge = floatBox.X - floatBox.MarginLeft;
             UpdateBands(top, bottom, edge, isLeft: false);
-            LayoutTrace.Log($"AddFloat RIGHT tag={floatBox.Element?.TagName} " +
-                $"X={floatBox.X:F1} Y={floatBox.Y:F1} W={floatBox.Width:F1} " +
-                $"top={top:F1} bottom={bottom:F1} leftEdgeOfFloat={edge:F1} " +
-                $"(_floats.Count now {_floats.Count})");
+            if (LayoutTrace.Enabled)
+                LayoutTrace.Log($"AddFloat RIGHT tag={floatBox.Element?.TagName} " +
+                    $"X={floatBox.X:F1} Y={floatBox.Y:F1} W={floatBox.Width:F1} " +
+                    $"top={top:F1} bottom={bottom:F1} leftEdgeOfFloat={edge:F1} " +
+                    $"(_floats.Count now {_floats.Count})");
         }
     }
 
     private void UpdateBands(float top, float bottom, float edge, bool isLeft)
     {
-        if (bottom <= top) return;   // FIX: degenerate float — no band to constrain
+        if (bottom <= top) return;
         EnsureBandAt(top);
         EnsureBandAt(bottom);
 
@@ -109,9 +108,6 @@ public class FloatContext
         RebuildBands();
     }
 
-    // FIX: includes MarginBottom — clearance and band extent both cover the
-    // full margin box (was border box only; <br clear> stopped short of a
-    // vspace'd float and text overlapped its margin).
     private static float OuterBottom(LayoutBox f) =>
         f.Y + f.BorderTop + f.PaddingTop + f.Height + f.PaddingBottom + f.BorderBottom
           + f.MarginBottom;
@@ -152,7 +148,8 @@ public class FloatContext
                 edge = Math.Max(edge, f.X + f.BorderLeft + f.PaddingLeft
                     + f.Width + f.PaddingRight + f.BorderRight + f.MarginRight);
         }
-        LayoutTrace.Log($"  GetLeftEdge(y={y:F1}) => {edge:F1}");
+        if (LayoutTrace.Enabled)
+            LayoutTrace.Log($"  GetLeftEdge(y={y:F1}) => {edge:F1}");
         return edge;
     }
 
@@ -177,9 +174,6 @@ public class FloatContext
             yield return OuterBottom(_floats[i]);
     }
 
-    /// <summary>DEBUG-ONLY: dumps every registered float's raw geometry, in
-    /// registration order, so a Y/edge query can be checked against what was
-    /// actually stored (not what AddFloat's inputs looked like at add-time).</summary>
     public string DebugDumpFloats()
     {
         var sb = new System.Text.StringBuilder();
@@ -197,13 +191,6 @@ public class FloatContext
             yield return OuterBottom(f);
     }
 
-    /// <summary>
-    /// Returns the first bottom edge below <paramref name="fromY">fromY</paramref>
-    /// of a float that is currently covering that Y band. A float wider than
-    /// its containing block can make the available inline width exactly zero;
-    /// in that case the next line box must begin after the float instead of
-    /// being painted to its right/inside its overflow area.
-    /// </summary>
     public float GetNextBlockingFloatBottom(float fromY)
     {
         float next = float.MaxValue;
@@ -236,9 +223,8 @@ public class FloatContext
 }
 
 /// <summary>
-/// The inline formatting context: fragments + line boxes using the shared SkiaSharp font metrics.
-/// measurement, baseline alignment, HTML ALIGN= vertical modes, and text
-/// reflow around floats.
+/// The inline formatting context: fragments + line boxes using the shared SkiaSharp font metrics,
+/// baseline alignment, HTML 4.01 ALIGN vertical modes, CSS2 vertical-align, bidi, and float reflow.
 /// </summary>
 public static class InlineLayout
 {
@@ -276,9 +262,6 @@ public static class InlineLayout
     static InlineLayout()
     {
         _measureG = Graphics.CreateMeasurementContext();
-        // ClearType did not exist in the 1996 target. Use grayscale
-        // antialiasing so measurement and drawing match the era-oriented
-        // renderer without introducing sub-pixel colour fringes.
         _measureG.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
     }
 
@@ -323,9 +306,11 @@ public static class InlineLayout
         else
         {
             width = 0f;
+            Span<char> singleChar = stackalloc char[1];
             for (int i = 0; i < text.Length; i++)
             {
-                width += _measureG.MeasureString(text[i].ToString(), font, int.MaxValue, _sf).Width;
+                singleChar[0] = text[i];
+                width += _measureG.MeasureString(new string(singleChar), font, int.MaxValue, _sf).Width;
                 if (i + 1 < text.Length) width += style.LetterSpacing;
                 if (char.IsWhiteSpace(text[i])) width += style.WordSpacing;
             }
@@ -349,7 +334,6 @@ public static class InlineLayout
         var family = style.FontFamily is { Count: > 0 } ? style.FontFamily : DefaultFontFamily;
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        var smallFont = _fontCache!.Resolve(family, smallSize, (int)style.FontWeight, italic, oblique);
 
         float width = 0f;
         int i = 0;
@@ -367,8 +351,8 @@ public static class InlineLayout
             string run = text[start..i];
             string draw = lower ? run.ToUpperInvariant() : run;
             var runFont = lower
-                ? _fontCache!.ResolveForText(family, smallSize, (int)style.FontWeight,
-                    italic, oblique, draw)
+                ? _fontCache!.ResolveForCss(family, smallSize, (int)style.FontWeight,
+                    italic, oblique, style.FontSizeAdjust, style.FontStretch, draw)
                 : fullFont;
             width += _measureG.MeasureString(draw, runFont, int.MaxValue, _sf).Width;
         }
@@ -384,7 +368,8 @@ public static class InlineLayout
         float size = style.FontSize > 0f ? style.FontSize : 16f;
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        return _fontCache!.Resolve(family, size, (int)style.FontWeight, italic, oblique);
+        return _fontCache!.ResolveForCss(family, size, (int)style.FontWeight,
+            italic, oblique, style.FontSizeAdjust, style.FontStretch);
     }
 
     private static Font ResolveRunFont(ComputedStyle style, string text)
@@ -393,8 +378,8 @@ public static class InlineLayout
         float size = style.FontSize > 0f ? style.FontSize : 16f;
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        return _fontCache!.ResolveForText(family, size, (int)style.FontWeight,
-            italic, oblique, text);
+        return _fontCache!.ResolveForCss(family, size, (int)style.FontWeight,
+            italic, oblique, style.FontSizeAdjust, style.FontStretch, text);
     }
 
     private static void ApplyBdoOverrides(List<LayoutBox> source)
@@ -444,13 +429,8 @@ public static class InlineLayout
     }
 
     /// <summary>
-    /// Shared auto-size math for form controls, used BOTH when the layout
-    /// tree is built (so TableLayout's column pass sees the real width and
-    /// an input never sizes its column at the 150px default only to be
-    /// label-resized wider at line time — the "input comes out of the
-    /// table" bug) and when the line measures the box.
-    /// Explicit WIDTH/HEIGHT attributes are respected by the caller.
-    /// Returns false when no font cache is available (box defaults stand).
+    /// Shared auto-size math for HTML 4.01 form controls, used BOTH when the
+    /// layout tree is built and when the line measures the box.
     /// </summary>
     public static bool ControlNaturalSize(DomElement el, ComputedStyle? style,
                                           out float width, out float height)
@@ -469,9 +449,9 @@ public static class InlineLayout
                 {
                     string type = el.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant();
                     if (type == "hidden")
-                        return false;          // no natural size — occupies nothing
+                        return false;
                     if (type == "image")
-                        return false;          // FIX: SRC-driven, no label/natural size — used to return true with width 0
+                        return false;
                     if (type is "submit" or "reset" or "button")
                     {
                         string label = type switch
@@ -484,7 +464,8 @@ public static class InlineLayout
                     }
                     else if (type is "text" or "password")
                     {
-                        int size = el.GetAttrInt("size", 0);
+                        // HTML 4.01 §17.4: default size for text/password inputs is 20 chars.
+                        int size = el.GetAttrInt("size", 20);
                         if (size > 0)
                             width = MeasureTextWidth(new string('0', size), style) + 12f;
                     }
@@ -496,9 +477,6 @@ public static class InlineLayout
                             : 0f;
                         float buttonWidth = Math.Max(92f,
                             MeasureTextWidth("Choose File", style) + 24f);
-                        // Keep a little more room for the browser-visible file
-                        // name. The native Choose File button is fixed, so the
-                        // extra width belongs to the filename display area.
                         float labelWidth = Math.Max(132f,
                             MeasureTextWidth("No file chosen", style) + 14f);
                         width = Math.Max(
@@ -515,22 +493,21 @@ public static class InlineLayout
 
             case "button":
                 {
-                    float contentWidth = MeasureButtonContentWidth(el, style);
+                    // HTML 4.01 §17.5: <button> supports rich inline content (text + images).
+                    float contentWidth = MeasureButtonContentWidth(el, style, out float contentHeight);
                     if (contentWidth <= 0f)
                     {
                         string label = el.GetAttr("value") ?? "Button";
                         contentWidth = MeasureTextWidth(label, style);
                     }
                     width = Math.Max(60f, contentWidth + 24f);
+                    if (contentHeight > 0f)
+                        height = Math.Max(height, contentHeight + 10f);
                     return true;
                 }
 
             case "select":
                 {
-                    // OPTGROUP-aware row model: group header labels are part
-                    // of the control's visible content and options inside a
-                    // group are indented — the natural width must reserve
-                    // room for both (Task 9).
                     float longest = 40f;
                     foreach (var row in SelectRowModel.Build(el))
                     {
@@ -550,9 +527,12 @@ public static class InlineLayout
 
             case "textarea":
                 {
-                    int cols = el.GetAttrInt("cols", 0);
+                    int cols = el.GetAttrInt("cols", 20);
                     if (cols > 0)
-                        width = cols * 8f;
+                    {
+                        float charAdvance = MeasureTextWidth("0", style);
+                        width = cols * (charAdvance > 0f ? charAdvance : 8f) + 12f;
+                    }
                     int rows = Math.Max(1, el.GetAttrInt("rows", 4));
                     height = (float)Math.Ceiling(font.GetHeight(_measureG)) * rows + 4f;
                     return true;
@@ -562,10 +542,13 @@ public static class InlineLayout
         return false;
     }
 
-    private static float MeasureButtonContentWidth(DomElement button, ComputedStyle fallbackStyle)
+    private static float MeasureButtonContentWidth(
+        DomElement button, ComputedStyle fallbackStyle, out float maxInnerHeight)
     {
         float width = 0f;
+        float maxH = 0f;
         bool previousWasSpace = true;
+
         void Visit(DomNode node, ComputedStyle inheritedStyle)
         {
             if (node is DomText textNode)
@@ -591,26 +574,47 @@ public static class InlineLayout
                 if (normalized.Length > 0)
                 {
                     string text = Render.GlyphSubstitution.MapGlyphs(normalized.ToString());
-                    width += ResolveRunFont(inheritedStyle).SkFont.MeasureText(text);
+                    var font = ResolveRunFont(inheritedStyle);
+                    width += font.SkFont.MeasureText(text);
+                    maxH = Math.Max(maxH, font.GetHeight(_measureG));
                 }
                 return;
             }
 
             if (node is DomElement element)
+            {
                 inheritedStyle = element.Style ?? inheritedStyle;
+                if (element.TagName == "img")
+                {
+                    float imgW = element.Style?.Width ?? 0f;
+                    if (imgW <= 0f && float.TryParse(element.GetAttr("width"),
+                        NumberStyles.Float, CultureInfo.InvariantCulture, out float attrW))
+                        imgW = attrW;
+                    float imgH = element.Style?.Height ?? 0f;
+                    if (imgH <= 0f && float.TryParse(element.GetAttr("height"),
+                        NumberStyles.Float, CultureInfo.InvariantCulture, out float attrH))
+                        imgH = attrH;
+                    width += Math.Max(0f, imgW);
+                    maxH = Math.Max(maxH, Math.Max(0f, imgH));
+                    previousWasSpace = false;
+                    return;
+                }
+            }
+
             foreach (var child in node.Children)
                 Visit(child, inheritedStyle);
         }
 
         Visit(button, button.Style ?? fallbackStyle);
+        maxInnerHeight = maxH;
         return width;
     }
 
-    private enum VAlignMode { Baseline, Top, Middle, Bottom }
+    private enum VAlignMode { Baseline, Top, Middle, Bottom, TextTop, TextBottom }
 
     private readonly record struct MeasuredItem(
         LayoutBox Box, float W, float H, float Asc, float ContentHeight, float LeadingTop, VAlignMode VA,
-        bool Atomic, float MarginL, float MarginR);
+        bool Atomic, float MarginL, float MarginR, bool IsHardLineBreak = false, bool IsBreakOpportunity = false);
 
     private static VAlignMode GetVAlignMode(LayoutBox box)
     {
@@ -621,9 +625,11 @@ public static class InlineLayout
                 return VAlignMode.Baseline;
             return style.VerticalAlign switch
             {
-                VerticalAlign.Top or VerticalAlign.TextTop => VAlignMode.Top,
+                VerticalAlign.Top => VAlignMode.Top,
+                VerticalAlign.TextTop => VAlignMode.TextTop,
                 VerticalAlign.Middle => VAlignMode.Middle,
-                VerticalAlign.Bottom or VerticalAlign.TextBottom => VAlignMode.Bottom,
+                VerticalAlign.Bottom => VAlignMode.Bottom,
+                VerticalAlign.TextBottom => VAlignMode.TextBottom,
                 _ => VAlignMode.Baseline
             };
         }
@@ -632,13 +638,13 @@ public static class InlineLayout
         return align switch
         {
             "top" => VAlignMode.Top,
-            "texttop" => VAlignMode.Top,
+            "texttop" => VAlignMode.TextTop,
             "middle" => VAlignMode.Middle,
             "center" => VAlignMode.Middle,
             "absmiddle" => VAlignMode.Middle,
             "absbottom" => VAlignMode.Bottom,
             "baseline" => VAlignMode.Baseline,
-            "bottom" => VAlignMode.Baseline,   // HTML 3.2 bottom = on the baseline
+            "bottom" => VAlignMode.Baseline,
             _ => VAlignMode.Baseline
         };
     }
@@ -658,21 +664,102 @@ public static class InlineLayout
         if (inlineChildren == null || inlineChildren.Count == 0)
             return 0f;
 
-        LayoutTrace.Log($"InlineLayout.Layout ENTER containerX={containerX:F1} " +
-            $"startY={startY:F1} containerWidth={containerWidth:F1} " +
-            $"hasFloats={floats?.HasFloats} itemCount={inlineChildren.Count} " +
-            $"firstItemTag={inlineChildren[0].Element?.TagName} " +
-            $"firstItemText=\"{Truncate(inlineChildren[0].TextRun)}\"");
+        if (LayoutTrace.Enabled)
+            LayoutTrace.Log($"InlineLayout.Layout ENTER containerX={containerX:F1} " +
+                $"startY={startY:F1} containerWidth={containerWidth:F1} " +
+                $"hasFloats={floats?.HasFloats} itemCount={inlineChildren.Count} " +
+                $"firstItemTag={inlineChildren[0].Element?.TagName} " +
+                $"firstItemText=\"{Truncate(inlineChildren[0].TextRun)}\"");
 
         var source = inlineChildren.ToList();
         ApplyBdoOverrides(source);
-        floats ??= new FloatContext();
+        var floatContext = floats ?? new FloatContext();
+        floats = floatContext;
 
-        // ── Fragment + measure, collapsing adjacent spaces across run
-        //    boundaries. Line-leading spaces are dropped at wrap time.
         var items = new List<MeasuredItem>(source.Count);
         var firstLetterApplied = new HashSet<DomElement>();
-        bool lastWasSpace = true;   // stream start: no leading space
+        bool lastWasSpace = true;
+
+        float currentY = startY;
+        float availW = containerWidth;
+        bool firstLine = true;
+        bool nowrap = containerStyle.WhiteSpace is WhiteSpaceValue.Nowrap
+                                                or WhiteSpaceValue.Pre;
+
+        void RecomputeAvailableWidth()
+        {
+            float rawAvail = GetAvailableWidth(containerX, currentY, containerWidth, floats);
+            if (rawAvail <= 0.01f && floats != null && floats.HasFloats)
+            {
+                float next = floats.GetNextBlockingFloatBottom(currentY);
+                if (next < float.MaxValue && next > currentY + 0.01f)
+                    currentY = next;
+                rawAvail = GetAvailableWidth(containerX, currentY, containerWidth, floats);
+            }
+
+            availW = rawAvail;
+            if (firstLine)
+                availW = Math.Max(0f, availW - ResolveTextIndent(containerStyle, containerWidth));
+        }
+
+        void PlaceInlineFloat(LayoutBox floatBox, float lineTopY)
+        {
+            MeasureBox(floatBox, out float floatWidth, out float floatHeight,
+                out _, out float floatContentHeight, out _, floatBox.StyleOverride);
+            float floatOuterWidth = floatWidth;
+            if (floatBox.StyleOverride is { } floatStyle &&
+                ReferenceEquals(floatBox.Element?.Style?.FirstLetterStyle, floatStyle))
+            {
+                ApplyFirstLetterBoxModel(floatBox, floatStyle, containerWidth,
+                    applyVerticalPadding: true);
+                floatOuterWidth += floatBox.PaddingLeft + floatBox.PaddingRight
+                    + floatBox.BorderLeft + floatBox.BorderRight;
+                floatHeight = Math.Max(floatHeight, floatContentHeight)
+                    + floatBox.PaddingTop + floatBox.PaddingBottom
+                    + floatBox.BorderTop + floatBox.BorderBottom;
+            }
+            floatBox.Width = floatWidth;
+            floatBox.Height = floatHeight;
+
+            float fitW = floatOuterWidth + floatBox.MarginLeft + floatBox.MarginRight;
+            float placeY = lineTopY + floatBox.MarginTop;
+
+            if (floatContext.HasFloats)
+            {
+                var candidates = new List<float> { placeY };
+                foreach (float bottom in floatContext.FloatBottoms())
+                    if (bottom > placeY + 0.5f)
+                        candidates.Add(bottom);
+                candidates.Sort();
+
+                bool placed = false;
+                foreach (float cand in candidates)
+                {
+                    float l = Math.Max(containerX, floatContext.GetLeftEdge(cand));
+                    float r = floatContext.GetRightEdge(cand);
+                    if (r == float.MaxValue) r = containerX + containerWidth;
+                    r = Math.Min(r, containerX + containerWidth);
+                    if (r - l >= fitW) { placeY = cand; placed = true; break; }
+                }
+                if (!placed && candidates.Count > 0)
+                    placeY = candidates[^1];
+            }
+
+            floatBox.Y = placeY;
+            float leftEdge = Math.Max(containerX, floatContext.GetLeftEdge(placeY));
+            float rightEdge = floatContext.GetRightEdge(placeY);
+            if (rightEdge == float.MaxValue)
+                rightEdge = containerX + containerWidth;
+            rightEdge = Math.Min(rightEdge, containerX + containerWidth);
+
+            floatBox.X = floatBox.FloatSide == FloatValue.Right
+                ? rightEdge - floatOuterWidth - floatBox.MarginRight
+                : leftEdge + floatBox.MarginLeft;
+            floatContext.AddFloat(floatBox);
+        }
+
+        // Fragment + measure inline boxes, deferring inline floats until line pass
+        // so mid-paragraph floats anchor at their actual line Y.
         foreach (var box in source)
         {
             if (box.StyleWidthPercent is { } widthPercent &&
@@ -690,49 +777,40 @@ public static class InlineLayout
             {
                 if (prepared.IsFloated)
                 {
-                    MeasureBox(prepared, out float floatWidth, out float floatHeight,
-                        out _, out float floatContentHeight, out _, prepared.StyleOverride);
-                    float floatOuterWidth = floatWidth;
-                    if (prepared.StyleOverride is { } floatStyle &&
-                        ReferenceEquals(prepared.Element?.Style?.FirstLetterStyle, floatStyle))
-                    {
-                        ApplyFirstLetterBoxModel(prepared, floatStyle, containerWidth,
-                            applyVerticalPadding: true);
-                        floatOuterWidth += prepared.PaddingLeft + prepared.PaddingRight
-                            + prepared.BorderLeft + prepared.BorderRight;
-                        floatHeight = Math.Max(floatHeight, floatContentHeight)
-                            + prepared.PaddingTop + prepared.PaddingBottom
-                            + prepared.BorderTop + prepared.BorderBottom;
-                    }
-                    prepared.Width = floatWidth;
-                    prepared.Height = floatHeight;
-                    prepared.Y = startY + prepared.MarginTop;
-
-                    float leftEdge = Math.Max(containerX, floats.GetLeftEdge(prepared.Y));
-                    float rightEdge = floats.GetRightEdge(prepared.Y);
-                    if (rightEdge == float.MaxValue)
-                        rightEdge = containerX + containerWidth;
-                    rightEdge = Math.Min(rightEdge, containerX + containerWidth);
-                    prepared.X = prepared.FloatSide == FloatValue.Right
-                        ? rightEdge - floatOuterWidth - prepared.MarginRight
-                        : leftEdge + prepared.MarginLeft;
-                    floats.AddFloat(prepared);
+                    items.Add(new MeasuredItem(prepared, 0f, 0f, 0f, 0f, 0f,
+                        VAlignMode.Baseline, Atomic: false, 0f, 0f));
                     continue;
                 }
 
                 foreach (var frag in FragmentTextBox(prepared))
                 {
+                    bool isNewlineMarker = frag.TextRun == "\n";
+                    if (isNewlineMarker)
+                    {
+                        MeasureBox(frag, out _, out float nlH, out float nlAsc,
+                            out float nlContentH, out float nlLeading);
+                        items.Add(new MeasuredItem(frag, 0f, nlH, nlAsc, nlContentH, nlLeading,
+                            VAlignMode.Baseline, Atomic: false, 0f, 0f, IsHardLineBreak: true));
+                        lastWasSpace = true;
+                        continue;
+                    }
+
+                    bool isWbr = frag.Element?.TagName == "wbr";
+                    if (isWbr)
+                    {
+                        items.Add(new MeasuredItem(frag, 0f, 0f, 0f, 0f, 0f,
+                            VAlignMode.Baseline, Atomic: false, 0f, 0f, IsBreakOpportunity: true));
+                        continue;
+                    }
+
                     bool isSpace = frag.TextRun == " ";
                     if (isSpace && lastWasSpace)
                     {
-                        // Collapsed duplicate space (or a space at stream
-                        // start): never rendered, but the box stays in the
-                        // tree for selection/copy — anchor it to the
-                        // container origin instead of a stale (0,0,0,0).
                         frag.X = containerX;
                         frag.Y = startY;
                         continue;
                     }
+
                     bool isFirstLetter = frag.StyleOverride is { } firstLetterStyle &&
                         ReferenceEquals(frag.Element?.Style?.FirstLetterStyle, firstLetterStyle);
                     if (isFirstLetter)
@@ -771,6 +849,8 @@ public static class InlineLayout
             for (int i = 0; i < items.Count; i++)
             {
                 var item = items[i];
+                if (item.Box.IsFloated || item.IsHardLineBreak || item.IsBreakOpportunity)
+                    continue;
                 if (item.Box.TextRun is not { Length: > 0 } text)
                     continue;
                 item.Box.TextRun = ReverseTextElements(text);
@@ -788,13 +868,11 @@ public static class InlineLayout
             items.Reverse();
         }
 
-        // Inline non-replaced elements contribute horizontal box decorations
-        // at their outer edges, not once per word fragment. Vertical
-        // padding/borders surround each line fragment without changing the
-        // line box height.
         for (int i = 0; i < items.Count; i++)
         {
             var item = items[i];
+            if (item.Box.IsFloated || item.IsHardLineBreak || item.IsBreakOpportunity)
+                continue;
             var element = item.Box.Element;
             var style = element?.Style;
             if (item.Atomic || style?.Display != DisplayValue.Inline)
@@ -839,45 +917,47 @@ public static class InlineLayout
             };
         }
 
-        float currentY = startY;
-        float availW = containerWidth;
-        bool firstLine = true;
-        bool nowrap = containerStyle.WhiteSpace is WhiteSpaceValue.Nowrap
-                                                or WhiteSpaceValue.Pre;
-
-        // If a float is wider than the current containing block, its left/right
-        // exclusion edges can leave zero inline width. Do not flush text at
-        // that Y: a line box with no usable width would otherwise be placed at
-        // the float's right edge and paint directly over/alongside the image.
-        // Instead advance to the next bottom edge of the blocking float, which
-        // matches normal float overflow behaviour without changing ordinary
-        // wrapping around floats that still leave usable width.
-        void RecomputeAvailableWidth()
-        {
-            float rawAvail = GetAvailableWidth(containerX, currentY, containerWidth, floats);
-            if (rawAvail <= 0.01f && floats != null && floats.HasFloats)
-            {
-                float next = floats.GetNextBlockingFloatBottom(currentY);
-                if (next < float.MaxValue && next > currentY + 0.01f)
-                    currentY = next;
-                rawAvail = GetAvailableWidth(containerX, currentY, containerWidth, floats);
-            }
-
-            availW = rawAvail;
-            if (firstLine)
-                availW = Math.Max(0f, availW - ResolveTextIndent(containerStyle, containerWidth));
-        }
-
         RecomputeAvailableWidth();
-        LayoutTrace.Log($"  initial availW at y={currentY:F1} => {availW:F1} " +
-            $"(containerWidth={containerWidth:F1})");
+        if (LayoutTrace.Enabled)
+            LayoutTrace.Log($"  initial availW at y={currentY:F1} => {availW:F1} " +
+                $"(containerWidth={containerWidth:F1})");
 
         var lineItems = new List<MeasuredItem>();
         float lineW = 0f;
+        int lastWbrLineIndex = -1;
+        float lineWAtLastWbr = 0f;
+
+        void ResetWbrState()
+        {
+            lastWbrLineIndex = -1;
+            lineWAtLastWbr = 0f;
+        }
 
         for (int i = 0; i < items.Count; i++)
         {
             var it = items[i];
+
+            if (it.Box.IsFloated)
+            {
+                PlaceInlineFloat(it.Box, currentY);
+                RecomputeAvailableWidth();
+                continue;
+            }
+
+            if (it.IsBreakOpportunity)
+            {
+                if (lineItems.Count > 0)
+                {
+                    lastWbrLineIndex = lineItems.Count;
+                    lineWAtLastWbr = lineW;
+                }
+                it.Box.X = containerX;
+                it.Box.Y = currentY;
+                it.Box.Width = 0f;
+                it.Box.Height = 0f;
+                continue;
+            }
+
             ComputedStyle? firstLineStyle = null;
             if (firstLine)
             {
@@ -885,17 +965,8 @@ public static class InlineLayout
                 if (firstLineStyle != null) it = Remeasure(it, firstLineStyle);
             }
 
-            // Leading spaces are dropped ONLY while the line is still empty.
-            // The old flag-based version left skipLeadingSpaces=true after a
-            // WORD-triggered wrap, so the space AFTER the first word of the
-            // new line was eaten — "the problem" wrapped as "theproblem",
-            // "case-sensitive on" as "case-sensitiveon".
             if (lineItems.Count == 0 && it.Box.TextRun == " ")
             {
-                // Leading spaces on an empty line vanish from the painted
-                // line, but they stay in the box tree for selection/copy —
-                // give them sane geometry instead of a stale (0,0,0,0)
-                // rect, the same contract wrap-dropped spaces follow.
                 it.Box.X = containerX;
                 it.Box.Y = currentY;
                 it.Box.Width = 0f;
@@ -903,7 +974,7 @@ public static class InlineLayout
                 continue;
             }
 
-            if (it.Box.Element?.TagName == "br")
+            if (it.Box.Element?.TagName == "br" || it.IsHardLineBreak)
             {
                 float brH = it.H > 0 ? it.H :
                             (lineItems.Count > 0 ? lineItems[^1].H : 16f);
@@ -911,36 +982,32 @@ public static class InlineLayout
 
                 currentY += FlushLine(lineItems, containerX, currentY, lineW,
                                       containerWidth, containerStyle, floats,
-                                      justifyLine: true, firstLine);
+                                      justifyLine: false, firstLine);
                 firstLine = false;
                 lineItems.Clear();
                 lineW = 0f;
+                ResetWbrState();
 
-                var clear = GetBrClear(it.Box.Element);
-                if (clear != ClearValue.None && floats != null && floats.HasFloats)
+                if (it.Box.Element?.TagName == "br")
                 {
-                    currentY = Math.Max(currentY, floats.GetClearY(currentY, clear));
-                    floats.ResetBandsBelow(currentY);
+                    var clear = GetBrClear(it.Box.Element);
+                    if (clear != ClearValue.None && floats != null && floats.HasFloats)
+                    {
+                        currentY = Math.Max(currentY, floats.GetClearY(currentY, clear));
+                        floats.ResetBandsBelow(currentY);
+                    }
                 }
 
                 it.Box.X = containerX;
                 it.Box.Y = currentY;
                 it.Box.Width = 0f;
                 it.Box.Height = brH;
-                // FlushLine already advances past a non-empty line.  Adding
-                // brH as well double-counted the line after controls such as
-                // <input><br><input>, leaving an extra vertical gap.
                 if (!hadLineContent)
                     currentY += brH;
                 RecomputeAvailableWidth();
                 continue;
             }
 
-            // Form controls shrink to the containing width (era behaviour:
-            // an input too wide for its cell never spills out of the table).
-            // Explicit WIDTH attributes still win — only auto-sized
-            // controls clamp.  Images are exempt (broken-as-laid-out beats
-            // silently resized art).
             if (it.Atomic && it.Box.Element is { } ctl &&
                 ctl.TagName is "input" or "select" or "textarea" or "button" &&
                 !ctl.HasAttr("width") &&
@@ -995,31 +1062,51 @@ public static class InlineLayout
             if (!nowrap && lineItems.Count > 0 && lineW + outerW > availW &&
                 !keepSearchSubmitTogether)
             {
-                LayoutTrace.Log($"  WRAP at y={currentY:F1}: lineW={lineW:F1} + outerW={outerW:F1} " +
-                    $"> availW={availW:F1} (word=\"{Truncate(it.Box.TextRun)}\")");
+                if (LayoutTrace.Enabled)
+                    LayoutTrace.Log($"  WRAP at y={currentY:F1}: lineW={lineW:F1} + outerW={outerW:F1} " +
+                        $"> availW={availW:F1} (word=\"{Truncate(it.Box.TextRun)}\")");
                 currentY += FlushLine(lineItems, containerX, currentY, lineW,
                                       containerWidth, containerStyle, floats,
                                       justifyLine: true, firstLine);
                 firstLine = false;
                 lineItems.Clear();
                 lineW = 0f;
+                ResetWbrState();
                 RecomputeAvailableWidth();
                 if (firstLineStyle != null)
                 {
                     it = Remeasure(it, null);
                     outerW = it.MarginL + it.W + it.MarginR;
                 }
-                LayoutTrace.Log($"  new availW at y={currentY:F1} => {availW:F1}");
+                if (LayoutTrace.Enabled)
+                    LayoutTrace.Log($"  new availW at y={currentY:F1} => {availW:F1}");
                 if (it.Box.TextRun == " ")
                 {
-                    // The space that caused the wrap vanishes from the line
-                    // — but keep its box geometry sane (it stays in the tree
-                    // for selection/copy) instead of a stale (0,0,0,0) rect.
                     it.Box.X = containerX;
                     it.Box.Y = currentY;
                     it.Box.Width = 0f;
                     it.Box.Height = it.H;
                     continue;
+                }
+            }
+            else if (nowrap && lastWbrLineIndex > 0 && lineW + outerW > availW)
+            {
+                // <wbr> forces a break opportunity even inside white-space: nowrap
+                var flushPart = lineItems.GetRange(0, lastWbrLineIndex);
+                var carryPart = lineItems.GetRange(lastWbrLineIndex, lineItems.Count - lastWbrLineIndex);
+                currentY += FlushLine(flushPart, containerX, currentY, lineWAtLastWbr,
+                                      containerWidth, containerStyle, floats,
+                                      justifyLine: false, firstLine);
+                firstLine = false;
+                lineItems.Clear();
+                lineW = 0f;
+                ResetWbrState();
+                RecomputeAvailableWidth();
+                foreach (var carried in carryPart)
+                {
+                    if (lineItems.Count > 0) lineW += InterItemLetterSpacing(lineItems[^1].Box, carried.Box);
+                    lineItems.Add(carried);
+                    lineW += carried.MarginL + carried.W + carried.MarginR;
                 }
             }
 
@@ -1140,22 +1227,65 @@ public static class InlineLayout
         };
     }
 
-    private static bool RunIsUnbreakable(DomElement? elem)
+    private static WhiteSpaceValue GetEffectiveWhiteSpace(DomElement? elem)
     {
         for (var node = (DomNode?)elem; node != null; node = node.Parent)
         {
-            if (node is DomElement de &&
-                de.Style?.WhiteSpace is WhiteSpaceValue.Pre or WhiteSpaceValue.Nowrap)
-                return true;
-
+            if (node is DomElement de && de.Style != null)
+                return de.Style.WhiteSpace;
         }
-        return false;
+        return WhiteSpaceValue.Normal;
     }
 
     private static List<LayoutBox> FragmentTextBox(LayoutBox box)
     {
         string text = box.TextRun ?? "";
-        if (text.IndexOf(' ') < 0 || RunIsUnbreakable(box.Element))
+        var ws = GetEffectiveWhiteSpace(box.Element);
+
+        // In CSS2 white-space: pre, literal '\n' breaks lines while spaces stay intact.
+        if (ws == WhiteSpaceValue.Pre)
+        {
+            if (text.IndexOf('\n') < 0)
+                return new List<LayoutBox> { box };
+
+            var parentPre = box.Parent;
+            int idxPre = parentPre != null ? parentPre.Children.IndexOf(box) : -1;
+            if (idxPre < 0)
+                return new List<LayoutBox> { box };
+
+            var preFrags = new List<LayoutBox>();
+            string[] lines = text.Replace("\r\n", "\n").Split('\n');
+            for (int l = 0; l < lines.Length; l++)
+            {
+                if (lines[l].Length > 0)
+                {
+                    preFrags.Add(new LayoutBox(box.Element, BoxType.Inline)
+                    {
+                        TextRun = lines[l],
+                        Parent = parentPre!,
+                        StyleOverride = box.StyleOverride
+                    });
+                }
+                if (l < lines.Length - 1)
+                {
+                    preFrags.Add(new LayoutBox(box.Element, BoxType.Inline)
+                    {
+                        TextRun = "\n",
+                        Parent = parentPre!,
+                        StyleOverride = box.StyleOverride
+                    });
+                }
+            }
+
+            if (preFrags.Count == 0)
+                return new List<LayoutBox> { box };
+
+            parentPre!.Children.RemoveAt(idxPre);
+            parentPre.Children.InsertRange(idxPre, preFrags);
+            return preFrags;
+        }
+
+        if (ws == WhiteSpaceValue.Nowrap || text.IndexOf(' ') < 0)
             return new List<LayoutBox> { box };
 
         var parent = box.Parent;
@@ -1194,8 +1324,6 @@ public static class InlineLayout
             return new List<LayoutBox> { box };
 
         parent!.Children.RemoveAt(idx);
-        // FIX: single InsertRange — the one-by-one insert loop was O(n²)
-        // on long paragraphs (each Insert shifts the tail).
         parent.Children.InsertRange(idx, frags);
 
         return frags;
@@ -1229,24 +1357,59 @@ public static class InlineLayout
     {
         if (items.Count == 0) return 0f;
 
+        // Trim trailing space width so Center / Right / Justify alignment is exact.
+        float effectiveLineW = lineW;
+        int visibleCount = items.Count;
+        while (visibleCount > 0 && items[visibleCount - 1].Box.TextRun == " ")
+        {
+            visibleCount--;
+            var trailingSpace = items[visibleCount];
+            effectiveLineW -= trailingSpace.MarginL + trailingSpace.W + trailingSpace.MarginR;
+            trailingSpace.Box.X = containerX + effectiveLineW;
+            trailingSpace.Box.Y = y;
+            trailingSpace.Box.Width = 0f;
+            trailingSpace.Box.Height = trailingSpace.H;
+        }
+        effectiveLineW = Math.Max(0f, effectiveLineW);
+
         float maxAscent = 0f, maxDescent = 0f;
         float minLeadingTop = float.MaxValue;
-        foreach (var it in items)
+        for (int idx = 0; idx < visibleCount; idx++)
         {
+            var it = items[idx];
             maxAscent = Math.Max(maxAscent, it.Asc);
             maxDescent = Math.Max(maxDescent, it.H - it.Asc);
             minLeadingTop = Math.Min(minLeadingTop, it.LeadingTop);
         }
+        if (minLeadingTop == float.MaxValue) minLeadingTop = 0f;
+
         float lineH = Math.Max(maxAscent + maxDescent, 1f);
         float unshiftedLineH = lineH;
-        foreach (var it in items)
+        for (int idx = 0; idx < visibleCount; idx++)
         {
+            var it = items[idx];
             if (it.VA != VAlignMode.Baseline) continue;
             float shift = GetBaselineShift(it, lineH);
             maxAscent = Math.Max(maxAscent, it.Asc + shift);
             maxDescent = Math.Max(maxDescent, it.H - it.Asc - shift);
         }
         lineH = Math.Max(maxAscent + maxDescent, 1f);
+
+        // Parent font metrics for CSS2 vertical-align: text-top / text-bottom
+        float parentTextTop = y + minLeadingTop;
+        float parentTextBottom = y + unshiftedLineH - minLeadingTop;
+        if (_fontCache != null)
+        {
+            var pFont = ResolveRunFont(containerStyle);
+            float pContentH = pFont.GetHeight(_measureG);
+            float cellH = pFont.FontFamily.GetLineSpacing(pFont.Style);
+            float ascentU = pFont.FontFamily.GetCellAscent(pFont.Style);
+            float pAsc = cellH > 0f ? pContentH * (ascentU / cellH) : pContentH * 0.8f;
+            float pDesc = pContentH - pAsc;
+            float baselineY = y + maxAscent;
+            parentTextTop = baselineY - pAsc;
+            parentTextBottom = baselineY + pDesc;
+        }
 
         float containerRight = containerX + containerWidth;
         float leftEdge = containerX;
@@ -1258,9 +1421,10 @@ public static class InlineLayout
             if (re != float.MaxValue)
                 rightEdge = Math.Min(rightEdge, re);
         }
-        LayoutTrace.Log($"FlushLine y={y:F1} firstLine={firstLine} containerX={containerX:F1} " +
-            $"=> leftEdge={leftEdge:F1} rightEdge={rightEdge:F1} lineW={lineW:F1} " +
-            $"firstWord=\"{Truncate(items.Count > 0 ? items[0].Box.TextRun : null)}\"");
+        if (LayoutTrace.Enabled)
+            LayoutTrace.Log($"FlushLine y={y:F1} firstLine={firstLine} containerX={containerX:F1} " +
+                $"=> leftEdge={leftEdge:F1} rightEdge={rightEdge:F1} lineW={effectiveLineW:F1} " +
+                $"firstWord=\"{Truncate(visibleCount > 0 ? items[0].Box.TextRun : null)}\"");
 
         if (firstLine) leftEdge += ResolveTextIndent(containerStyle, containerWidth);
         float x = leftEdge;
@@ -1275,26 +1439,27 @@ public static class InlineLayout
         switch (alignment)
         {
             case TextAlign.Center:
-                x += Math.Max(0f, (rightEdge - leftEdge - lineW) / 2f);
+                x += Math.Max(0f, (rightEdge - leftEdge - effectiveLineW) / 2f);
                 break;
             case TextAlign.Right:
-                x += Math.Max(0f, rightEdge - leftEdge - lineW);
+                x += Math.Max(0f, rightEdge - leftEdge - effectiveLineW);
                 break;
-            case TextAlign.Justify when justifyLine && items.Count > 1:
-                int gaps = 0;
-                for (int i = 0; i < items.Count - 1; i++)
-                    if (items[i].Box.TextRun != " " &&
-                        (items[i].W > 0.01f || items[i].H > 0.01f)) gaps++;
-                if (gaps > 0)
-                    extra = Math.Max(0f, (rightEdge - leftEdge - lineW) / gaps);
+            case TextAlign.Justify when justifyLine && visibleCount > 1:
+                int spaceGaps = 0;
+                for (int i = 0; i < visibleCount; i++)
+                    if (items[i].Box.TextRun == " ")
+                        spaceGaps++;
+                if (spaceGaps > 0)
+                    extra = Math.Max(0f, (rightEdge - leftEdge - effectiveLineW) / spaceGaps);
                 break;
         }
 
-        Retro96.DebugLog.Write($"[flushdbg] y={y:F1} textAlign={containerStyle.TextAlign} " +
-            $"leftEdge={leftEdge:F1} rightEdge={rightEdge:F1} lineW={lineW:F1} " +
-            $"computed_x={x:F1} firstWord=\"{Truncate(items.Count > 0 ? items[0].Box.TextRun : null)}\"");
+        if (Retro96.DebugLog.Enabled)
+            Retro96.DebugLog.Write($"[flushdbg] y={y:F1} textAlign={containerStyle.TextAlign} " +
+                $"leftEdge={leftEdge:F1} rightEdge={rightEdge:F1} lineW={effectiveLineW:F1} " +
+                $"computed_x={x:F1} firstWord=\"{Truncate(visibleCount > 0 ? items[0].Box.TextRun : null)}\"");
 
-        for (int i = 0; i < items.Count; i++)
+        for (int i = 0; i < visibleCount; i++)
         {
             var it = items[i];
             var box = it.Box;
@@ -1324,28 +1489,26 @@ public static class InlineLayout
                 case VAlignMode.Top:
                     contentY = y + minLeadingTop - it.LeadingTop;
                     break;
+                case VAlignMode.TextTop:
+                    contentY = parentTextTop - it.LeadingTop;
+                    break;
                 case VAlignMode.Middle:
                     contentY = y + (unshiftedLineH - it.ContentHeight) / 2f - it.LeadingTop;
                     break;
                 case VAlignMode.Bottom:
                     contentY = y + unshiftedLineH - minLeadingTop - it.ContentHeight - it.LeadingTop;
                     break;
+                case VAlignMode.TextBottom:
+                    contentY = parentTextBottom - it.ContentHeight - it.LeadingTop;
+                    break;
                 default:
                     contentY = y + maxAscent - it.Asc - GetBaselineShift(it, lineH);
                     break;
             }
 
-            // 1996 raster text: every run sits on a whole pixel row.  A
-            // fractional box.Y makes ClearTypeGridFit round each word's
-            // draw origin independently — mixed-font lines (Arial word
-            // next to a Courier word) then land a pixel apart even though
-            // the baseline math is exact.
             if (!it.Atomic)
                 contentY = MathF.Round(contentY);
-            // Atomic inline measurements and baseline ascent include the
-            // complete replaced box (border and padding included), so their
-            // computed contentY is already the border-box top. Text runs
-            // measure their content box and need the top chrome subtracted.
+
             bool isFirstLetterFragment = box.StyleOverride is { } firstLetterStyle &&
                 ReferenceEquals(box.Element?.Style?.FirstLetterStyle, firstLetterStyle);
             box.Y = it.Atomic || isFirstLetterFragment
@@ -1353,10 +1516,7 @@ public static class InlineLayout
                 : contentY - box.BorderTop - box.PaddingTop;
 
             x += it.MarginL + it.W + it.MarginR;
-            // Word-spacing only BETWEEN visible items — a zero-footprint
-            // item (hidden input) is not a word and must not eat a gap.
-            if (i < items.Count - 1 && it.Box.TextRun != " " &&
-                (it.W > 0.01f || it.H > 0.01f || it.Asc > 0.01f))
+            if (extra > 0f && it.Box.TextRun == " ")
                 x += extra;
         }
 
@@ -1404,18 +1564,12 @@ public static class InlineLayout
         out float contentHeight, out float leadingTop,
         ComputedStyle? styleOverride = null)
     {
-        // Atomic inline boxes (images, form controls, inline-blocks, frames)
-        // and Netscape <spacer type=horizontal>.  SPACER is an empty element,
-        // so a plain Inline box would otherwise fall through to the empty/text
-        // path and measure as 0px even though GenerateBoxes recorded its width.
         if (box.Element?.TagName == "spacer" ||
             box.BoxType is BoxType.Replaced or BoxType.InlineBlock or BoxType.Frame
             || box.ReplacedImage != null)
         {
             var el = box.Element;
 
-            // HIDDEN inputs take no space at all — no chrome, no
-            // line-height contribution, no phantom word gap.
             if (el != null && el.TagName == "input" &&
                 el.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant() == "hidden")
             {
@@ -1427,10 +1581,6 @@ public static class InlineLayout
             float cw = box.Width > 0 ? box.Width : (box.ReplacedImage?.Width ?? 0);
             float ch = box.Height > 0 ? box.Height : (box.ReplacedImage?.Height ?? 0);
 
-            // ── Label-driven auto-sizing, WRITTEN BACK TO THE BOX.
-            //    Explicit WIDTH/HEIGHT attributes still win.
-            //    Shared with GenerateBoxes so the table column pass and the
-            //    line pass can never disagree about a control's size.
             if (el != null && ControlNaturalSize(el, el.Style, out float nw, out float nh))
             {
                 if (nw > 0f && !el.HasAttr("width") && !box.ShrinkToFitCell)
@@ -1443,20 +1593,28 @@ public static class InlineLayout
             contentHeight = height;
             leadingTop = 0f;
 
-            // Baseline placement.  Images sit bottom-on-baseline (the
-            // standard inline convention).  FORM CONTROLS straddle it —
-            // roughly 2/3 above, 1/3 below — the way the period browsers
-            // drew their bevelled fields.
             bool isFormControl = el != null &&
                 el.TagName is "input" or "select" or "button" or "textarea";
             ascent = isFormControl ? height * 0.68f : height;
             return;
         }
 
-        // Text run — measured with the same hint and format the renderer
-        // draws with, spaces glued to its word.
         if (!string.IsNullOrEmpty(box.TextRun))
         {
+            if (box.TextRun == "\n")
+            {
+                var nlStyle = styleOverride ?? box.StyleOverride ?? box.Element?.Style;
+                float nlSize = nlStyle?.FontSize > 0f ? nlStyle.FontSize : 16f;
+                width = 0f;
+                contentHeight = _fontCache != null && nlStyle != null
+                    ? ResolveRunFont(nlStyle).GetHeight(_measureG)
+                    : nlSize * 1.2f;
+                height = (float)Math.Ceiling(contentHeight);
+                ascent = height * 0.8f;
+                leadingTop = 0f;
+                return;
+            }
+
             var style = styleOverride ?? box.StyleOverride ?? box.Element?.Style;
             if (_fontCache != null && style != null)
             {
@@ -1473,10 +1631,6 @@ public static class InlineLayout
                 };
                 leadingTop = (height - contentHeight) / 2f;
 
-
-                // FIX: guard the em-unit ratio — GetLineSpacing can return 0
-                // for broken/abstract font families → NaN ascent → every
-                // box on the line lands at NaN Y.
                 float cellH = font.FontFamily.GetLineSpacing(font.Style);
                 float ascentU = font.FontFamily.GetCellAscent(font.Style);
                 float naturalAscent = cellH > 0f
@@ -1501,7 +1655,6 @@ public static class InlineLayout
             return;
         }
 
-        // Empty / unknown (<br>, <wbr>)
         width = 0f; height = 0f; ascent = 0f;
         contentHeight = 0f; leadingTop = 0f;
     }
@@ -1518,20 +1671,22 @@ public static class InlineLayout
              ReferenceEquals(box.Parent?.Element, element)))
             return ownFirstLineStyle;
 
-        // Inline descendants (notably links) keep their own element style,
-        // while their text boxes are parented by the containing block's box.
-        // Apply the block's first-line weight to that inherited inline style
-        // without replacing link-specific color, decoration, or other styles.
         for (var parent = box.Parent; parent != null; parent = parent.Parent)
         {
             if (parent.Element?.Style?.FirstLineStyle is not { } parentFirstLineStyle)
                 continue;
 
-            if (elementStyle.OwnFontWeight)
-                return null;
-
             var inlineFirstLineStyle = elementStyle.Clone();
-            inlineFirstLineStyle.FontWeight = parentFirstLineStyle.FontWeight;
+            if (!elementStyle.OwnFontWeight)
+                inlineFirstLineStyle.FontWeight = parentFirstLineStyle.FontWeight;
+            if (!elementStyle.OwnFontStyle)
+                inlineFirstLineStyle.FontStyle = parentFirstLineStyle.FontStyle;
+            if (!elementStyle.OwnFontVariant)
+                inlineFirstLineStyle.FontVariant = parentFirstLineStyle.FontVariant;
+            if (!elementStyle.OwnTextTransform)
+                inlineFirstLineStyle.TextTransform = parentFirstLineStyle.TextTransform;
+            if (!elementStyle.OwnColor)
+                inlineFirstLineStyle.Color = parentFirstLineStyle.Color;
             return inlineFirstLineStyle;
         }
 
@@ -1643,16 +1798,17 @@ public static class InlineLayout
             var category = GetUnicodeCategory(text, index);
             if (IsFirstLetterPunctuation(category))
             {
+                // CSS2 §5.12.2: include punctuation preceding AND immediately following the first letter.
                 index += length;
                 continue;
             }
 
-            if (hasLetter || category is not (System.Globalization.UnicodeCategory.UppercaseLetter or
-                System.Globalization.UnicodeCategory.LowercaseLetter or
-                System.Globalization.UnicodeCategory.TitlecaseLetter or
-                System.Globalization.UnicodeCategory.ModifierLetter or
-                System.Globalization.UnicodeCategory.OtherLetter or
-                System.Globalization.UnicodeCategory.DecimalDigitNumber))
+            if (hasLetter || category is not (UnicodeCategory.UppercaseLetter or
+                UnicodeCategory.LowercaseLetter or
+                UnicodeCategory.TitlecaseLetter or
+                UnicodeCategory.ModifierLetter or
+                UnicodeCategory.OtherLetter or
+                UnicodeCategory.DecimalDigitNumber))
                 break;
 
             hasLetter = true;
@@ -1680,12 +1836,10 @@ public static class InlineLayout
         return length;
     }
 
-    private static System.Globalization.UnicodeCategory GetUnicodeCategory(
-        string text, int index) =>
+    private static UnicodeCategory GetUnicodeCategory(string text, int index) =>
         CharUnicodeInfo.GetUnicodeCategory(text, index);
 
-    private static bool IsFirstLetterPunctuation(
-        System.Globalization.UnicodeCategory category) =>
+    private static bool IsFirstLetterPunctuation(UnicodeCategory category) =>
         category is UnicodeCategory.ConnectorPunctuation or
             UnicodeCategory.DashPunctuation or
             UnicodeCategory.OpenPunctuation or
@@ -1744,21 +1898,10 @@ public static class InlineLayout
     }
 }
 
-/// <summary>
-/// One renderable row of a SELECT control: either an option row or a
-/// non-selectable OPTGROUP header row (HTML 4.01, Task 9).  Shared by the
-/// renderer's listbox painting, the control's natural-size measurement and —
-/// via the shell — listbox click hit-testing, so all three agree on the row
-/// geometry: header rows carry the LABEL attribute (or the group's direct
-/// text content) with no indent, options inside a group indent by
-/// <see cref="GroupIndent"/> pixels.
-/// </summary>
 public sealed record SelectRow(DomElement? Option, string Label, float Indent, bool IsGroupHeader);
 
 public static class SelectRowModel
 {
-    /// <summary>Indentation of options inside an OPTGROUP (period-plausible
-    /// 12px gutter).</summary>
     public const float GroupIndent = 12f;
 
     public static int FindSelectableRow(IReadOnlyList<SelectRow> rows, int start, int direction)
@@ -1773,12 +1916,6 @@ public static class SelectRowModel
         return -1;
     }
 
-    /// <summary>
-    /// Builds the row list from the select's DIRECT children: optgroups
-    /// contribute a header row plus indented option rows, loose options
-    /// contribute plain rows (the parser keeps groups flat — options are
-    /// never nested deeper than one optgroup).
-    /// </summary>
     public static List<SelectRow> Build(DomElement select)
     {
         var rows = new List<SelectRow>();
@@ -1811,10 +1948,6 @@ public static class SelectRowModel
     public static string OptionLabel(DomElement opt) =>
         (opt.GetAttr("label") ?? opt.InnerText ?? "").Trim();
 
-    /// <summary>
-    /// The optgroup's own text: its DIRECT text children only (an option's
-    /// text belongs to the option rows).
-    /// </summary>
     private static string GroupTextContent(DomElement group)
     {
         var sb = new System.Text.StringBuilder();
@@ -1825,24 +1958,12 @@ public static class SelectRowModel
     }
 }
 
-/// <summary>
-/// TEMP DEBUG TRACE — instrumentation for the TB-08 float wrap-around
-/// investigation (table align=left text overlapping instead of wrapping).
-/// Off by default; set RETRO96_TRACE_FLOATS=1 in the environment to enable.
-/// Writes to Console AND to retro96-float-trace.txt next to the exe, since
-/// console output is easy to miss when the app is launched by double-click.
-/// Safe to rip out (or leave permanently gated off) once the bug is found.
-/// </summary>
 public static class LayoutTrace
 {
     public static readonly bool Enabled =
         Retro96.DebugLog.Enabled ||
         Environment.GetEnvironmentVariable("RETRO96_TRACE_FLOATS") == "1";
 
-    // Written once, at class init, UNCONDITIONALLY (no Enabled check, no
-    // try/catch swallow) so we can tell from the file's mere existence
-    // whether this build is even the one running, and whether Enabled came
-    // out true — instead of silently producing nothing on any I/O failure.
     static LayoutTrace()
     {
         if (!Enabled) return;
@@ -1859,8 +1980,6 @@ public static class LayoutTrace
         }
         catch (Exception ex)
         {
-            // Even the marker write failed — dump to Temp instead, since
-            // BaseDirectory itself must not be writable (e.g. Program Files).
             try
             {
                 string fallback = System.IO.Path.Combine(
@@ -1868,7 +1987,7 @@ public static class LayoutTrace
                 System.IO.File.WriteAllText(fallback,
                     $"BaseDirectory write failed: {ex}{Environment.NewLine}");
             }
-            catch { /* truly nothing we can do */ }
+            catch { }
         }
     }
 
@@ -1876,12 +1995,9 @@ public static class LayoutTrace
 
     public static void Log(string message)
     {
-        // Always echo to Console/Debug even when file logging is off or
-        // failing, so a debugger or `dotnet run` console still shows output.
-        System.Diagnostics.Debug.WriteLine("[float-trace] " + message);
-
         if (!Enabled) return;
 
+        System.Diagnostics.Debug.WriteLine("[float-trace] " + message);
         Console.WriteLine("[float-trace] " + message);
 
         lock (Gate)
@@ -1894,9 +2010,6 @@ public static class LayoutTrace
             }
             catch (Exception ex)
             {
-                // Do NOT swallow this — if BaseDirectory isn't writable, fall
-                // back to Temp so the trace exists SOMEWHERE, and record the
-                // original failure once so it's diagnosable.
                 try
                 {
                     string fallback = System.IO.Path.Combine(
@@ -1906,7 +2019,7 @@ public static class LayoutTrace
                     System.IO.File.AppendAllText(fallback,
                         $"[note] primary path '{path}' failed: {ex.Message}{Environment.NewLine}");
                 }
-                catch { /* truly nothing we can do */ }
+                catch { }
             }
         }
     }

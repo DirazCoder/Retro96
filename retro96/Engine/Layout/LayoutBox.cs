@@ -1,8 +1,8 @@
+using System;
 using System.Collections.Generic;
-using System.Linq;
 using Retro96.Drawing;
-using Retro96.Engine.Dom;
 using Retro96.Engine.Css;
+using Retro96.Engine.Dom;
 
 namespace Retro96.Engine.Layout;
 
@@ -47,8 +47,10 @@ public readonly record struct OverflowScrollMetrics(
 /// </summary>
 public class LayoutBox
 {
+    public const float ScrollbarSize = 14f;
+
     public DomElement? Element { get; init; }     // null = anonymous box
-    public BoxType BoxType { get; init; }
+    public BoxType BoxType { get; set; }
     public List<LayoutBox> Children { get; } = [];
     public LayoutBox? Parent { get; set; }
 
@@ -59,6 +61,7 @@ public class LayoutBox
     public bool ShrinkToFitCell { get; set; }
     public float TableGridTopInset { get; set; }
     public float TableGridBottomInset { get; set; }
+    public bool IsRunIn { get; set; }
 
     // Spacing (px)
     public float MarginTop, MarginRight, MarginBottom, MarginLeft;
@@ -67,11 +70,30 @@ public class LayoutBox
     public float? PaddingTopPercent, PaddingRightPercent, PaddingBottomPercent, PaddingLeftPercent;
     public float BorderTop, BorderRight, BorderBottom, BorderLeft;
 
-    // CSS1 auto margins / percentage sizes — resolved during layout (see
-    // LayoutEngine.ApplyStylesToBox and LayoutBlockChildren).
+    // CSS1/CSS2 auto margins / percentage sizes — resolved during layout
     public bool MarginLeftAuto, MarginRightAuto;
     public float? StyleWidthPercent;
     public bool ListMarkerInside;
+
+    // Float & positioning state
+    public bool IsFloated { get; set; }
+    public FloatValue FloatSide { get; set; }
+    public bool IsAbsolutelyPositioned { get; set; }
+    public float ScrollOffsetX { get; set; }
+    public float ScrollOffsetY { get; set; }
+
+    // Inline content: text run or image
+    public string? TextRun { get; set; }
+    public Image? ReplacedImage { get; set; }
+
+    public ComputedStyle? EffectiveStyle => StyleOverride ?? Element?.Style;
+
+    public bool IsFixedPositioned =>
+        EffectiveStyle?.Position == PositionValue.Fixed;
+
+    public bool IsPositioned =>
+        IsAbsolutelyPositioned ||
+        (EffectiveStyle?.Position is PositionValue.Relative or PositionValue.Absolute or PositionValue.Fixed);
 
     public RectangleF ContentRect => new(
         X + BorderLeft + PaddingLeft,
@@ -95,25 +117,44 @@ public class LayoutBox
 
     public OverflowScrollMetrics GetOverflowScrollMetrics()
     {
-        const float scrollbarSize = 14f;
         const float epsilon = 0.5f;
         var viewport = PaddingRect;
-        float contentRight = Descendants()
-            .Select(child => child.BorderRect.Right)
-            .DefaultIfEmpty(viewport.Right)
-            .Max();
-        float contentBottom = Descendants()
-            .Select(child => child.BorderRect.Bottom)
-            .DefaultIfEmpty(viewport.Bottom)
-            .Max();
+        float contentRight = viewport.Right;
+        float contentBottom = viewport.Bottom;
+
+        if (Children.Count > 0)
+        {
+            var stack = new Stack<LayoutBox>();
+            for (int i = Children.Count - 1; i >= 0; i--)
+                stack.Push(Children[i]);
+
+            while (stack.Count > 0)
+            {
+                var node = stack.Pop();
+                var marginRect = node.MarginRect;
+                var borderRect = node.BorderRect;
+                contentRight = Math.Max(contentRight, Math.Max(borderRect.Right, marginRect.Right));
+                contentBottom = Math.Max(contentBottom, Math.Max(borderRect.Bottom, marginRect.Bottom));
+
+                // Do not leak clipped descendants of nested scroll/hidden containers
+                var nodeOverflow = node.EffectiveStyle?.Overflow ?? OverflowValue.Visible;
+                if (nodeOverflow != OverflowValue.Visible)
+                    continue;
+
+                var kids = node.Children;
+                for (int i = kids.Count - 1; i >= 0; i--)
+                    stack.Push(kids[i]);
+            }
+        }
 
         bool hasVerticalScrollbar = false;
         bool hasHorizontalScrollbar = false;
-        var overflow = Element?.Style?.Overflow ?? OverflowValue.Visible;
+        var overflow = EffectiveStyle?.Overflow ?? OverflowValue.Visible;
         if (overflow == OverflowValue.Scroll)
         {
+            // CSS2 §11.1.1: overflow: scroll always renders both scrollbars.
             hasVerticalScrollbar = true;
-            hasHorizontalScrollbar = contentRight > viewport.Right + epsilon;
+            hasHorizontalScrollbar = true;
         }
         else if (overflow == OverflowValue.Auto)
         {
@@ -126,9 +167,9 @@ public class LayoutBox
                      })
             {
                 bool needsVertical = contentBottom >
-                    viewport.Bottom - (state.Horizontal ? scrollbarSize : 0f) + epsilon;
+                    viewport.Bottom - (state.Horizontal ? ScrollbarSize : 0f) + epsilon;
                 bool needsHorizontal = contentRight >
-                    viewport.Right - (state.Vertical ? scrollbarSize : 0f) + epsilon;
+                    viewport.Right - (state.Vertical ? ScrollbarSize : 0f) + epsilon;
                 if (needsVertical == state.Vertical &&
                     needsHorizontal == state.Horizontal)
                 {
@@ -140,9 +181,9 @@ public class LayoutBox
         }
 
         float viewportWidth = Math.Max(0f,
-            viewport.Width - (hasVerticalScrollbar ? scrollbarSize : 0f));
+            viewport.Width - (hasVerticalScrollbar ? ScrollbarSize : 0f));
         float viewportHeight = Math.Max(0f,
-            viewport.Height - (hasHorizontalScrollbar ? scrollbarSize : 0f));
+            viewport.Height - (hasHorizontalScrollbar ? ScrollbarSize : 0f));
         float maxScrollX = Math.Max(0f,
             contentRight - viewport.Left - viewportWidth);
         float maxScrollY = Math.Max(0f,
@@ -154,10 +195,7 @@ public class LayoutBox
             maxScrollX, maxScrollY);
     }
 
-    public float ScrollableRight
-    {
-        get => ClipRightToAncestors(X + Math.Max(0f, Width));
-    }
+    public float ScrollableRight => ClipRightToAncestors(X + Math.Max(0f, Width));
 
     public float ScrollableMarginRight => ClipRightToAncestors(MarginRect.Right);
 
@@ -165,28 +203,21 @@ public class LayoutBox
     {
         for (var ancestor = Parent; ancestor != null; ancestor = ancestor.Parent)
         {
-            var style = ancestor.Element?.Style ?? ancestor.StyleOverride;
+            var style = ancestor.EffectiveStyle;
             if (style == null || style.Overflow == OverflowValue.Visible)
                 continue;
 
-            float clipRight = ancestor.X + ancestor.BorderLeft + ancestor.Width
-                + ancestor.PaddingLeft + ancestor.PaddingRight;
+            float clipRight = ancestor.PaddingRect.Right + ancestor.ScrollOffsetX;
+            if (style.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
+            {
+                var metrics = ancestor.GetOverflowScrollMetrics();
+                if (metrics.HasVerticalScrollbar)
+                    clipRight -= ScrollbarSize;
+            }
             right = Math.Min(right, clipRight);
         }
         return right;
     }
-
-    // Float state
-    public bool IsFloated { get; set; }
-    public FloatValue FloatSide { get; set; }
-
-    public bool IsAbsolutelyPositioned { get; set; }
-    public float ScrollOffsetX { get; set; }
-    public float ScrollOffsetY { get; set; }
-
-    // Inline content: text run or image
-    public string? TextRun { get; set; }
-    public Image? ReplacedImage { get; set; }
 
     public bool HitTest(float px, float py)
     {
@@ -204,9 +235,6 @@ public class LayoutBox
     /// <summary>Descendant boxes (depth-first pre-order), excluding this box.</summary>
     public IEnumerable<LayoutBox> Descendants()
     {
-        // Explicit stack: the recursive-yield version re-yielded every node
-        // through each ancestor's iterator (O(n * depth)) and was walked on
-        // every paint/caret tick.  Same pre-order, same results.
         if (Children.Count == 0) yield break;
         var stack = new Stack<LayoutBox>();
         for (int i = Children.Count - 1; i >= 0; i--)
@@ -222,22 +250,99 @@ public class LayoutBox
         }
     }
 
-    /// <summary>Find the deepest box containing the given point.</summary>
+    /// <summary>Find the deepest visible box containing the given point, respecting CSS2 stacking and overflow scroll/clip.</summary>
     public LayoutBox? BoxAtPoint(float px, float py)
     {
-        // Later siblings paint on top of earlier ones (no z-index in 1996),
-        // so test children in REVERSE document order — the topmost-painted
-        // box wins any overlap, e.g. absolutely positioned content.
-        foreach (var child in Children
-            .Select((c, i) => (Box: c, Index: i))
-            .OrderBy(p => p.Box.Element?.Style?.ZIndex ?? 0)
-            .ThenBy(p => p.Index)
-            .Reverse())
+        var style = EffectiveStyle;
+        var overflow = style?.Overflow ?? OverflowValue.Visible;
+        bool clipsChildren = overflow != OverflowValue.Visible;
+
+        bool canHitChildren = true;
+        float childPx = px;
+        float childPy = py;
+
+        if (clipsChildren)
         {
-            var found = child.Box.BoxAtPoint(px, py);
-            if (found != null)
-                return found;
+            var clipRect = PaddingRect;
+            if (overflow is OverflowValue.Scroll or OverflowValue.Auto)
+            {
+                var metrics = GetOverflowScrollMetrics();
+                float visibleRight = clipRect.Left + metrics.ViewportWidth;
+                float visibleBottom = clipRect.Top + metrics.ViewportHeight;
+                canHitChildren = px >= clipRect.Left && px <= visibleRight &&
+                                 py >= clipRect.Top && py <= visibleBottom;
+            }
+            else
+            {
+                canHitChildren = px >= clipRect.Left && px <= clipRect.Right &&
+                                 py >= clipRect.Top && py <= clipRect.Bottom;
+            }
+
+            childPx += ScrollOffsetX;
+            childPy += ScrollOffsetY;
         }
+
+        if (canHitChildren && Children.Count > 0)
+        {
+            bool hasPositionedOrZIndex = false;
+            for (int i = 0; i < Children.Count; i++)
+            {
+                var c = Children[i];
+                if (c.IsPositioned || (c.EffectiveStyle?.ZIndex ?? 0) != 0)
+                {
+                    hasPositionedOrZIndex = true;
+                    break;
+                }
+            }
+
+            if (!hasPositionedOrZIndex)
+            {
+                for (int i = Children.Count - 1; i >= 0; i--)
+                {
+                    var found = Children[i].BoxAtPoint(childPx, childPy);
+                    if (found != null)
+                        return found;
+                }
+            }
+            else
+            {
+                // CSS2 §9.9.1 stacking order (topmost to bottommost):
+                // 1. Positioned boxes with z-index > 0 (descending z-index, then reverse document order)
+                // 2. Positioned boxes with z-index == 0 / auto (reverse document order)
+                // 3. Non-positioned boxes in reverse document order
+                // 4. Positioned boxes with z-index < 0 (descending z-index, then reverse document order)
+                var ordered = new List<(LayoutBox Box, int Layer, int Z, int Index)>(Children.Count);
+                for (int i = 0; i < Children.Count; i++)
+                {
+                    var c = Children[i];
+                    bool positioned = c.IsPositioned;
+                    int z = positioned ? (c.EffectiveStyle?.ZIndex ?? 0) : 0;
+                    int layer = positioned
+                        ? (z > 0 ? 3 : z == 0 ? 2 : 0)
+                        : 1;
+                    ordered.Add((c, layer, z, i));
+                }
+
+                ordered.Sort((a, b) =>
+                {
+                    int cmp = b.Layer.CompareTo(a.Layer);
+                    if (cmp != 0) return cmp;
+                    cmp = b.Z.CompareTo(a.Z);
+                    if (cmp != 0) return cmp;
+                    return b.Index.CompareTo(a.Index);
+                });
+
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    var found = ordered[i].Box.BoxAtPoint(childPx, childPy);
+                    if (found != null)
+                        return found;
+                }
+            }
+        }
+
+        if (style?.Visibility == VisibilityValue.Hidden)
+            return null;
 
         if (HitTest(px, py))
             return this;
@@ -245,20 +350,47 @@ public class LayoutBox
         return null;
     }
 
-    /// <summary>Nearest block/table cell ancestor that establishes a containing block.</summary>
+    /// <summary>
+    /// Nearest ancestor that establishes a containing block per CSS2 §10.1:
+    /// - position: fixed    -> root viewport box
+    /// - position: absolute -> nearest positioned ancestor (or root box)
+    /// - static / relative  -> nearest block-level / table-cell / frame ancestor
+    /// </summary>
     public LayoutBox? GetContainingBlock()
     {
-        var current = Parent;
-        while (current != null)
+        if (IsFixedPositioned)
         {
-            if (current.BoxType is BoxType.Block or BoxType.Anonymous
-                                    or BoxType.InlineBlock
+            var root = this;
+            while (root.Parent != null)
+                root = root.Parent;
+            return ReferenceEquals(root, this) ? null : root;
+        }
+
+        if (IsAbsolutelyPositioned)
+        {
+            var current = Parent;
+            LayoutBox? root = null;
+            while (current != null)
+            {
+                if (current.IsPositioned)
+                    return current;
+                root = current;
+                current = current.Parent;
+            }
+            return root;
+        }
+
+        var ancestor = Parent;
+        while (ancestor != null)
+        {
+            if (ancestor.BoxType is BoxType.Block or BoxType.Anonymous
+                                    or BoxType.InlineBlock or BoxType.Frame
                                     or BoxType.Table or BoxType.TableCell
                                     or BoxType.TableCaption or BoxType.ListItem)
             {
-                return current;
+                return ancestor;
             }
-            current = current.Parent;
+            ancestor = ancestor.Parent;
         }
         return null;
     }

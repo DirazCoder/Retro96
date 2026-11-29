@@ -277,7 +277,8 @@ public class EngineRegressionTests
             "#field:focus{border:2px solid #ff0000}" +
             "#plain{width:100px;height:24px}</style></head><body>" +
             "<button id='button'>VISIBLE LABEL</button><input id='field'>" +
-            "<input id='plain'></body></html>");
+            "<input id='plain'><a id='focus-link' href='next.html'>focus link</a>" +
+            "</body></html>");
         var button = doc.ElementDescendants().First(e => e.GetAttr("id") == "button");
         var field = doc.ElementDescendants().First(e => e.GetAttr("id") == "field");
         var plainField = doc.ElementDescendants().First(e => e.GetAttr("id") == "plain");
@@ -357,6 +358,52 @@ public class EngineRegressionTests
                    defaultFocusPixel.Blue > defaultFocusPixel.Green + 40,
             "an unstyled focused input retains the native blue focus outline",
             defaultFocusPixel.ToString());
+
+        var focusLink = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "focus-link");
+        doc.FocusedElement = focusLink;
+        StyleResolver.Resolve(doc, 800);
+        root = LayoutEngine.BuildLayoutTree(doc, 800, 600);
+        var renderer = new Renderer(LayoutHarness.Fonts, images, loader);
+        using var linkFocusBitmap = renderer.Render(root, doc, LayoutHarness.Fonts,
+            images, 800, 600, 0, 0, null, true, focusedElement: focusLink);
+        var linkRect = LayoutHarness.BoxOf(root, focusLink)!.BorderRect;
+        static int CountFocusRingPixels(Bitmap bitmap, RectangleF rect)
+        {
+            int count = 0;
+            for (int y = Math.Max(0, (int)rect.Top - 5);
+                 y < Math.Min(bitmap.Height, (int)rect.Bottom + 5); y++)
+                for (int x = Math.Max(0, (int)rect.Left - 5);
+                     x < Math.Min(bitmap.Width, (int)rect.Right + 5); x++)
+                {
+                    if (x >= rect.Left && x < rect.Right &&
+                        y >= rect.Top && y < rect.Bottom)
+                        continue;
+                    var pixel = bitmap.GetPixel(x, y);
+                    if (pixel.B > 180 && pixel.B > pixel.R + 40 && pixel.B > pixel.G + 20)
+                        count++;
+                }
+            return count;
+        }
+
+        int focusRingPixels = CountFocusRingPixels(linkFocusBitmap, linkRect);
+        Check.That(focusRingPixels > 0,
+            "a keyboard-focused link receives a visible browser focus ring",
+            $"blue focus pixels={focusRingPixels}");
+
+        using var pointerFocusBitmap = renderer.Render(root, doc, LayoutHarness.Fonts,
+            images, 800, 600, 0, 0, null, true,
+            focusedElement: focusLink, showFocusOutline: false);
+        using var noFocusedElementBitmap = renderer.Render(root, doc, LayoutHarness.Fonts,
+            images, 800, 600, 0, 0, null, true);
+        int pointerFocusDifferences = 0;
+        for (int y = 0; y < pointerFocusBitmap.Height; y++)
+            for (int x = 0; x < pointerFocusBitmap.Width; x++)
+                if (pointerFocusBitmap.GetPixel(x, y) != noFocusedElementBitmap.GetPixel(x, y))
+                    pointerFocusDifferences++;
+        Check.That(pointerFocusDifferences == 0,
+            "pointer focus does not display the keyboard navigation ring",
+            $"changed pixels={pointerFocusDifferences}");
         Check.Done();
     }
 
@@ -1026,6 +1073,9 @@ public class EngineRegressionTests
             ".counter-item:before{counter-increment:test-counter;" +
             "content:'Section ' counter(test-counter,upper-roman) ': '}" +
             "q{quotes:'«' '»' '“' '”'}" +
+            ".greek-counter{counter-reset:chapter}" +
+            ".greek-counter p:before{counter-increment:chapter;" +
+            "content:counter(chapter,lower-greek) '. '}" +
             "#bottom{caption-side:bottom}" +
             "#bottom td{border:1px solid #666;padding:8px}" +
             ".test-table{display:table}.test-row{display:table-row}" +
@@ -1034,6 +1084,7 @@ public class EngineRegressionTests
             "</style></head><body>" +
             "<div class='counter-container'><p class='counter-item'>First</p>" +
             "<p class='counter-item'>Second</p></div>" +
+            "<div class='greek-counter'><p>Alpha</p><p>Beta</p></div>" +
             "<q>Outer <q>Inner</q> end</q>" +
             "<table id='bottom'><caption>Caption</caption><tr><td>Cell</td></tr></table>" +
             "<div class='test-table'><div class='test-row'><div id='generic-cell' class='test-cell'>Simulation</div></div></div>" +
@@ -1047,6 +1098,14 @@ public class EngineRegressionTests
         Check.That(firstCounter == "Section I: " && secondCounter == "Section II: ",
             "counter() is resolved and upper-roman formats the incremented value",
             $"first='{firstCounter}', second='{secondCounter}'");
+        var greekCounters = doc.ElementDescendants()
+            .Where(element => element.Parent is DomElement parent &&
+                parent.GetAttr("class") == "greek-counter").ToArray();
+        string firstGreek = greekCounters[0].Style?.GeneratedBefore?.ResolvedGeneratedContentText ?? "";
+        string secondGreek = greekCounters[1].Style?.GeneratedBefore?.ResolvedGeneratedContentText ?? "";
+        Check.That(firstGreek == "α. " && secondGreek == "β. ",
+            "counter() supports CSS lower-greek formatting",
+            $"first='{firstGreek}', second='{secondGreek}'");
 
         string allText = string.Concat(root.Descendants()
             .Where(box => box.TextRun != null)
@@ -1082,6 +1141,58 @@ public class EngineRegressionTests
         Check.That(orderedList.Style?.ListStyleType == ListStyleType.LowerGreek,
             "lower-greek parses as the authored list marker type",
             orderedList.Style?.ListStyleType.ToString() ?? "(missing)");
+        Check.Done();
+    }
+
+    [Fact]
+    public void RunInElementJoinsFollowingBlockAndFallsBackToBlock()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><head><style>.run-in{display:run-in}</style></head><body>" +
+            "<h3 class='run-in'>Heading</h3><div id='target'>body text</div>" +
+            "<h3 class='run-in' id='standalone'>Standalone</h3></body></html>");
+        var target = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "target");
+        var targetBox = LayoutHarness.BoxOf(root, target)!;
+        var headingText = targetBox.Descendants()
+            .FirstOrDefault(box => box.TextRun?.Contains("Heading") == true);
+        var standalone = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "standalone");
+        var standaloneBox = LayoutHarness.BoxOf(root, standalone);
+
+        Check.That(headingText != null && ReferenceEquals(headingText.Parent, targetBox),
+            "a run-in preceding a block is attached to that block's inline content",
+            $"parent={headingText?.Parent?.Element?.TagName}");
+        Check.That(standaloneBox?.BoxType == BoxType.Block,
+            "a run-in without a following block falls back to block layout",
+            standaloneBox?.BoxType.ToString() ?? "(missing)");
+        Check.Done();
+    }
+
+    [Fact]
+    public void FontSizeAdjustAndStretchAffectFontMetrics()
+    {
+        const float size = 20f;
+        var adjustedFont = LayoutHarness.Fonts.ResolveForCss(
+            ["Arial", "sans-serif"], size, 400, false, false, 1f, null);
+        float adjustedAspect = adjustedFont.SkFont.Metrics.XHeight / adjustedFont.Size;
+
+        var normal = new ComputedStyle
+        {
+            FontFamily = ["Arial", "sans-serif"],
+            FontSize = size
+        };
+        var condensed = normal.Clone();
+        condensed.FontStretch = "condensed";
+        float normalWidth = InlineLayout.MeasureTextWidth("Retro96", normal);
+        float condensedWidth = InlineLayout.MeasureTextWidth("Retro96", condensed);
+
+        Check.That(Math.Abs(adjustedAspect - 1f) < 0.02f,
+            "font-size-adjust preserves the requested x-height ratio",
+            adjustedAspect.ToString("0.###"));
+        Check.That(condensedWidth < normalWidth,
+            "font-stretch: condensed reduces measured text width",
+            $"normal={normalWidth:0.##}, condensed={condensedWidth:0.##}");
         Check.Done();
     }
 
@@ -2335,6 +2446,20 @@ public class EngineRegressionTests
     }
 
     [Fact]
+    public void ParsedUrlNormalizesExtraSlashesBeforeHttpHost()
+    {
+        Check.That(
+            ParsedUrl.Parse("http:///www.nowhereatall.comm").ToAbsolute() ==
+            "http://www.nowhereatall.comm/",
+            "an extra slash before an HTTP host is normalized instead of throwing");
+        Check.That(
+            ParsedUrl.Parse("https:////example.test/path").ToAbsolute() ==
+            "https://example.test/path",
+            "multiple extra slashes before an HTTPS host are normalized");
+        Check.Done();
+    }
+
+    [Fact]
     public void DownscaledImagesUseMipmapFiltering()
     {
         using var source = new Bitmap(64, 64);
@@ -3545,6 +3670,51 @@ public class EngineRegressionTests
     }
 
     [Fact]
+    public void FontColorsInsideLinksOverrideDefaultLinkColorOnlyWhenNestedInLink()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><body style='margin:0'>" +
+            "<a href='/nested'><font color='#008000'>Green linked text</font></a><br>" +
+            "<font color='#008000'><a href='/outer'>Default link color</a></font>" +
+            "</body></html>");
+        using var images = new ImageCache { CookieStore = new CookieStore() };
+        using var loader = new ResourceLoader(new CookieStore());
+        using var bitmap = LayoutHarness.Render(doc, root, images, loader);
+
+        static int CountPixels(Bitmap bitmap, LayoutBox box, Func<Color, bool> predicate)
+        {
+            int count = 0;
+            var rect = box.ContentRect;
+            for (int y = Math.Max(0, (int)rect.Top);
+                 y < Math.Min(bitmap.Height, (int)Math.Ceiling(rect.Bottom)); y++)
+                for (int x = Math.Max(0, (int)rect.Left);
+                     x < Math.Min(bitmap.Width, (int)Math.Ceiling(rect.Right)); x++)
+                    if (predicate(bitmap.GetPixel(x, y)))
+                        count++;
+            return count;
+        }
+
+        var greenTextBoxes = root.Descendants()
+            .Where(box => box.TextRun?.Contains("Green", StringComparison.Ordinal) == true)
+            .ToArray();
+        var outerFontLinkTextBoxes = root.Descendants()
+            .Where(box => box.TextRun?.Contains("Default", StringComparison.Ordinal) == true)
+            .ToArray();
+
+        int greenPixels = greenTextBoxes.Sum(box => CountPixels(bitmap, box,
+            color => color.G > color.R * 1.3f && color.G > color.B * 1.3f));
+        int bluePixels = outerFontLinkTextBoxes.Sum(box => CountPixels(bitmap, box,
+            color => color.B > color.R * 1.3f && color.B > color.G * 1.3f));
+        Check.That(greenPixels > 0,
+            "a nested font color overrides the default link color",
+            $"green pixels={greenPixels}");
+        Check.That(bluePixels > 0,
+            "a font color outside a link does not override the link color",
+            $"blue pixels={bluePixels}");
+        Check.Done();
+    }
+
+    [Fact]
     public void ButtonNaturalWidthIncludesMonospaceChildren()
     {
         var (doc, root) = LayoutHarness.Parse(
@@ -3776,6 +3946,142 @@ public class EngineRegressionTests
             $"wordX={followingWord.X:0.#}, letterRight={letter.BorderRect.Right:0.#}");
         Check.That(resumesAtLeftBelowFloat,
             "later lines resume at the paragraph edge below the floated initial letter");
+        Check.Done();
+    }
+
+    [Fact]
+    public void FirstLetterAppliesToBlockTextButNotInlineDescendantsAndIncludesPunctuation()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><head><style>body{margin:0}p{margin:0}" +
+            "p:first-letter{color:red;padding:3px;border:2px solid blue;background:yellow}" +
+            "span:first-letter{color:green}p.spacing:first-letter{margin:8px}" +
+            "p.sup:first-letter{vertical-align:super}li:first-letter{color:purple}" +
+            "</style></head><body>" +
+            "<p id='sample'>&ldquo;Hello <span id='inline'>world</span></p>" +
+            "<p id='nbsp'>&nbsp;This letter must not receive first-letter styling.</p>" +
+            "<p class='spacing' id='spacing'>Margins apply horizontally only.</p>" +
+            "<p class='sup' id='sup'>The first letter is superscripted.</p>" +
+            "<ol><li id='list-item'>This list item receives first-letter styling.</li></ol>" +
+            "</body></html>");
+        var paragraph = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "sample");
+        var inline = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "inline");
+        var nbspParagraph = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "nbsp");
+        var spacingParagraph = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "spacing");
+        var superscriptParagraph = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "sup");
+        var listItem = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "list-item");
+        var firstLetter = root.Descendants().First(box =>
+            box.Element == paragraph && box.StyleOverride != null);
+        var inlineText = root.Descendants().First(box =>
+            box.Element == inline && box.TextRun is { Length: > 0 });
+        var nbspText = root.Descendants().First(box =>
+            box.Element == nbspParagraph && box.TextRun is { Length: > 0 });
+        var spacingLetter = root.Descendants().First(box =>
+            box.Element == spacingParagraph && box.StyleOverride != null);
+        var superscriptLetter = root.Descendants().First(box =>
+            box.Element == superscriptParagraph && box.StyleOverride != null);
+        var superscriptRest = root.Descendants().First(box =>
+            box.Element == superscriptParagraph && box.TextRun == "he");
+        var listLetter = root.Descendants().First(box =>
+            box.Element == listItem && box.StyleOverride != null);
+
+        Check.That(firstLetter.TextRun == "\u201cH",
+            "the opening punctuation and first letter share the first-letter fragment",
+            $"text={firstLetter.TextRun}");
+        Check.That(firstLetter.StyleOverride == paragraph.Style!.FirstLetterStyle &&
+                   firstLetter.PaddingLeft == 3f && firstLetter.PaddingRight == 3f &&
+                   firstLetter.PaddingTop == 0f && firstLetter.BorderTop == 2f,
+            "first-letter pseudo styling and box-model values are retained by layout",
+            $"padding={firstLetter.PaddingLeft}/{firstLetter.PaddingTop}, border={firstLetter.BorderTop}");
+        Check.That(inlineText.StyleOverride == null,
+            "inline descendants do not receive their own first-letter pseudo styling",
+            $"override={inlineText.StyleOverride != null}");
+        Check.That(firstLetter.BorderRect.Height > firstLetter.Height,
+            "first-letter padding and border enlarge the border box without inflating its content height",
+            $"content={firstLetter.Height}, borderBox={firstLetter.BorderRect.Height}");
+
+        using var images = new ImageCache { CookieStore = new CookieStore() };
+        using var loader = new ResourceLoader(new CookieStore());
+        using var bitmap = LayoutHarness.Render(doc, root, images, loader);
+        var borderPixel = bitmap.GetPixel(
+            (int)(firstLetter.BorderRect.Left + 10f),
+            (int)(firstLetter.BorderRect.Top + 0.5f));
+        var paddingPixel = bitmap.GetPixel(
+            (int)(firstLetter.BorderRect.Left + firstLetter.BorderLeft + 1f),
+            (int)(firstLetter.BorderRect.Top + firstLetter.BorderTop + 10f));
+        Check.That(borderPixel.B > 180 && borderPixel.R < 100,
+            "the first-letter border is painted using its pseudo-element style",
+            $"border pixel={borderPixel}, box={firstLetter.BorderRect}, bitmap={bitmap.Width}x{bitmap.Height}");
+        Check.That(paddingPixel.R > 220 && paddingPixel.G > 180 && paddingPixel.B < 100,
+            "the first-letter background is painted through its padding area",
+            $"padding pixel={paddingPixel}, box={firstLetter.BorderRect}, bitmap={bitmap.Width}x{bitmap.Height}");
+        Check.That(nbspText.StyleOverride == null,
+            "a non-breaking space is not skipped as collapsible whitespace for :first-letter",
+            $"text={nbspText.TextRun}, override={nbspText.StyleOverride != null}");
+        Check.That(spacingLetter.MarginLeft == 8f && spacingLetter.MarginRight == 8f &&
+                   spacingLetter.MarginTop == 0f && spacingLetter.MarginBottom == 0f,
+            "non-floated first-letter margins apply horizontally only",
+            $"margins={spacingLetter.MarginLeft}/{spacingLetter.MarginTop}/" +
+            $"{spacingLetter.MarginRight}/{spacingLetter.MarginBottom}");
+        Check.That(superscriptLetter.StyleOverride?.VerticalAlign == VerticalAlign.Super &&
+                   superscriptLetter.Y < superscriptRest.Y,
+            "vertical-align on :first-letter shifts the pseudo box upward",
+            $"first={superscriptLetter.Y}, following={superscriptRest.Y}");
+        Check.That(listLetter.TextRun == "T" &&
+                   listLetter.StyleOverride == listItem.Style!.FirstLetterStyle,
+            "list-item elements participate in :first-letter styling",
+            $"text={listLetter.TextRun}, styled={listLetter.StyleOverride != null}");
+        Check.Done();
+    }
+
+    [Fact]
+    public void RichInStyleFirstLetterBorderAndBackgroundCasesRender()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><head><style><!--\nbody{margin:0}p{margin:0}" +
+            "P.firstborder:first-letter{border:20px solid red}" +
+            "P.bg2:first-letter{background:red}\n--></style></head><body>" +
+            "<p class='firstborder' id='border'>This first letter should be bordered in red.</p>" +
+            "<p class='bg2' id='background'>This should have a red background on its first letter.</p>" +
+            "</body></html>");
+        var borderParagraph = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "border");
+        var backgroundParagraph = doc.ElementDescendants()
+            .First(element => element.GetAttr("id") == "background");
+        var borderLetter = root.Descendants().First(box =>
+            box.Element == borderParagraph && box.StyleOverride != null);
+        var backgroundLetter = root.Descendants().First(box =>
+            box.Element == backgroundParagraph && box.StyleOverride != null);
+
+        Check.That(borderLetter.BorderTop == 20f &&
+                   borderLetter.StyleOverride?.BorderTopStyle == BorderStyleValue.Solid &&
+                   borderLetter.StyleOverride.BorderTopColor == Color.Red,
+            "the RichInStyle class selector computes the full red first-letter border",
+            $"width={borderLetter.BorderTop}, style={borderLetter.StyleOverride?.BorderTopStyle}, " +
+            $"color={borderLetter.StyleOverride?.BorderTopColor}");
+
+        using var images = new ImageCache { CookieStore = new CookieStore() };
+        using var loader = new ResourceLoader(new CookieStore());
+        using var bitmap = LayoutHarness.Render(doc, root, images, loader);
+        var borderPixel = bitmap.GetPixel(
+            (int)(borderLetter.BorderRect.Left + 10f),
+            (int)(borderLetter.BorderRect.Top + 0.5f));
+        var backgroundPixel = bitmap.GetPixel(
+            (int)(backgroundLetter.BorderRect.Left + backgroundLetter.BorderLeft + 1f),
+            (int)(backgroundLetter.BorderRect.Top + backgroundLetter.BorderTop + 1f));
+
+        Check.That(borderPixel.R > 180 && borderPixel.G < 100 && borderPixel.B < 100,
+            "the RichInStyle first-letter border is painted red",
+            $"pixel={borderPixel}, rect={borderLetter.BorderRect}");
+        Check.That(backgroundPixel.R > 180 && backgroundPixel.G < 100 && backgroundPixel.B < 100,
+            "the RichInStyle first-letter background is painted red",
+            $"pixel={backgroundPixel}, rect={backgroundLetter.BorderRect}");
         Check.Done();
     }
 

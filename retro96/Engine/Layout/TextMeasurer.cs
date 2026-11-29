@@ -1,13 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using Retro96.Drawing;
 using System.Text;
+using Retro96.Drawing;
 
 namespace Retro96.Engine.Layout;
 
 /// <summary>
-/// SkiaSharp font cache + word-wrap helper.  Generic CSS families
+/// SkiaSharp font cache + word-wrap helper. Generic CSS families
 /// (serif / sans-serif / monospace / cursive / fantasy) map to the shared
 /// families; every other family is tried in order and falls back to the
 /// platform default — the FACE= fallback chain behaviour of 1996 engines.
@@ -16,6 +16,8 @@ namespace Retro96.Engine.Layout;
 /// </summary>
 public class TextMeasurer : IDisposable
 {
+    private const int MaxCachedFonts = 4096;
+
     private static readonly StringFormat _sf = new(StringFormat.GenericTypographic)
     {
         FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces,
@@ -45,20 +47,15 @@ public class TextMeasurer : IDisposable
         if (_disposed)
             throw new ObjectDisposedException(nameof(TextMeasurer));
 
-        if (sizePx <= 0f) sizePx = 16f;   // Font ctor throws on non-positive size
-        // FIX: clamp the upper bound too.  A hostile `font-size: 999999px`
-        // used to throw inside the FALLBACK Font ctor — which is outside
-        // every try block — and took the whole layout pass down.
-        if (sizePx > 2048f) sizePx = 2048f;
+        if (!float.IsFinite(sizePx) || sizePx <= 0f)
+            sizePx = 16f;
+        else if (sizePx > 2048f)
+            sizePx = 2048f;
 
         var style = FontStyle.Regular;
         if (bold) style |= FontStyle.Bold;
         if (italic) style |= FontStyle.Italic;
 
-        // FIX: invariant culture.  The default float ToString is culture-
-        // sensitive ("16,5" on de-DE); if the thread culture ever changes
-        // mid-process the cache keys silently split and duplicate font resources
-        // accumulate for the same face.
         string sizeKey = sizePx.ToString("0.###", CultureInfo.InvariantCulture);
 
         if (familyList != null)
@@ -77,7 +74,7 @@ public class TextMeasurer : IDisposable
                     try
                     {
                         var font = new Font(fontFamily, sizePx, style, GraphicsUnit.Pixel);
-                        _fontCache[key] = font;
+                        CacheFont(key, font);
                         return font;
                     }
                     catch
@@ -93,8 +90,19 @@ public class TextMeasurer : IDisposable
         if (_fontCache.TryGetValue(fallbackKey, out var fb))
             return fb;
         var fallbackFont = new Font(FontFamily.GenericSerif, sizePx, style, GraphicsUnit.Pixel);
-        _fontCache[fallbackKey] = fallbackFont;
+        CacheFont(fallbackKey, fallbackFont);
         return fallbackFont;
+    }
+
+    private void CacheFont(string key, Font font)
+    {
+        if (_fontCache.Count >= MaxCachedFonts)
+        {
+            foreach (var existing in _fontCache.Values)
+                existing.Dispose();
+            _fontCache.Clear();
+        }
+        _fontCache[key] = font;
     }
 
     private FontFamily? ResolveFamily(string family)
@@ -135,8 +143,10 @@ public class TextMeasurer : IDisposable
             lower.Contains("serif") || lower.Contains("times") || lower.Contains("georgia")
                 ? FontFamily.GenericSerif : null;
 
-        if (guess == null)
-            _familyMisses.Add(name);   // don't retry an unknown name forever
+        if (guess != null)
+            _familyCache[name] = guess;
+        else
+            _familyMisses.Add(name); // don't retry an unknown name forever
         return guess;
     }
 
@@ -153,9 +163,9 @@ public class TextMeasurer : IDisposable
         font.GetHeight(_measureGfx) * lineHeightMultiplier;
 
     /// <summary>
-    /// Break text into lines that fit maxWidth.  The space between words
-    /// counts toward the line width; a single word wider than maxWidth is
-    /// broken at character level.
+    /// Break text into lines that fit maxWidth. Explicit line breaks (\n) are
+    /// preserved, the space between words counts toward line width, and a
+    /// single word wider than maxWidth is broken at character level.
     /// </summary>
     public List<string> WordWrap(string text, Font font, float maxWidth, bool noWrap = false)
     {
@@ -163,54 +173,65 @@ public class TextMeasurer : IDisposable
         if (string.IsNullOrEmpty(text))
             return lines;
 
-        if (noWrap || maxWidth <= 0)
+        string normalized = text.Replace("\r\n", "\n").Replace('\r', '\n');
+        string[] paragraphs = normalized.Split('\n');
+
+        if (noWrap || maxWidth <= 0f)
         {
-            lines.Add(text);
+            lines.AddRange(paragraphs);
             return lines;
         }
 
         float spaceW = Measure(" ", font).Width;
 
-        var current = new StringBuilder();
-        float currentW = 0f;
-
-        foreach (var word in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        foreach (string paragraph in paragraphs)
         {
-            float wordW = Measure(word, font).Width;
-
-            if (wordW > maxWidth)
+            if (paragraph.Length == 0)
             {
-                // Oversized word: break it at character level
-                if (current.Length > 0)
-                {
-                    lines.Add(current.ToString());
-                    current.Clear();
-                    currentW = 0f;
-                }
-                AppendOversizedWord(word, font, maxWidth, lines);
+                lines.Add(string.Empty);
                 continue;
             }
 
-            if (current.Length == 0)
-            {
-                current.Append(word);
-                currentW = wordW;
-            }
-            else if (currentW + spaceW + wordW <= maxWidth)
-            {
-                current.Append(' ').Append(word);
-                currentW += spaceW + wordW;
-            }
-            else
-            {
-                lines.Add(current.ToString());
-                current.Clear().Append(word);
-                currentW = wordW;
-            }
-        }
+            var current = new StringBuilder();
+            float currentW = 0f;
 
-        if (current.Length > 0)
-            lines.Add(current.ToString());
+            foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                float wordW = Measure(word, font).Width;
+
+                if (wordW > maxWidth)
+                {
+                    if (current.Length > 0)
+                    {
+                        lines.Add(current.ToString());
+                        current.Clear();
+                        currentW = 0f;
+                    }
+                    AppendOversizedWord(word, font, maxWidth, lines);
+                    continue;
+                }
+
+                if (current.Length == 0)
+                {
+                    current.Append(word);
+                    currentW = wordW;
+                }
+                else if (currentW + spaceW + wordW <= maxWidth)
+                {
+                    current.Append(' ').Append(word);
+                    currentW += spaceW + wordW;
+                }
+                else
+                {
+                    lines.Add(current.ToString());
+                    current.Clear().Append(word);
+                    currentW = wordW;
+                }
+            }
+
+            if (current.Length > 0)
+                lines.Add(current.ToString());
+        }
 
         return lines;
     }
@@ -219,9 +240,11 @@ public class TextMeasurer : IDisposable
     {
         var part = new StringBuilder();
         float w = 0f;
+        Span<char> singleChar = stackalloc char[1];
         foreach (var ch in word)
         {
-            float cw = Measure(ch.ToString(), font).Width;
+            singleChar[0] = ch;
+            float cw = Measure(new string(singleChar), font).Width;
             if (w + cw > maxWidth && part.Length > 0)
             {
                 lines.Add(part.ToString());

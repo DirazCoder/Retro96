@@ -676,6 +676,28 @@ public class CssParserTests
     }
 
     [Fact]
+    public void StylesheetIgnoresPseudoElementsThatAreNotAtTheEndOfASelector()
+    {
+        var doc = ParseAndResolve(
+            "<p class='tv'>The first letter should stay black.</p>" +
+            "<p class='both'>The first line should stay black.</p>" +
+            "<p class='hello'>This valid selector should remain red.</p>",
+            "p.hello, p:first-letter.tv, p.hello { color: red; } " +
+            "p.both:first-line:first-letter { color: red; }");
+        var paragraphs = doc.AllTags("p").ToDictionary(
+            element => element.GetAttr("class")!, element => element);
+
+        Check.That(paragraphs["tv"].Style!.FirstLetterStyle == null,
+            "a pseudo-element followed by a class is ignored");
+        Check.That(paragraphs["both"].Style!.FirstLineStyle == null &&
+                   paragraphs["both"].Style.FirstLetterStyle == null,
+            "a selector containing chained pseudo-elements is ignored");
+        Check.That(paragraphs["hello"].Style!.Color == Color.Red,
+            "valid selectors in the same selector list remain active");
+        Check.Done();
+    }
+
+    [Fact]
     public void ActiveLinkRuleChangesComputedColorWhenStateIsResolved()
     {
         var doc = ParseAndResolve(
@@ -755,13 +777,15 @@ public class CssParserTests
     public void QuotesParseIntoPairs()
     {
         var doc = ParseAndResolve(
-            "<p id='q'></p><p id='odd'></p><p id='none'></p>",
+            "<p id='q'></p><p id='odd'></p><p id='none'></p><p id='escaped'></p>",
             "#q { quotes: '<' '>' '(' ')' } " +
             "#odd { quotes: 'x' 'y' 'z' } " +
-            "#none { quotes: none }");
+            "#none { quotes: none } " +
+            "#escaped { quotes: '\\00AB' '\\00BB' }");
         var q = StyleById(doc, "q");
         var odd = StyleById(doc, "odd");
         var none = StyleById(doc, "none");
+        var escaped = StyleById(doc, "escaped");
 
         Check.That(q.Quotes != null && q.Quotes.Count == 2 &&
                    q.Quotes[0] == new QuotePair("<", ">") &&
@@ -769,6 +793,9 @@ public class CssParserTests
             "quotes parses consecutive string pairs");
         Check.That(odd.Quotes == null, "an odd number of quote strings is ignored");
         Check.That(none.Quotes == null, "quotes: none keeps the default");
+        Check.That(escaped.Quotes?.Count == 1 &&
+                   escaped.Quotes[0] == new QuotePair("«", "»"),
+            "hex escapes in quoted CSS strings decode to Unicode");
         Check.Done();
     }
 
@@ -1316,15 +1343,20 @@ public class CssParserTests
         var doc = ParseAndResolve(
             "<div id='a' style='font-size-adjust: 0.58; font-stretch: condensed; " +
             "font-variant: small-caps'></div>" +
-            "<div id='b' style='font-size-adjust: none; font-stretch: frob'></div>");
+            "<div id='b' style='font-size-adjust: none; font-stretch: frob'></div>" +
+            "<div id='parent' style='font-stretch: condensed'>" +
+            "<span id='wider' style='font-stretch: wider'></span></div>");
         var a = StyleById(doc, "a");
         var b = StyleById(doc, "b");
+        var wider = StyleById(doc, "wider");
 
         Check.That(Math.Abs(a.FontSizeAdjust!.Value - 0.58f) < 0.001f, "font-size-adjust number");
         Check.That(a.FontStretch == "condensed", "font-stretch keyword");
         Check.That(a.FontVariant == FontVariantValue.SmallCaps, "font-variant: small-caps still parses");
         Check.That(b.FontSizeAdjust == null, "font-size-adjust: none");
         Check.That(b.FontStretch == null, "unknown font-stretch values are ignored");
+        Check.That(wider.FontStretch == "semi-condensed",
+            "font-stretch: wider resolves relative to the inherited stretch");
         Check.Done();
     }
 
