@@ -11,6 +11,7 @@ namespace Retro96;
 /// </summary>
 internal static class SandboxContext
 {
+    private static readonly object _stateLock = new();
     private static UserSettings? _settingsOverride;
     private static string? _pipeName;
     private static SandboxBrokerClient? _broker;
@@ -43,7 +44,7 @@ internal static class SandboxContext
         IsWorker && WorkerTrustMode == TrustMode.Low;
 
     public static UserSettings InitialSettings =>
-        _settingsOverride?.Clone() ?? UserSettings.Load();
+        Volatile.Read(ref _settingsOverride)?.Clone() ?? UserSettings.Load();
 
     public static void InitializeWorker(
         string pipeName,
@@ -53,30 +54,48 @@ internal static class SandboxContext
     {
         if (string.IsNullOrWhiteSpace(pipeName))
             throw new ArgumentException("Worker pipe name is required.", nameof(pipeName));
+        if (!Enum.IsDefined(trustMode))
+            throw new ArgumentOutOfRangeException(nameof(trustMode));
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(broker);
 
-        // Publish the worker flag last (volatile write = release fence) so any
-        // reader that observes IsWorker == true also observes every other
-        // field of the worker context.
-        Volatile.Write(ref _pipeName, pipeName);
-        Volatile.Write(ref _workerTrustMode, (int)trustMode);
-        _settingsOverride = settings.Clone();
-        Volatile.Write(ref _broker, broker);
-        Volatile.Write(ref _isWorker, 1);
+        SandboxBrokerClient? previousBroker;
+        UserSettings clonedSettings = settings.Clone();
 
-        BrowserRuntime.Apply(settings);
+        lock (_stateLock)
+        {
+            previousBroker = Interlocked.Exchange(ref _broker, broker);
+
+            // Publish the worker flag last (volatile write = release fence) so any
+            // reader that observes IsWorker == true also observes every other
+            // field of the worker context.
+            Volatile.Write(ref _pipeName, pipeName);
+            Volatile.Write(ref _workerTrustMode, (int)trustMode);
+            Volatile.Write(ref _settingsOverride, clonedSettings);
+            Volatile.Write(ref _isWorker, 1);
+        }
+
+        if (previousBroker != null && !ReferenceEquals(previousBroker, broker))
+        {
+            try { previousBroker.Dispose(); } catch { }
+        }
+
+        BrowserRuntime.Apply(clonedSettings);
     }
 
-    public static async Task<bool> SaveSettingsThroughBrokerAsync(UserSettings settings)
+    public static async Task<bool> SaveSettingsThroughBrokerAsync(
+        UserSettings settings,
+        CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+
         SandboxBrokerClient? broker = Broker;
         if (!IsWorker || broker is null)
             return false;
 
         try
         {
-            return await broker.SaveSettingsAsync(settings).ConfigureAwait(false);
+            return await broker.SaveSettingsAsync(settings, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -86,16 +105,19 @@ internal static class SandboxContext
 
     public static bool TrySaveSettingsSynchronously(UserSettings settings)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+
         SandboxBrokerClient? broker = Broker;
         if (!IsWorker || broker is null)
             return false;
 
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             // Blocking is safe here: every await inside the broker client uses
             // ConfigureAwait(false), so completing this call never needs to
             // re-enter the calling thread's synchronization context.
-            return broker.SaveSettingsAsync(settings).GetAwaiter().GetResult();
+            return broker.SaveSettingsAsync(settings, cts.Token).GetAwaiter().GetResult();
         }
         catch
         {
@@ -105,15 +127,19 @@ internal static class SandboxContext
 
     public static void Reset()
     {
-        // Unpublish first so no new caller starts using the broker while it is
-        // being torn down.
-        Volatile.Write(ref _isWorker, 0);
-        Volatile.Write(ref _workerTrustMode, (int)TrustMode.High);
+        SandboxBrokerClient? broker;
+        lock (_stateLock)
+        {
+            // Unpublish first so no new caller starts using the broker while it is
+            // being torn down.
+            Volatile.Write(ref _isWorker, 0);
+            Volatile.Write(ref _workerTrustMode, (int)TrustMode.High);
 
-        SandboxBrokerClient? broker = Interlocked.Exchange(ref _broker, null);
+            broker = Interlocked.Exchange(ref _broker, null);
+            Volatile.Write(ref _pipeName, null);
+            Volatile.Write(ref _settingsOverride, null);
+        }
+
         try { broker?.Dispose(); } catch { }
-
-        Volatile.Write(ref _pipeName, null);
-        _settingsOverride = null;
     }
 }

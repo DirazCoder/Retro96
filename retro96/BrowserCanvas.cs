@@ -47,31 +47,31 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         // Marquee events (checklist §11: onstart / onbounce / onfinish) fire
         // from the renderer's animation state machine through the page's
-        // script interpreter. The hook is static (Renderer has no canvas
-        // reference); events marshal to the UI thread to avoid interpreter
-        // races with the paint path.
+        // script interpreter. Queue them so handlers cannot mutate layout
+        // while a Skia paint pass is traversing the display tree.
         Renderer.MarqueeEventHook = (element, eventName) =>
         {
             try
             {
                 var canvas = _activeCanvas;
-                var interp = canvas?._jsInterpreter;
-                if (canvas == null || interp == null) return;
-                if (canvas.InvokeRequired)
+                if (canvas == null || canvas.IsDisposed || !canvas.IsHandleCreated)
+                    return;
+                canvas.BeginInvoke(new Action(() =>
                 {
-                    canvas.BeginInvoke(new Action(() =>
-                    {
-                        try { interp.FireEvent(element, eventName); }
-                        catch { }
-                    }));
-                }
-                else
-                {
+                    if (canvas.IsDisposed || canvas._jsInterpreter is not { } interp ||
+                        !ReferenceEquals(element.OwnerDocument(), canvas._document))
+                        return;
                     try { interp.FireEvent(element, eventName); }
-                    catch { }
-                }
+                    catch (Exception ex)
+                    {
+                        Retro96.DebugLog.WriteException("BrowserCanvas.MarqueeEvent", ex);
+                    }
+                }));
             }
-            catch { /* marquee events are best-effort */ }
+            catch (Exception ex)
+            {
+                Retro96.DebugLog.WriteException("BrowserCanvas.MarqueeEventQueue", ex);
+            }
         };
     }
     private ImageCache? _imageCache;
@@ -295,6 +295,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _findCaseSensitive;
     private bool _findWrap = true;
     private readonly List<FindMatch> _findMatches = new();
+    private const int MaxFindAdvanceCacheEntries = 16_384;
+    private const int MaxFindAdvanceCacheBoxes = 4_096;
+    private readonly Dictionary<LayoutBox, FindAdvanceCache> _findAdvanceCache = new();
+    private int _findAdvanceCacheEntryCount;
     private int _findIndex = -1;
 
     // Layout zoom (buttons/menu/plugins) changes the CSS viewport and reflows
@@ -444,6 +448,33 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         int Length,
         DomElement? SourceElement = null,
         IReadOnlyList<FindMatchSegment>? Segments = null);
+
+    private sealed class FindAdvanceCache
+    {
+        public FindAdvanceCache(
+            string text,
+            ComputedStyle style,
+            Font font,
+            float letterSpacing,
+            float wordSpacing,
+            TextTransform textTransform)
+        {
+            Text = text;
+            Style = style;
+            Font = font;
+            LetterSpacing = letterSpacing;
+            WordSpacing = wordSpacing;
+            TextTransform = textTransform;
+        }
+
+        public string Text { get; }
+        public ComputedStyle Style { get; }
+        public Font Font { get; }
+        public float LetterSpacing { get; }
+        public float WordSpacing { get; }
+        public TextTransform TextTransform { get; }
+        public Dictionary<int, float> PrefixAdvances { get; } = new();
+    }
 
     public sealed class FrameView
     {
@@ -2712,7 +2743,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void PaintAnimatedImages(SKCanvas canvas, Renderer renderer,
                                      IEnumerable<LayoutBox> boxes,
-                                     DomDocument document, GRContext? gpuContext,
+                                     DomDocument document, FontCache fonts,
+                                     GRContext? gpuContext,
                                      RectangleF viewport)
     {
         foreach (var box in boxes)
@@ -2722,7 +2754,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 continue;
             try
             {
-                renderer.RenderAnimatedImageToCanvas(canvas, box, document, _imageCache!, gpuContext);
+                renderer.RenderAnimatedImageToCanvas(
+                    canvas, box, document, _imageCache!, fonts, gpuContext);
             }
             catch (Exception ex)
             {
@@ -2797,7 +2830,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 var picture = GetRootDisplayList(currentGpuContext);
                 if (picture != null)
                 {
-                    if (!DrawRasterizedDisplayList(canvas, picture, currentGpuContext,
+                    // Gesture scale is transient; keep vector playback instead
+                    // of rebuilding a full-page raster at every zoom step.
+                    if (IsGestureZoomActive ||
+                        !DrawRasterizedDisplayList(canvas, picture, currentGpuContext,
                             _rootDisplayListSize.Width, _rootDisplayListSize.Height,
                             zoom, ref _rootRasterizedDisplayList))
                         canvas.DrawPicture(picture);
@@ -2834,7 +2870,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     _rootAnimatedImages.Count > 0)
                 {
                     PaintAnimatedImages(canvas, animationRendererForPaint, _rootAnimatedImages,
-                        _document!, currentGpuContext, rootContentViewport);
+                        _document!, _fontCache!, currentGpuContext, rootContentViewport);
                 }
             }
             finally
@@ -2945,7 +2981,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (picture != null)
                 {
                     _frameRasterizedDisplayLists.TryGetValue(view, out var rasterized);
-                    if (_frameDisplayListSizes.TryGetValue(view, out var pictureSize) &&
+                    if (!IsGestureZoomActive &&
+                        _frameDisplayListSizes.TryGetValue(view, out var pictureSize) &&
                         DrawRasterizedDisplayList(canvas, picture, gpuContext,
                             pictureSize.Width, pictureSize.Height, EffectiveZoom,
                             ref rasterized))
@@ -2989,7 +3026,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     animatedImages.Count > 0)
                 {
                     PaintAnimatedImages(canvas, animationRenderer, animatedImages,
-                        view.Document, gpuContext, frameContentViewport);
+                        view.Document, _fontCache!, gpuContext, frameContentViewport);
                 }
             }
             finally
@@ -4009,6 +4046,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // separate active color: every match is the same yellow box + border.
         using var matchBrush = new SolidBrush(Color.FromArgb(96, 255, 235, 59));
         using var matchPen = new Pen(Color.FromArgb(190, 160, 100, 0), 1f);
+        float zoom = Math.Max(0.25f, EffectiveZoom);
+        var viewportSize = GetViewportSize();
+        var viewportRect = new RectangleF(0f, 0f,
+            viewportSize.Width / zoom, viewportSize.Height / zoom);
+        var frameScreenRects = new Dictionary<FrameView, RectangleF?>();
 
         for (int i = 0; i < _findMatches.Count; i++)
         {
@@ -4022,40 +4064,60 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 if (segment.Length <= 0) continue;
 
-                int state = -1;
                 float offsetX;
                 float offsetY;
+                RectangleF? frameRect = null;
 
                 if (segment.Frame == null)
                 {
                     offsetX = -paintScrollX;
                     offsetY = -paintScrollY;
                 }
-                else if (TryGetFrameScreenRect(segment.Frame, out var frameRect))
-                {
-                    offsetX = frameRect.X - segment.Frame.Scroll.X;
-                    offsetY = frameRect.Y - segment.Frame.Scroll.Y;
-                    state = g.Save();
-                    g.SetClip(frameRect, CombineMode.Intersect);
-                }
                 else
                 {
-                    continue;
-                }
+                    if (!frameScreenRects.TryGetValue(segment.Frame, out frameRect))
+                    {
+                        frameRect = TryGetFrameScreenRect(segment.Frame, out var resolvedRect)
+                            ? resolvedRect
+                            : null;
+                        frameScreenRects[segment.Frame] = frameRect;
+                    }
+                    if (frameRect is not { } resolvedFrameRect)
+                        continue;
 
-                var segmentMatch = new FindMatch(
-                    segment.Frame, segment.Box, segment.Start, segment.Length,
-                    segment.SourceElement);
+                    offsetX = resolvedFrameRect.X - segment.Frame.Scroll.X;
+                    offsetY = resolvedFrameRect.Y - segment.Frame.Scroll.Y;
+                }
 
                 LayoutBox? segmentRoot = segment.Frame?.RootBox ?? _rootBox;
                 float animatedX = 0f;
                 if (segmentRoot != null &&
                     !TryGetSelectionAnimationOffset(segment.Box, segmentRoot, out animatedX))
-                {
-                    if (state >= 0) g.Restore(state);
                     continue;
-                }
                 float segmentOffsetX = offsetX + animatedX;
+
+                var screenRect = segment.Box.ContentRect;
+                screenRect.Offset(segmentOffsetX, offsetY);
+                var visibleRect = IntersectRect(screenRect, viewportRect);
+                if (visibleRect.Width <= 0.01f || visibleRect.Height <= 0.01f)
+                    continue;
+                if (frameRect is { } clipRect)
+                {
+                    visibleRect = IntersectRect(visibleRect, clipRect);
+                    if (visibleRect.Width <= 0.01f || visibleRect.Height <= 0.01f)
+                        continue;
+                }
+
+                int state = -1;
+                if (frameRect is { } frameClip)
+                {
+                    state = g.Save();
+                    g.SetClip(frameClip, CombineMode.Intersect);
+                }
+
+                var segmentMatch = new FindMatch(
+                    segment.Frame, segment.Box, segment.Start, segment.Length,
+                    segment.SourceElement);
 
                 if (segment.SourceElement != null &&
                     IsSearchableControlElement(segment.SourceElement))
@@ -4080,9 +4142,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
                 else
                 {
+                    var advanceCache = GetFindAdvanceCache(segment.Box);
                     foreach (var span in SelectionVisualSpans(
                                  g, segment.Box, segment.Start,
-                                 segment.Start + segment.Length))
+                                 segment.Start + segment.Length, advanceCache))
                     {
                         if (span.Width <= 0.01f || span.Height <= 0.01f) continue;
                         var drawRect = new RectangleF(
@@ -9566,13 +9629,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private float SelectionAdvance(Graphics g, Font font, string text, ComputedStyle style)
     {
         if (string.IsNullOrEmpty(text)) return 0f;
-        float width = g.MeasureString(text, font, int.MaxValue, NewSelectionFormat()).Width;
+        using var format = NewSelectionFormat();
+        float width = g.MeasureString(text, font, int.MaxValue, format).Width;
         if (Math.Abs(style.LetterSpacing) > 0.001f || Math.Abs(style.WordSpacing) > 0.001f)
         {
             width = 0f;
             for (int i = 0; i < text.Length; i++)
             {
-                width += g.MeasureString(text[i].ToString(), font, int.MaxValue, NewSelectionFormat()).Width;
+                width += g.MeasureString(text[i].ToString(), font, int.MaxValue, format).Width;
                 if (i + 1 < text.Length) width += style.LetterSpacing;
                 if (char.IsWhiteSpace(text[i])) width += style.WordSpacing;
             }
@@ -9601,7 +9665,71 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return false;
     }
 
-    private IEnumerable<RectangleF> SelectionVisualSpans(Graphics g, LayoutBox box, int start, int end)
+    private FindAdvanceCache? GetFindAdvanceCache(LayoutBox box)
+    {
+        string text = box.TextRun ?? string.Empty;
+        var style = box.StyleOverride ?? box.Element?.Style;
+        if (text.Length == 0 || style == null || _fontCache == null)
+            return null;
+
+        bool italic = style.FontStyle == FontStyleValue.Italic;
+        bool oblique = style.FontStyle == FontStyleValue.Oblique;
+        var font = _fontCache.ResolveForCss(style.FontFamily, style.FontSize,
+            (int)style.FontWeight, italic, oblique,
+            style.FontSizeAdjust, style.FontStretch);
+
+        if (_findAdvanceCache.TryGetValue(box, out var cached))
+        {
+            if (ReferenceEquals(cached.Text, text) &&
+                ReferenceEquals(cached.Style, style) &&
+                ReferenceEquals(cached.Font, font) &&
+                cached.LetterSpacing == style.LetterSpacing &&
+                cached.WordSpacing == style.WordSpacing &&
+                cached.TextTransform == style.TextTransform)
+                return cached;
+
+            _findAdvanceCache.Remove(box);
+            _findAdvanceCacheEntryCount -= cached.PrefixAdvances.Count;
+        }
+
+        if (TransformSelectionText(text, style.TextTransform).Length != text.Length)
+            return null;
+        if (_findAdvanceCache.Count >= MaxFindAdvanceCacheBoxes)
+            return null;
+
+        var advanceCache = new FindAdvanceCache(
+            text, style, font, style.LetterSpacing, style.WordSpacing,
+            style.TextTransform);
+        _findAdvanceCache[box] = advanceCache;
+        return advanceCache;
+    }
+
+    private float GetSelectionAdvance(
+        Graphics g, Font font, string visualText, int index, ComputedStyle style,
+        FindAdvanceCache? advanceCache)
+    {
+        if (advanceCache != null &&
+            advanceCache.PrefixAdvances.TryGetValue(index, out float cachedAdvance))
+            return cachedAdvance;
+
+        float advance = SelectionAdvance(g, font, visualText[..index], style);
+        if (advanceCache != null &&
+            _findAdvanceCacheEntryCount < MaxFindAdvanceCacheEntries)
+        {
+            advanceCache.PrefixAdvances[index] = advance;
+            _findAdvanceCacheEntryCount++;
+        }
+        return advance;
+    }
+
+    private void ClearFindAdvanceCache()
+    {
+        _findAdvanceCache.Clear();
+        _findAdvanceCacheEntryCount = 0;
+    }
+
+    private IEnumerable<RectangleF> SelectionVisualSpans(
+        Graphics g, LayoutBox box, int start, int end, FindAdvanceCache? advanceCache = null)
     {
         string text = box.TextRun ?? string.Empty;
         if (text.Length == 0 || box.Width <= 0.01f || box.Height <= 0.01f) yield break;
@@ -9620,8 +9748,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         bool italic = style.FontStyle == FontStyleValue.Italic;
         bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        var font = _fontCache.Resolve(style.FontFamily, style.FontSize,
-            (int)style.FontWeight, italic, oblique);
+        var font = _fontCache.ResolveForCss(style.FontFamily, style.FontSize,
+            (int)style.FontWeight, italic, oblique,
+            style.FontSizeAdjust, style.FontStretch);
         float lineHeight = Math.Max(1f, Math.Min(box.Height > 0 ? box.Height : font.GetHeight(g), font.GetHeight(g)));
         float baseX = box.ContentRect.X;
         float y = box.ContentRect.Y;
@@ -9648,8 +9777,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // selection, including the selected whitespace between words. Splitting
         // each word into its own rectangle leaves visible holes in the highlight
         // and does not match normal browser selection rendering.
-        float x1 = baseX + SelectionAdvance(g, font, visualText[..visualStart], style);
-        float x2 = baseX + SelectionAdvance(g, font, visualText[..visualEnd], style);
+        float prefixStart = GetSelectionAdvance(
+            g, font, visualText, visualStart, style, advanceCache);
+        float prefixEnd = GetSelectionAdvance(
+            g, font, visualText, visualEnd, style, advanceCache);
+        float x1 = baseX + prefixStart;
+        float x2 = baseX + prefixEnd;
         float left = Math.Max(x1, content.Left);
         float right = Math.Min(x2, content.Right);
         float height = Math.Max(0f, Math.Min(lineHeight, content.Bottom - y));
@@ -12689,7 +12822,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Gesture zoom is a temporary presentation transform, not a committed
         // zoom change. Do not raise ZoomChanged here: consumers of that event
         // (including zoom controls) must never observe or persist a gesture value.
-        RequestRerender();
+        // The layout and display list are unchanged; repaint with the existing
+        // cached page instead of rebuilding it for every wheel/pinch step.
+        Invalidate();
     }
 
     private void PaintFrameExport(SKCanvas canvas, Renderer renderer, LayoutBox frameBox,
@@ -12872,6 +13007,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool changed = _findText.Length != 0 || _findMatches.Count != 0 || _findIndex != -1;
         _findText = string.Empty;
         _findMatches.Clear();
+        ClearFindAdvanceCache();
         _findIndex = -1;
         // Find-created horizontal field viewports are temporary. Once Find is
         // closed there must be no stale offset left on an unfocused input.
@@ -12886,6 +13022,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void RefreshFindMatches(bool preserveCurrent)
     {
+        ClearFindAdvanceCache();
         if (string.IsNullOrEmpty(_findText) || _rootBox == null)
         {
             _findMatches.Clear();

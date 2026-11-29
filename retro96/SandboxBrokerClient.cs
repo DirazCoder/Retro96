@@ -3,6 +3,8 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -26,6 +28,7 @@ internal sealed class SandboxBrokerClient : IDisposable
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Task _readerLoop;
     private int _disposed;
+    private int _disconnected;
 
     private SandboxBrokerClient(NamedPipeClientStream pipe)
     {
@@ -49,17 +52,25 @@ internal sealed class SandboxBrokerClient : IDisposable
         TrustMode trustMode,
         CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(pipeName) ||
+            pipeName.IndexOfAny(new[] { '\\', '/', '\0', '\r', '\n' }) >= 0)
+        {
+            throw new ArgumentException("Invalid broker pipe name.", nameof(pipeName));
+        }
+
         StartupDiagnostics.Step("WORKER", "Creating NamedPipeClientStream for " + pipeName);
         var pipe = new NamedPipeClientStream(
             ".",
             pipeName,
             PipeDirection.InOut,
-            PipeOptions.Asynchronous);
+            PipeOptions.Asynchronous,
+            TokenImpersonationLevel.Anonymous);
 
         SandboxBrokerClient? client = null;
         try
         {
             await pipe.ConnectAsync(15_000, cancellationToken).ConfigureAwait(false);
+            VerifyPipeServerOwner(pipe);
             StartupDiagnostics.Step("WORKER", "NamedPipeClientStream.ConnectAsync succeeded.");
 
             client = new SandboxBrokerClient(pipe);
@@ -78,7 +89,7 @@ internal sealed class SandboxBrokerClient : IDisposable
             client.StartupUrl = string.IsNullOrWhiteSpace(reply.StartupUrl)
                 ? client.Settings.HomePageUrl
                 : reply.StartupUrl;
-            client.SessionId = reply.SessionId;
+            client.SessionId = reply.SessionId ?? "";
             return client;
         }
         catch (Exception ex)
@@ -92,8 +103,33 @@ internal sealed class SandboxBrokerClient : IDisposable
         }
     }
 
-    private static UserSettings DeserializeSettings(string json)
+    private static void VerifyPipeServerOwner(NamedPipeClientStream pipe)
     {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        PipeSecurity security = pipe.GetAccessControl();
+        IdentityReference? ownerRef = security.GetOwner(typeof(SecurityIdentifier));
+        if (ownerRef is not SecurityIdentifier ownerSid)
+            throw new UnauthorizedAccessException("Unable to verify named pipe server owner.");
+
+        using WindowsIdentity currentUser = WindowsIdentity.GetCurrent();
+        SecurityIdentifier? userSid = currentUser.User;
+        bool isSystem = ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+                        ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+
+        if (!isSystem && (userSid == null || !ownerSid.Equals(userSid)))
+        {
+            throw new UnauthorizedAccessException(
+                $"Broker pipe owner SID ({ownerSid.Value}) does not match current user or SYSTEM.");
+        }
+    }
+
+    private static UserSettings DeserializeSettings(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+            return new UserSettings();
+
         try
         {
             var settings = JsonSerializer.Deserialize<UserSettings>(json, SandboxProtocol.JsonOptions);
@@ -114,6 +150,19 @@ internal sealed class SandboxBrokerClient : IDisposable
         int maxBytes,
         CancellationToken cancellationToken)
     {
+        if (string.IsNullOrWhiteSpace(method))
+            throw new ArgumentException("HTTP method is required.", nameof(method));
+        if (string.IsNullOrWhiteSpace(url))
+            throw new ArgumentException("URL is required.", nameof(url));
+        if (body is { Length: > SandboxProtocol.MaxFetchBodyBytes })
+            throw new ArgumentException(
+                $"Request body exceeds maximum allowed size of {SandboxProtocol.MaxFetchBodyBytes} bytes.",
+                nameof(body));
+
+        int clampedMaxBytes = maxBytes <= 0
+            ? SandboxProtocol.MaxFetchBodyBytes
+            : Math.Min(maxBytes, SandboxProtocol.MaxFetchBodyBytes);
+
         headers ??= new Dictionary<string, string>();
         string? bodyBase64 = body is { Length: > 0 } ? Convert.ToBase64String(body) : null;
         return await RequestAsync<SandboxProtocol.FetchReply>(
@@ -123,8 +172,8 @@ internal sealed class SandboxBrokerClient : IDisposable
                 url,
                 headers,
                 bodyBase64,
-                resourceType,
-                maxBytes),
+                resourceType ?? "",
+                clampedMaxBytes),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -134,9 +183,16 @@ internal sealed class SandboxBrokerClient : IDisposable
         int maxBytes,
         CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(path))
+            return null;
+
+        int clampedMaxBytes = maxBytes <= 0
+            ? SandboxProtocol.MaxFileBytes
+            : Math.Min(maxBytes, SandboxProtocol.MaxFileBytes);
+
         var reply = await RequestAsync<SandboxProtocol.FileReply>(
             "file.read",
-            new SandboxProtocol.FileReadPayload(path, resourceType, maxBytes),
+            new SandboxProtocol.FileReadPayload(path, resourceType ?? "", clampedMaxBytes),
             cancellationToken).ConfigureAwait(false);
 
         if (!reply.Success || string.IsNullOrEmpty(reply.BodyBase64))
@@ -153,9 +209,12 @@ internal sealed class SandboxBrokerClient : IDisposable
             "file.open", null, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<bool> SaveSettingsAsync(UserSettings settings,
-                                               CancellationToken cancellationToken = default)
+    public async Task<bool> SaveSettingsAsync(
+        UserSettings settings,
+        CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(settings);
+
         var json = JsonSerializer.Serialize(settings, SandboxProtocol.JsonOptions);
         var reply = await RequestAsync<SandboxProtocol.AckPayload>(
             "settings.save",
@@ -164,45 +223,52 @@ internal sealed class SandboxBrokerClient : IDisposable
         return reply.Success;
     }
 
-    public async Task<bool> SpawnWindowAsync(string url,
-                                              CancellationToken cancellationToken = default)
+    public async Task<bool> SpawnWindowAsync(
+        string url,
+        CancellationToken cancellationToken = default)
     {
         var reply = await RequestAsync<SandboxProtocol.AckPayload>(
             "window.spawn",
-            new SandboxProtocol.SpawnPayload(url),
+            new SandboxProtocol.SpawnPayload(url ?? ""),
             cancellationToken).ConfigureAwait(false);
         return reply.Success;
     }
 
-    public async Task<bool> RestartWindowAsync(string url,
-                                                CancellationToken cancellationToken = default)
+    public async Task<bool> RestartWindowAsync(
+        string url,
+        CancellationToken cancellationToken = default)
     {
         var reply = await RequestAsync<SandboxProtocol.AckPayload>(
             "window.restart",
-            new SandboxProtocol.RestartPayload(url),
+            new SandboxProtocol.RestartPayload(url ?? ""),
             cancellationToken).ConfigureAwait(false);
         return reply.Success;
     }
 
     public async Task NotifyWindowClosedAsync()
     {
-        if (Volatile.Read(ref _disposed) != 0)
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _disconnected) != 0)
             return;
 
         try
         {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             await RequestAsync<SandboxProtocol.AckPayload>(
-                "window.closed", null, CancellationToken.None).ConfigureAwait(false);
+                "window.closed", null, cts.Token).ConfigureAwait(false);
         }
         catch { }
     }
 
-    private async Task<T> RequestAsync<T>(string op, object? payload,
-                                          CancellationToken cancellationToken)
+    private async Task<T> RequestAsync<T>(
+        string op,
+        object? payload,
+        CancellationToken cancellationToken)
         where T : class
     {
         if (Volatile.Read(ref _disposed) != 0)
             throw new ObjectDisposedException(nameof(SandboxBrokerClient));
+        if (Volatile.Read(ref _disconnected) != 0)
+            throw new EndOfStreamException("Sandbox broker pipe is disconnected.");
 
         string id = Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<SandboxProtocol.Envelope>(
@@ -210,13 +276,31 @@ internal sealed class SandboxBrokerClient : IDisposable
         if (!_pending.TryAdd(id, completion))
             throw new InvalidOperationException("Sandbox IPC request ID collision.");
 
+        // Re-check after registration to close the race window with ReadLoopAsync / Dispose teardown.
+        if (Volatile.Read(ref _disposed) != 0)
+        {
+            _pending.TryRemove(id, out _);
+            throw new ObjectDisposedException(nameof(SandboxBrokerClient));
+        }
+        if (Volatile.Read(ref _disconnected) != 0)
+        {
+            _pending.TryRemove(id, out _);
+            throw new EndOfStreamException("Sandbox broker pipe is disconnected.");
+        }
+
         try
         {
             await SandboxProtocol.WriteAsync(
                 _writer, op, id, payload, _writeLock, cancellationToken).ConfigureAwait(false);
 
             using CancellationTokenRegistration registration =
-                cancellationToken.Register(() => completion.TrySetCanceled(cancellationToken));
+                cancellationToken.Register(
+                    static state =>
+                    {
+                        var (tcs, token) = ((TaskCompletionSource<SandboxProtocol.Envelope>, CancellationToken))state!;
+                        tcs.TrySetCanceled(token);
+                    },
+                    (completion, cancellationToken));
 
             SandboxProtocol.Envelope envelope = await completion.Task.ConfigureAwait(false);
             if (!string.Equals(envelope.Op, "response", StringComparison.Ordinal))
@@ -235,6 +319,7 @@ internal sealed class SandboxBrokerClient : IDisposable
 
     private async Task ReadLoopAsync()
     {
+        Exception? terminalError = null;
         try
         {
             while (!_lifetime.IsCancellationRequested)
@@ -243,9 +328,12 @@ internal sealed class SandboxBrokerClient : IDisposable
                     .ReadAsync(_lifetime.Token)
                     .ConfigureAwait(false);
                 if (envelope == null)
-                    break; // broker closed the pipe
+                {
+                    terminalError = new EndOfStreamException("Broker closed the sandbox IPC pipe.");
+                    break;
+                }
 
-                if (envelope.Op == "event")
+                if (string.Equals(envelope.Op, "event", StringComparison.Ordinal))
                     continue;
 
                 if (!string.IsNullOrEmpty(envelope.Id) &&
@@ -255,11 +343,23 @@ internal sealed class SandboxBrokerClient : IDisposable
                 }
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException)
+        {
+            terminalError = new ObjectDisposedException(nameof(SandboxBrokerClient));
+        }
         catch (Exception ex)
         {
+            terminalError = ex;
+        }
+        finally
+        {
+            Volatile.Write(ref _disconnected, 1);
+            Exception fault = terminalError ?? new EndOfStreamException("Sandbox broker reader loop terminated.");
             foreach (var pair in _pending)
-                pair.Value.TrySetException(ex);
+            {
+                if (_pending.TryRemove(pair.Key, out var tcs))
+                    tcs.TrySetException(fault);
+            }
         }
     }
 
@@ -268,15 +368,18 @@ internal sealed class SandboxBrokerClient : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        _lifetime.Cancel();
+        Volatile.Write(ref _disconnected, 1);
+        try { _lifetime.Cancel(); } catch { }
+
+        var disposedException = new ObjectDisposedException(nameof(SandboxBrokerClient));
         foreach (var pair in _pending)
-            pair.Value.TrySetException(new ObjectDisposedException(nameof(SandboxBrokerClient)));
-        _pending.Clear();
+        {
+            if (_pending.TryRemove(pair.Key, out var tcs))
+                tcs.TrySetException(disposedException);
+        }
 
         try { _reader.Dispose(); } catch { }
         try { _writer.Dispose(); } catch { }
         try { _pipe.Dispose(); } catch { }
-        try { _writeLock.Dispose(); } catch { }
-        try { _lifetime.Dispose(); } catch { }
     }
 }

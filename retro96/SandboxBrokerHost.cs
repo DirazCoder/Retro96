@@ -34,6 +34,7 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
     private readonly Control _dispatcher;
     private readonly ConcurrentDictionary<string, SandboxWorkerSession> _sessions = new();
     private readonly object _settingsLock = new();
+    private readonly SemaphoreSlim _settingsSaveLock = new(1, 1);
 
     // Template for subsequently opened windows; guarded by _settingsLock.
     private UserSettings _settings;
@@ -96,6 +97,15 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
         if (!_sessions.TryAdd(session.SessionId, session))
             throw new InvalidOperationException("Sandbox session ID collision.");
 
+        // Re-check cap after atomic TryAdd to eliminate concurrent launch TOCTOU.
+        if (_sessions.Count > MaxConcurrentSessions)
+        {
+            _sessions.TryRemove(session.SessionId, out _);
+            session.Dispose();
+            StartupDiagnostics.Step("HOST", "Worker launch refused: concurrent session cap reached.");
+            return null;
+        }
+
         try
         {
             await session.StartAsync().ConfigureAwait(false);
@@ -111,44 +121,57 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
 
     internal async Task<bool> SaveSessionSettingsAsync(SandboxWorkerSession session, UserSettings updated)
     {
-        if (updated == null) return false;
+        if (updated == null || Volatile.Read(ref _disposed) != 0)
+            return false;
 
-        var current = session.Settings;
-        var clone = updated.Clone();
-
-        // Higher enum values are weaker trust levels (High < Medium < Low).
-        bool loweringSecurity = clone.TrustMode > current.TrustMode;
-        if (loweringSecurity)
+        await _settingsSaveLock.WaitAsync().ConfigureAwait(false);
+        try
         {
-            bool allow = await RunOnUiAsync(() =>
+            var current = session.Settings;
+            var clone = updated.Clone();
+
+            // Higher enum values are weaker trust levels (High < Medium < Low).
+            bool loweringSecurity = clone.TrustMode > current.TrustMode;
+            if (loweringSecurity)
             {
-                DialogResult result = MessageBox.Show(
-                    $"This browser window requested a security change from {current.TrustMode} to {clone.TrustMode}.\r\n\r\n" +
-                    "Lowering the trust level weakens the Windows isolation policy for this window and future windows. Continue?",
-                    "Retro96 — Confirm security downgrade",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning,
-                    MessageBoxDefaultButton.Button2);
-                return result == DialogResult.Yes;
-            }).ConfigureAwait(false);
+                bool allow = await RunOnUiAsync(() =>
+                {
+                    DialogResult result = MessageBox.Show(
+                        $"This browser window requested a security change from {current.TrustMode} to {clone.TrustMode}.\r\n\r\n" +
+                        "Lowering the trust level weakens the Windows isolation policy for future windows. Continue?",
+                        "Retro96 — Confirm security downgrade",
+                        MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Warning,
+                        MessageBoxDefaultButton.Button2);
+                    return result == DialogResult.Yes;
+                }).ConfigureAwait(false);
 
-            if (!allow)
-                return false;
+                if (!allow)
+                    return false;
+            }
+
+            clone.Save();
+
+            // The saved settings become the template for subsequently opened
+            // windows. Replace the whole object rather than copying a fixed field
+            // list so every setting — including the advanced engine toggles —
+            // propagates to new windows.
+            lock (_settingsLock)
+            {
+                _settings = clone;
+            }
+
+            // Update non-security settings on the running session while keeping
+            // its active TrustMode pinned to the isolation tier it was launched with.
+            var sessionCopy = clone.Clone();
+            sessionCopy.TrustMode = session.LaunchedTrustMode;
+            session.SetSettings(sessionCopy);
+            return true;
         }
-
-        clone.Save();
-
-        // The saved settings become the template for subsequently opened
-        // windows. Replace the whole object rather than copying a fixed field
-        // list so every setting — including the advanced engine toggles —
-        // propagates to new windows.
-        lock (_settingsLock)
+        finally
         {
-            _settings = clone;
+            _settingsSaveLock.Release();
         }
-
-        session.SetSettings(clone);
-        return true;
     }
 
     internal async Task<bool> SpawnWindowAsync(SandboxWorkerSession parent, string url)
@@ -161,9 +184,9 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
             UserSettings settings;
             lock (_settingsLock) settings = _settings.Clone();
 
-            await StartWorkerAsync(settings, string.IsNullOrWhiteSpace(url) ? "about:blank" : url)
+            var spawned = await StartWorkerAsync(settings, string.IsNullOrWhiteSpace(url) ? "about:blank" : url)
                 .ConfigureAwait(false);
-            return true;
+            return spawned != null;
         }
         catch
         {
@@ -178,9 +201,18 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
             UserSettings settings;
             lock (_settingsLock) settings = _settings.Clone();
 
+            // Remove oldSession temporarily from the count check if we are at the cap,
+            // and dispose it once the replacement window has started successfully.
             var replacement = await StartWorkerAsync(settings, string.IsNullOrWhiteSpace(url) ? "about:blank" : url)
                 .ConfigureAwait(false);
-            return replacement != null;
+            if (replacement == null)
+                return false;
+
+            _ = Task.Run(() =>
+            {
+                try { oldSession.Dispose(); } catch { }
+            });
+            return true;
         }
         catch
         {
@@ -195,7 +227,7 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
     internal void SessionClosed(SandboxWorkerSession session)
     {
         _sessions.TryRemove(session.SessionId, out _);
-        if (_sessions.IsEmpty)
+        if (_sessions.IsEmpty && Volatile.Read(ref _disposed) == 0)
             RunOnUi(Application.ExitThread);
     }
 
@@ -212,7 +244,7 @@ internal sealed class SandboxBrokerApplicationContext : ApplicationContext
 
         try
         {
-            if (dispatcher.IsDisposed)
+            if (dispatcher.IsDisposed || Volatile.Read(ref _disposed) != 0)
             {
                 tcs.TrySetException(new ObjectDisposedException(nameof(_dispatcher)));
             }
@@ -286,6 +318,7 @@ internal sealed class SandboxWorkerSession : IDisposable
     {
         _owner = owner;
         _settings = settings.Clone();
+        LaunchedTrustMode = _settings.TrustMode;
         StartupUrl = string.IsNullOrWhiteSpace(startupUrl) ? settings.HomePageUrl : startupUrl;
         SessionId = Guid.NewGuid().ToString("N");
         PipeName = "LOCAL\\Retro96." + SessionId;
@@ -294,6 +327,7 @@ internal sealed class SandboxWorkerSession : IDisposable
     public string SessionId { get; }
     public string PipeName { get; }
     public string StartupUrl { get; }
+    public TrustMode LaunchedTrustMode { get; }
 
     public UserSettings Settings
     {
@@ -312,116 +346,145 @@ internal sealed class SandboxWorkerSession : IDisposable
         if (_worker != null)
             throw new InvalidOperationException("Sandbox worker already started.");
 
-        if (settings.TrustMode is TrustMode.High or TrustMode.Medium)
-        {
-            StartupDiagnostics.Step("HOST", "Creating AppContainer profile.");
-            var profile = WindowsSecurity.CreateAppContainer(settings.TrustMode);
-            StartupDiagnostics.Step("HOST", "AppContainer created. Profile=" + profile.ProfileName + " SID=" + profile.Sid);
-            _profileName = profile.ProfileName;
-            _appContainerSid = profile.Sid;
-        }
-
-        StartupDiagnostics.Step("HOST", "Creating broker pipe.");
-        _pipe = CreatePipe(PipeName, _appContainerSid);
-        StartupDiagnostics.Step("HOST", "Broker pipe created.");
-        _writeLock = new SemaphoreSlim(1, 1);
-
-        string workerExecutable = ResolveWorkerExecutable();
-        StartupDiagnostics.Step("HOST", "Resolved worker executable: " + workerExecutable);
-        string workerRuntimeDirectory = Path.GetDirectoryName(workerExecutable)!;
-        bool usesRuntimeShadow = false;
-
-        if (settings.TrustMode is TrustMode.High or TrustMode.Medium)
-        {
-            StartupDiagnostics.Step("HOST", "Preparing AppContainer worker runtime.");
-            workerRuntimeDirectory = WindowsSecurity.PrepareWorkerRuntime(
-                Path.GetDirectoryName(workerExecutable)!,
-                _appContainerSid!);
-            workerExecutable = Path.Combine(workerRuntimeDirectory, Path.GetFileName(workerExecutable));
-            usesRuntimeShadow = true;
-            StartupDiagnostics.Step("HOST", "Worker runtime prepared: " + workerRuntimeDirectory);
-        }
-
-        bool useLpac = settings.TrustMode == TrustMode.High &&
-                       !File.Exists(Path.Combine(workerRuntimeDirectory,
-                           Path.GetFileNameWithoutExtension(workerExecutable) + ".runtimeconfig.json"));
-
         try
         {
-            StartupDiagnostics.Step("HOST", "Launching worker process. LPAC=" + useLpac + " WorkingDir=" + workerRuntimeDirectory + " Executable=" + workerExecutable);
-            _worker = WindowsSecurity.StartWorker(
-                settings.TrustMode,
-                PipeName,
-                _appContainerSid,
-                _profileName ?? "",
-                workerExecutable,
-                workerRuntimeDirectory,
-                useLpac,
-                usesRuntimeShadow);
-            StartupDiagnostics.Step("HOST", "Worker process created. PID=" + _worker.ProcessId);
+            if (settings.TrustMode is TrustMode.High or TrustMode.Medium)
+            {
+                StartupDiagnostics.Step("HOST", "Creating AppContainer profile.");
+                var profile = WindowsSecurity.CreateAppContainer(settings.TrustMode);
+                StartupDiagnostics.Step("HOST", "AppContainer created. Profile=" + profile.ProfileName + " SID=" + profile.Sid);
+                _profileName = profile.ProfileName;
+                _appContainerSid = profile.Sid;
+            }
+
+            StartupDiagnostics.Step("HOST", "Creating broker pipe.");
+            _pipe = CreatePipe(PipeName, _appContainerSid);
+            StartupDiagnostics.Step("HOST", "Broker pipe created.");
+            _writeLock = new SemaphoreSlim(1, 1);
+
+            string workerExecutable = ResolveWorkerExecutable();
+            StartupDiagnostics.Step("HOST", "Resolved worker executable: " + workerExecutable);
+            string workerRuntimeDirectory = Path.GetDirectoryName(workerExecutable)!;
+            bool usesRuntimeShadow = false;
+
+            if (settings.TrustMode is TrustMode.High or TrustMode.Medium)
+            {
+                StartupDiagnostics.Step("HOST", "Preparing AppContainer worker runtime.");
+                workerRuntimeDirectory = WindowsSecurity.PrepareWorkerRuntime(
+                    Path.GetDirectoryName(workerExecutable)!,
+                    _appContainerSid!);
+                workerExecutable = Path.Combine(workerRuntimeDirectory, Path.GetFileName(workerExecutable));
+                usesRuntimeShadow = true;
+                StartupDiagnostics.Step("HOST", "Worker runtime prepared: " + workerRuntimeDirectory);
+            }
+
+            bool useLpac = settings.TrustMode == TrustMode.High &&
+                           !File.Exists(Path.Combine(workerRuntimeDirectory,
+                               Path.GetFileNameWithoutExtension(workerExecutable) + ".runtimeconfig.json"));
+
+            try
+            {
+                StartupDiagnostics.Step("HOST", "Launching worker process. LPAC=" + useLpac + " WorkingDir=" + workerRuntimeDirectory + " Executable=" + workerExecutable);
+                _worker = WindowsSecurity.StartWorker(
+                    settings.TrustMode,
+                    PipeName,
+                    _appContainerSid,
+                    _profileName ?? "",
+                    workerExecutable,
+                    workerRuntimeDirectory,
+                    useLpac,
+                    usesRuntimeShadow);
+                StartupDiagnostics.Step("HOST", "Worker process created. PID=" + _worker.ProcessId);
+            }
+            catch
+            {
+                // StartWorker already tears down the profile and its runtime copy
+                // when it fails; clear _profileName so Dispose does not double-delete.
+                _profileName = null;
+                if (usesRuntimeShadow)
+                    TryDeleteRuntimeDirectory(workerRuntimeDirectory);
+                throw;
+            }
+
+            // StartWorker resumes the child only after it is inside the Job, so a
+            // live _worker here is a running process. Wait for the pipe connection
+            // while watching for an early worker death so the failure surfaces
+            // with the real exit code instead of a bare timeout.
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
+            {
+                connectCts.CancelAfter(TimeSpan.FromSeconds(ConnectTimeoutSeconds));
+                StartupDiagnostics.Step("HOST", "Waiting for worker pipe connection.");
+
+                Task connectTask = _pipe.WaitForConnectionAsync(connectCts.Token);
+                while (!connectTask.IsCompleted)
+                {
+                    if (_worker.HasExited(out uint exitCode))
+                    {
+                        connectCts.Cancel();
+                        try { await connectTask.ConfigureAwait(false); }
+                        catch { /* observe the abandoned wait */ }
+
+                        StartupDiagnostics.Step("HOST", "Worker exited before pipe connection. ExitCode=0x" + exitCode.ToString("X8"));
+                        throw new InvalidOperationException(
+                            $"Retro96 content worker exited before connecting to the broker pipe. Exit code: 0x{exitCode:X8} ({exitCode}).");
+                    }
+
+                    await Task.WhenAny(connectTask, Task.Delay(25, connectCts.Token)).ConfigureAwait(false);
+                }
+
+                await connectTask.ConfigureAwait(false);
+            }
+
+            // Defense in depth: the pipe ACL restricts callers to this worker's
+            // AppContainer (High/Medium) or the current user (Low), and the
+            // kernel-reported client PID must match the process this broker
+            // launched. The hello payload's PID is self-reported and is not
+            // trusted on its own.
+            VerifyConnectedClientProcessId(_pipe, _worker.ProcessId);
+
+            _reader = new StreamReader(_pipe, Encoding.UTF8, false, 64 * 1024, leaveOpen: true);
+            _writer = new StreamWriter(_pipe, new UTF8Encoding(false), 64 * 1024, leaveOpen: true)
+            {
+                AutoFlush = false,
+                NewLine = "\n"
+            };
+            _envelopeReader = new SandboxProtocol.EnvelopeReader(_reader);
+
+            StartupDiagnostics.Step("HOST", "Worker connected; performing handshake.");
+            await PerformHandshakeAsync().ConfigureAwait(false);
+            StartupDiagnostics.Step("HOST", "Worker handshake accepted.");
+            _ = RunLoopAsync();
         }
         catch
         {
-            // StartWorker already tears down the profile and its runtime copy
-            // when it fails; this delete is a belt-and-braces retry.
-            if (usesRuntimeShadow)
-                TryDeleteRuntimeDirectory(workerRuntimeDirectory);
+            if (_worker == null && !string.IsNullOrEmpty(_profileName))
+            {
+                WindowsSecurity.DeleteAppContainer(_profileName);
+                _profileName = null;
+            }
             throw;
         }
+    }
 
-        // StartWorker resumes the child only after it is inside the Job, so a
-        // live _worker here is a running process. Wait for the pipe connection
-        // while watching for an early worker death so the failure surfaces
-        // with the real exit code instead of a bare timeout.
-        using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token))
+    private static void VerifyConnectedClientProcessId(NamedPipeServerStream pipe, uint expectedProcessId)
+    {
+        bool refAdded = false;
+        var handle = pipe.SafePipeHandle;
+        try
         {
-            connectCts.CancelAfter(TimeSpan.FromSeconds(ConnectTimeoutSeconds));
-            StartupDiagnostics.Step("HOST", "Waiting for worker pipe connection.");
-
-            Task connectTask = _pipe.WaitForConnectionAsync(connectCts.Token);
-            while (!connectTask.IsCompleted)
+            handle.DangerousAddRef(ref refAdded);
+            if (!GetNamedPipeClientProcessId(handle.DangerousGetHandle(), out uint clientPid) ||
+                clientPid != expectedProcessId)
             {
-                if (_worker.HasExited(out uint exitCode))
-                {
-                    connectCts.Cancel();
-                    try { await connectTask.ConfigureAwait(false); }
-                    catch { /* observe the abandoned wait */ }
-
-                    StartupDiagnostics.Step("HOST", "Worker exited before pipe connection. ExitCode=0x" + exitCode.ToString("X8"));
-                    throw new InvalidOperationException(
-                        $"Retro96 content worker exited before connecting to the broker pipe. Exit code: 0x{exitCode:X8} ({exitCode}).");
-                }
-
-                await Task.WhenAny(connectTask, Task.Delay(25, connectCts.Token)).ConfigureAwait(false);
+                StartupDiagnostics.Step("HOST", "Pipe client PID mismatch. Client=" + clientPid + " Worker=" + expectedProcessId);
+                throw new UnauthorizedAccessException("Sandbox pipe client is not the launched worker process.");
             }
-
-            await connectTask.ConfigureAwait(false);
         }
-
-        // Defense in depth: the pipe ACL restricts callers to this worker's
-        // AppContainer (High/Medium) or the current user (Low), and the
-        // kernel-reported client PID must match the process this broker
-        // launched. The hello payload's PID is self-reported and is not
-        // trusted on its own.
-        if (!GetNamedPipeClientProcessId(_pipe.SafePipeHandle.DangerousGetHandle(), out uint clientPid) ||
-            clientPid != _worker.ProcessId)
+        finally
         {
-            StartupDiagnostics.Step("HOST", "Pipe client PID mismatch. Client=" + clientPid + " Worker=" + _worker.ProcessId);
-            throw new UnauthorizedAccessException("Sandbox pipe client is not the launched worker process.");
+            if (refAdded)
+                handle.DangerousRelease();
         }
-
-        _reader = new StreamReader(_pipe, Encoding.UTF8, false, 64 * 1024, leaveOpen: true);
-        _writer = new StreamWriter(_pipe, new UTF8Encoding(false), 64 * 1024, leaveOpen: true)
-        {
-            AutoFlush = false,
-            NewLine = "\n"
-        };
-        _envelopeReader = new SandboxProtocol.EnvelopeReader(_reader);
-
-        StartupDiagnostics.Step("HOST", "Worker connected; performing handshake.");
-        await PerformHandshakeAsync().ConfigureAwait(false);
-        StartupDiagnostics.Step("HOST", "Worker handshake accepted.");
-        _ = RunLoopAsync();
     }
 
     private static string ResolveWorkerExecutable()
@@ -503,7 +566,7 @@ internal sealed class SandboxWorkerSession : IDisposable
             ?? throw new UnauthorizedAccessException("Sandbox hello payload is missing.");
 
         if (!Enum.TryParse<TrustMode>(helloPayload.TrustMode, true, out var helloTrust) ||
-            helloTrust != Settings.TrustMode)
+            helloTrust != LaunchedTrustMode)
             throw new UnauthorizedAccessException("Sandbox trust mode mismatch.");
 
         // Secondary to the kernel-checked pipe client PID.
@@ -624,7 +687,7 @@ internal sealed class SandboxWorkerSession : IDisposable
         Dictionary<string, string> headers = request.Headers ?? new Dictionary<string, string>();
         foreach (KeyValuePair<string, string> header in headers)
         {
-            if (ContainsHeaderInjection(header.Key) || ContainsHeaderInjection(header.Value))
+            if (ContainsInvalidHeaderField(header.Key) || ContainsInvalidHeaderValue(header.Value))
                 return Fail("Request header contains characters that cannot be sent safely.");
         }
 
@@ -638,17 +701,17 @@ internal sealed class SandboxWorkerSession : IDisposable
         if (!parsed.IsHttp)
             return Fail("Only HTTP(S) network resources are brokered.");
 
-        if (ContainsHeaderInjection(parsed.Host))
+        if (ContainsInvalidHeaderValue(parsed.Host))
             return Fail("Request URL contains characters that cannot be sent safely.");
 
         string requestTarget = string.IsNullOrEmpty(parsed.Query)
             ? parsed.Path
             : parsed.Path + "?" + parsed.Query;
         requestTarget = requestTarget.Replace(" ", "%20");
-        if (ContainsControlCharacter(requestTarget))
+        if (ContainsControlOrWhitespace(requestTarget))
             return Fail("Request URL contains characters that cannot be sent safely.");
 
-        if (!NetworkPolicy.IsAllowed(parsed, Settings.TrustMode))
+        if (!NetworkPolicy.IsAllowed(parsed, LaunchedTrustMode))
             return Fail("Network destination is blocked by the current isolation policy.");
 
         IPAddress[] addresses;
@@ -671,6 +734,10 @@ internal sealed class SandboxWorkerSession : IDisposable
         byte[]? body = null;
         if (!string.IsNullOrEmpty(request.BodyBase64))
         {
+            // Reject obviously oversized base64 strings before decoding.
+            if (request.BodyBase64.Length > ((SandboxProtocol.MaxFetchBodyBytes + 2) / 3) * 4)
+                return Fail("Request body exceeds broker limit.");
+
             try { body = Convert.FromBase64String(request.BodyBase64); }
             catch
             {
@@ -699,7 +766,7 @@ internal sealed class SandboxWorkerSession : IDisposable
             return Fail("Response exceeded the sandbox broker size limit.");
 
         if (string.Equals(request.ResourceType, nameof(ResourceKind.Image), StringComparison.OrdinalIgnoreCase) &&
-            !ImageSafety.IsSafeImageResponse(success.ContentType, success.Body, request.MaxBytes))
+            !ImageSafety.IsSafeImageResponse(success.ContentType, success.Body, maxBytes))
         {
             return Fail("Host image validation rejected the response.");
         }
@@ -716,18 +783,34 @@ internal sealed class SandboxWorkerSession : IDisposable
             null);
     }
 
-    private static bool ContainsHeaderInjection(string? value)
+    private static bool ContainsInvalidHeaderField(string? name)
     {
-        if (string.IsNullOrEmpty(value)) return false;
-        foreach (char c in value)
-            if (c == '\r' || c == '\n' || c == '\0') return true;
+        if (string.IsNullOrWhiteSpace(name)) return true;
+        foreach (char c in name)
+        {
+            // HTTP token characters: visible ASCII except separators/colons.
+            if (c <= 0x20 || c >= 0x7F || c == ':')
+                return true;
+        }
         return false;
     }
 
-    private static bool ContainsControlCharacter(string value)
+    private static bool ContainsInvalidHeaderValue(string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return false;
+        foreach (char c in value)
+        {
+            // Allow HTAB (0x09) and visible ASCII (0x20..0x7E); reject CR, LF, NUL, DEL, and other CTLs.
+            if ((c < 0x20 && c != '\t') || c == 0x7F)
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ContainsControlOrWhitespace(string value)
     {
         foreach (char c in value)
-            if (c <= ' ') return true;
+            if (c <= 0x20 || c == 0x7F) return true;
         return false;
     }
 
@@ -738,9 +821,10 @@ internal sealed class SandboxWorkerSession : IDisposable
         Dictionary<string, string> headers,
         byte[]? body)
     {
+        string normalizedMethod = method.ToUpperInvariant();
         var sb = new StringBuilder(512);
 
-        sb.Append(method.ToUpperInvariant()).Append(' ')
+        sb.Append(normalizedMethod).Append(' ')
             .Append(requestTarget).Append(" HTTP/1.0\r\n");
 
         sb.Append("Host: ").Append(parsed.Host);
@@ -762,6 +846,10 @@ internal sealed class SandboxWorkerSession : IDisposable
                 .Append(TryHeader(headers, "Content-Type") ?? "application/x-www-form-urlencoded")
                 .Append("\r\n");
             sb.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+        }
+        else if (normalizedMethod == "POST")
+        {
+            sb.Append("Content-Length: 0\r\n");
         }
 
         sb.Append("Connection: close\r\n\r\n");
@@ -862,24 +950,32 @@ internal sealed class SandboxWorkerSession : IDisposable
             SandboxProtocol.OpenFileReply reply;
             try
             {
-                string fullPath = Path.GetFullPath(fileName);
-                var info = new FileInfo(fullPath);
-                if (!info.Exists || info.Length > SandboxProtocol.MaxFileBytes)
+                if (IsNetworkOrDevicePath(fileName))
                 {
                     reply = new SandboxProtocol.OpenFileReply(false, null, null, null,
-                        "File is missing or exceeds the " + (SandboxProtocol.MaxFileBytes / (1024 * 1024)) + " MiB broker limit.");
+                        "Network or device paths are not permitted.");
                 }
                 else
                 {
-                    byte[]? bytes = await TryReadFileAsync(fullPath, SandboxProtocol.MaxFileBytes, _lifetime.Token).ConfigureAwait(false);
-                    reply = bytes == null
-                        ? new SandboxProtocol.OpenFileReply(false, null, null, null, "File is missing or unreadable.")
-                        : new SandboxProtocol.OpenFileReply(
-                            true,
-                            fullPath,
-                            FileUrls.CanonicalFileUrl(fullPath),
-                            Convert.ToBase64String(bytes),
-                            "");
+                    string fullPath = Path.GetFullPath(fileName);
+                    var info = new FileInfo(fullPath);
+                    if (!info.Exists || info.Length > SandboxProtocol.MaxFileBytes)
+                    {
+                        reply = new SandboxProtocol.OpenFileReply(false, null, null, null,
+                            "File is missing or exceeds the " + (SandboxProtocol.MaxFileBytes / (1024 * 1024)) + " MiB broker limit.");
+                    }
+                    else
+                    {
+                        byte[]? bytes = await TryReadFileAsync(fullPath, SandboxProtocol.MaxFileBytes, _lifetime.Token).ConfigureAwait(false);
+                        reply = bytes == null
+                            ? new SandboxProtocol.OpenFileReply(false, null, null, null, "File is missing or unreadable.")
+                            : new SandboxProtocol.OpenFileReply(
+                                true,
+                                fullPath,
+                                FileUrls.CanonicalFileUrl(fullPath),
+                                Convert.ToBase64String(bytes),
+                                "");
+                    }
                 }
             }
             catch (Exception ex)
@@ -993,6 +1089,10 @@ internal sealed class SandboxWorkerSession : IDisposable
             .ConfigureAwait(false);
     }
 
+    private static bool IsNetworkOrDevicePath(string path) =>
+        path.StartsWith(@"\\", StringComparison.Ordinal) ||
+        path.StartsWith("//", StringComparison.Ordinal);
+
     private static bool ContainsReparsePoint(string root, string fullPath)
     {
         try
@@ -1031,12 +1131,17 @@ internal sealed class SandboxWorkerSession : IDisposable
         // arbitrary filesystem paths through the broker.
         try
         {
+            if (string.IsNullOrWhiteSpace(rawPath) || IsNetworkOrDevicePath(rawPath))
+                return null;
+
             string? root;
             lock (_stateLock) root = _localRoot;
             if (string.IsNullOrWhiteSpace(root))
                 return null;
 
             string full = Path.GetFullPath(rawPath);
+            if (IsNetworkOrDevicePath(full) || !Path.IsPathFullyQualified(full))
+                return null;
 
             root = Path.GetFullPath(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
             string prefix = root + Path.DirectorySeparatorChar;
@@ -1061,7 +1166,7 @@ internal sealed class SandboxWorkerSession : IDisposable
 
     private async Task WriteResponseAsync(string id, object payload, CancellationToken ct)
     {
-        if (_writer == null || _writeLock == null)
+        if (Volatile.Read(ref _disposed) != 0 || _writer == null || _writeLock == null)
             return;
 
         await SandboxProtocol.WriteAsync(_writer, "response", id, payload, _writeLock, ct)
@@ -1073,16 +1178,15 @@ internal sealed class SandboxWorkerSession : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        _lifetime.Cancel();
+        try { _lifetime.Cancel(); } catch { }
         try { _pipe?.Disconnect(); } catch { }
         try { _reader?.Dispose(); } catch { }
         try { _writer?.Dispose(); } catch { }
         try { _pipe?.Dispose(); } catch { }
-        try { _writeLock?.Dispose(); } catch { }
         try { _worker?.Dispose(); } catch { }
-        if (_worker == null)
+        if (_worker == null && !string.IsNullOrEmpty(_profileName))
             WindowsSecurity.DeleteAppContainer(_profileName);
-        try { _lifetime.Dispose(); } catch { }
+        try { (_brokerHttp as IDisposable)?.Dispose(); } catch { }
         _owner.SessionClosed(this);
     }
 }
@@ -1130,7 +1234,18 @@ internal static class NetworkPolicy
             if (b[0] == 0x20 && b[1] == 0x02) return false;                               // 2002::/16 6to4 (tunnels IPv4)
             if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) return false;     // 2001:0::/32 Teredo
             if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return false; // 2001:db8::/32 documentation
-            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B) return false; // 64:ff9b::/96 NAT64
+            if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B) return false; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+            // Deprecated IPv4-compatible IPv6 addresses (::a.b.c.d, first 96 bits zero)
+            bool prefixAllZero = true;
+            for (int i = 0; i < 12; i++)
+            {
+                if (b[i] != 0)
+                {
+                    prefixAllZero = false;
+                    break;
+                }
+            }
+            if (prefixAllZero) return false;
             return true;
         }
 
@@ -1144,17 +1259,11 @@ internal static class NetworkPolicy
             return false;
         if (a == 192 && b0 == 168)
             return false;
-        if (a == 192 && b0 == 0 && b1 == 0)
-            return false;
-        if (a == 192 && b0 == 0 && b1 == 2)
+        if (a == 192 && b0 == 0) // Covers 192.0.0.0/24 (IETF Protocol Assignments) and 192.0.2.0/24 (TEST-NET-1)
             return false;
         if (a == 192 && b0 == 88 && b1 == 99)
             return false;
-        if (a == 192 && b0 == 18)
-            return false;
-        if (a == 198 && b0 == 18)
-            return false;
-        if (a == 198 && b0 == 19)
+        if (a == 198 && b0 is 18 or 19)
             return false;
         if (a == 198 && b0 == 51 && b1 == 100)
             return false;
@@ -1213,7 +1322,8 @@ internal static class ImageSafety
             string text = Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 4096));
             if (text.Contains("#define", StringComparison.Ordinal) &&
                 text.Contains("_width", StringComparison.OrdinalIgnoreCase) &&
-                text.Contains("_height", StringComparison.OrdinalIgnoreCase))
+                text.Contains("_height", StringComparison.OrdinalIgnoreCase) &&
+                text.Contains("bits[]", StringComparison.OrdinalIgnoreCase))
                 return true;
         }
         return false;

@@ -9,6 +9,7 @@
 using Retro96.Drawing;
 using Retro96.Engine.Css;
 using Retro96.Engine.Dom;
+using Retro96.Engine.Js;
 using Retro96.Engine.Layout;
 using Retro96.Engine.Render;
 
@@ -34,11 +35,19 @@ public class BrowserCanvas
     public event Action<string>? NavigateRequested;
     public event Action<string>? NewWindowRequested;
 
+    public float PageScrollX { get; private set; }
+    public float PageScrollY { get; private set; }
+
     public void NavigateTo(string url) { Log.Navigations.Add(url); NavigateRequested?.Invoke(url); }
     public void NavigateToReplace(string url) { Log.Navigations.Add(url); NavigateRequested?.Invoke(url); }
     public void OpenNewWindow(string url) { Log.Navigations.Add("[window] " + url); NewWindowRequested?.Invoke(url); }
     public void ScrollTo(int x, int y) { }
     public void ScrollBy(int dx, int dy) { }
+    public void SetPageScrollOffset(float x, float y)
+    {
+        PageScrollX = x;
+        PageScrollY = y;
+    }
     public void ClearPageSelection() { }
     public string? GetDomSelectionText() => null;
     public bool IsHandleCreated { get; } = true;
@@ -53,6 +62,17 @@ public class BrowserCanvas
     public void UpdateDocumentTitle(string title) { }
     public void RequestRerender() { Log.Rerenders++; }
     public void ReflowDocument() { Log.Reflows++; }
+    public bool TryApplyCompositedLayerUpdates(
+        DomDocument document,
+        IReadOnlyList<KeyValuePair<DomElement, DocumentBindingsState.CompositedStyleUpdate>> updates) =>
+        false;
+    public bool TryApplyPaintOnlyClassUpdates(
+        DomDocument document,
+        IReadOnlyList<KeyValuePair<DomElement, DocumentBindingsState.CompositedStyleSnapshot>> updates) =>
+        false;
+    public bool TryUpdateFixedWidthText(
+        DomElement element, DomText textNode, string newText, bool awaitingPromotion) =>
+        false;
     public void EnsureLayoutForDomRead(DomDocument document)
     {
         InlineLayout.SetFontCache(LayoutFonts);

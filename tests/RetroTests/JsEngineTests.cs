@@ -849,6 +849,29 @@ public class JsEngineTests
     }
 
     [Fact]
+    public void FrameWindowTopPointsToTheTopLevelWindow()
+    {
+        var outer = new PageHarness();
+        outer.LoadHtml("<html><body></body></html>", "http://example.test/");
+        var frame = new PageHarness();
+        frame.LoadHtml("<html><body></body></html>", "http://example.test/frame.html");
+
+        frame.State.TopWindowObject = outer.State.WindowObject;
+        frame.State.ParentWindowObject = outer.State.WindowObject;
+        DomBindings.RegisterAll(frame.Scope, frame.Document,
+            new Retro96.Engine.NavigationHistory(),
+            frame.Canvas, frame.State);
+
+        Check.That(ReferenceEquals(
+                frame.State.WindowObject?.Get("top").GetObjectOrFunction(),
+                outer.State.WindowObject),
+            "window.top references the top-level browsing context");
+        Check.That(frame.EvalString("document.location != top.location") == "true",
+            "framed documents can detect that they are inside a frame");
+        Check.Done();
+    }
+
+    [Fact]
     public void LegacyTextRangeApisAreExposed()
     {
         var page = new PageHarness();

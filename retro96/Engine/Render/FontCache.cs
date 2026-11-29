@@ -34,15 +34,17 @@ public class FontCache : IDisposable
     public Font Resolve(IEnumerable<string>? familyList, float sizePx, bool bold, bool italic)
         => Resolve(familyList, sizePx, bold ? 700 : 400, italic, false);
 
-    public Font Resolve(IEnumerable<string>? familyList, float sizePx, int weight, bool italic, bool oblique = false)
+    public Font Resolve(IEnumerable<string>? familyList, float sizePx, int weight,
+        bool italic, bool oblique = false, float scaleX = 1f)
     {
         // The Font constructor throws on non-positive or NaN sizes — a
         // stray unresolved style must not take the whole paint down.
         if (float.IsNaN(sizePx) || sizePx <= 0f) sizePx = 16f;
+        if (!float.IsFinite(scaleX) || scaleX <= 0f) scaleX = 1f;
 
         lock (_lock)
         {
-            string key = BuildKey(familyList, sizePx, weight, italic, oblique);
+            string key = BuildKey(familyList, sizePx, weight, italic, oblique, scaleX);
             if (_cache.TryGetValue(key, out var cached))
                 return cached;
 
@@ -73,6 +75,7 @@ public class FontCache : IDisposable
 
             // Platform default
             font ??= new Font(FontFamily.GenericSerif, sizePx, style, GraphicsUnit.Pixel, weight, oblique);
+            font.SkFont.ScaleX = scaleX;
 
             if (_disposed)
                 return font;   // cache is gone (shutdown) — hand out an uncached one
@@ -83,9 +86,9 @@ public class FontCache : IDisposable
     }
 
     public Font ResolveForText(IEnumerable<string>? familyList, float sizePx, int weight,
-        bool italic, bool oblique, string text)
+        bool italic, bool oblique, string text, float scaleX = 1f)
     {
-        var font = Resolve(familyList, sizePx, weight, italic, oblique);
+        var font = Resolve(familyList, sizePx, weight, italic, oblique, scaleX);
         if (font.SkFont.ContainsGlyphs(text))
             return font;
 
@@ -95,13 +98,53 @@ public class FontCache : IDisposable
             "Noto Sans JP", "Arial Unicode MS"
         })
         {
-            var candidate = Resolve([fallback], sizePx, weight, italic, oblique);
+            var candidate = Resolve([fallback], sizePx, weight, italic, oblique, scaleX);
             if (candidate.SkFont.ContainsGlyphs(text))
                 return candidate;
         }
 
         return font;
     }
+
+    public Font ResolveForCss(IEnumerable<string>? familyList, float sizePx, int weight,
+        bool italic, bool oblique, float? fontSizeAdjust, string? fontStretch,
+        string? text = null)
+    {
+        float scaleX = FontStretchScale(fontStretch);
+        var font = text == null
+            ? Resolve(familyList, sizePx, weight, italic, oblique, scaleX)
+            : ResolveForText(familyList, sizePx, weight, italic, oblique, text, scaleX);
+
+        if (fontSizeAdjust is not > 0f || sizePx <= 0f || !float.IsFinite(sizePx))
+            return font;
+
+        float xHeight = font.SkFont.Metrics.XHeight;
+        if (!float.IsFinite(xHeight) || xHeight <= 0f)
+            return font;
+
+        float aspect = xHeight / sizePx;
+        if (!float.IsFinite(aspect) || aspect <= 0f)
+            return font;
+
+        float adjustedSize = sizePx * fontSizeAdjust.Value / aspect;
+        return text == null
+            ? Resolve(familyList, adjustedSize, weight, italic, oblique, scaleX)
+            : ResolveForText(familyList, adjustedSize, weight, italic, oblique, text, scaleX);
+    }
+
+    private static float FontStretchScale(string? stretch) =>
+        stretch?.ToLowerInvariant() switch
+        {
+            "ultra-condensed" => 0.5f,
+            "extra-condensed" => 0.625f,
+            "condensed" => 0.75f,
+            "semi-condensed" => 0.875f,
+            "semi-expanded" => 1.125f,
+            "expanded" => 1.25f,
+            "extra-expanded" => 1.5f,
+            "ultra-expanded" => 2f,
+            _ => 1f
+        };
 
     // caller holds _lock
     private FontFamily GetOrCreateFamily(string name)
@@ -183,12 +226,14 @@ public class FontCache : IDisposable
         catch { return null; }
     }
 
-    private static string BuildKey(IEnumerable<string>? familyList, float sizePx, int weight, bool italic, bool oblique)
+    private static string BuildKey(IEnumerable<string>? familyList, float sizePx, int weight,
+        bool italic, bool oblique, float scaleX)
     {
         var sb = new System.Text.StringBuilder();
         if (familyList != null)
             foreach (var f in familyList) sb.Append(f).Append(',');
         sb.Append('|').Append(sizePx.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))
+          .Append('|').Append(scaleX.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))
           .Append('|').Append(Math.Clamp(weight, 100, 900))
           .Append(italic ? 'i' : ' ')
           .Append(oblique ? 'o' : ' ');

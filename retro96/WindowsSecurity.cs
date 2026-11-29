@@ -3,11 +3,12 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
-using Microsoft.Win32;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 
 namespace Retro96;
 
@@ -22,7 +23,10 @@ internal static class WindowsSecurity
     private const int TokenAppContainerSid = 31;
     private const uint TokenQuery = 0x0008;
 
+    private const uint ErrorAccessDenied = 5;
+    private const uint ErrorInvalidParameter = 87;
     private const uint ErrorInsufficientBuffer = 122;
+
     private const uint ExtendedStartupInfoPresent = 0x00080000;
     private const uint CreateSuspended = 0x00000004;
     private const uint CreateUnicodeEnvironment = 0x00000400;
@@ -38,13 +42,23 @@ internal static class WindowsSecurity
     private const uint ProcessCreationChildProcessRestricted = 0x00000001;
     private const uint ProcessCreationAllApplicationPackagesOptOut = 0x00000001;
 
+    private const uint JobObjectBasicUIRestrictions = 4;
     private const uint JobObjectExtendedLimitInformation = 9;
     private const uint JobObjectCpuRateControlInformation = 15;
+
     private const uint JobObjectCpuRateControlEnable = 0x1;
     private const uint JobObjectCpuRateControlHardCap = 0x4;
+
     private const uint JobObjectLimitKillOnJobClose = 0x00002000;
     private const uint JobObjectLimitActiveProcess = 0x00000008;
     private const uint JobObjectLimitProcessMemory = 0x00000100;
+
+    private const uint JobObjectUILimitHandles = 0x00000001;
+    private const uint JobObjectUILimitReadClipboard = 0x00000002;
+    private const uint JobObjectUILimitSystemParameters = 0x00000008;
+    private const uint JobObjectUILimitDisplaySettings = 0x00000010;
+    private const uint JobObjectUILimitGlobalAtoms = 0x00000020;
+    private const uint JobObjectUILimitExitWindows = 0x00000080;
 
     private const ulong MitigationDepEnable = 0x0000000000000001UL;
     private const ulong MitigationForceRelocateImages = 0x0000000000000100UL;
@@ -56,6 +70,7 @@ internal static class WindowsSecurity
     // The pipe name is embedded in a quoted --sandbox-worker argument; quotes
     // or control characters would let it break out of the quoting.
     private static readonly char[] InvalidPipeNameCharacters = { '"', '\r', '\n', '\0' };
+    private static readonly char[] InvalidArgumentCharacters = { '\r', '\n', '\0' };
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
@@ -128,7 +143,17 @@ internal static class WindowsSecurity
 
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "SetInformationJobObject")]
     private static extern bool SetInformationJobObjectCpu(
-        IntPtr job, uint jobObjectInformationClass, ref JOBOBJECT_CPU_RATE_CONTROL_INFORMATION jobObjectInformation, uint jobObjectInformationLength);
+        IntPtr job,
+        uint jobObjectInformationClass,
+        ref JOBOBJECT_CPU_RATE_CONTROL_INFORMATION jobObjectInformation,
+        uint jobObjectInformationLength);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "SetInformationJobObject")]
+    private static extern bool SetInformationJobObjectUi(
+        IntPtr job,
+        uint jobObjectInformationClass,
+        ref JOBOBJECT_BASIC_UI_RESTRICTIONS jobObjectInformation,
+        uint jobObjectInformationLength);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
@@ -248,6 +273,12 @@ internal static class WindowsSecurity
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct JOBOBJECT_BASIC_UI_RESTRICTIONS
+    {
+        public uint UIRestrictionsClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
     {
         public uint ControlFlags;
@@ -281,16 +312,15 @@ internal static class WindowsSecurity
     /// it contained. Dispose terminates the Job (killing the worker), closes
     /// all handles, removes the worker's AppContainer profile and (when owned)
     /// its runtime copy.
-    /// Not thread-safe beyond dispose-once semantics; synchronize external
-    /// access to the handle properties if needed.
     /// </summary>
     internal sealed class WorkerProcess : IDisposable
     {
+        private readonly object _handleLock = new();
         private int _disposed;
 
         internal WorkerProcess(
             TrustMode mode,
-            string profileName,
+            string? profileName,
             IntPtr job,
             IntPtr process,
             IntPtr thread,
@@ -326,19 +356,19 @@ internal static class WindowsSecurity
         internal bool HasExited(out uint exitCode)
         {
             exitCode = 0;
-            IntPtr handle = ProcessHandle; // snapshot; Dispose may race
-            if (handle == IntPtr.Zero) return true;
-
-            uint state = WaitForSingleObject(handle, 0);
-            if (state == WaitObject0)
+            lock (_handleLock)
             {
-                GetExitCodeProcess(handle, out exitCode);
-                return true;
+                if (_disposed != 0 || ProcessHandle == IntPtr.Zero)
+                    return true;
+
+                uint state = WaitForSingleObject(ProcessHandle, 0);
+                if (state == WaitObject0)
+                {
+                    GetExitCodeProcess(ProcessHandle, out exitCode);
+                    return true;
+                }
+                return false;
             }
-            // WAIT_TIMEOUT (still running) or WAIT_FAILED (unexpected, invalid
-            // handle): report the worker as alive so callers keep polling or
-            // tear it down explicitly.
-            return false;
         }
 
         public void Dispose()
@@ -346,15 +376,26 @@ internal static class WindowsSecurity
             if (Interlocked.Exchange(ref _disposed, 1) != 0)
                 return;
 
-            try { if (JobHandle != IntPtr.Zero) TerminateJobObject(JobHandle, 0); } catch { }
-            try { if (ProcessHandle != IntPtr.Zero) WaitForSingleObject(ProcessHandle, WorkerExitWaitMilliseconds); } catch { }
-            try { if (ThreadHandle != IntPtr.Zero) CloseHandle(ThreadHandle); } catch { }
-            try { if (ProcessHandle != IntPtr.Zero) CloseHandle(ProcessHandle); } catch { }
-            try { if (JobHandle != IntPtr.Zero) CloseHandle(JobHandle); } catch { }
+            IntPtr jobToClose;
+            IntPtr processToClose;
+            IntPtr threadToClose;
 
-            JobHandle = IntPtr.Zero;
-            ProcessHandle = IntPtr.Zero;
-            ThreadHandle = IntPtr.Zero;
+            lock (_handleLock)
+            {
+                jobToClose = JobHandle;
+                processToClose = ProcessHandle;
+                threadToClose = ThreadHandle;
+
+                JobHandle = IntPtr.Zero;
+                ProcessHandle = IntPtr.Zero;
+                ThreadHandle = IntPtr.Zero;
+
+                try { if (jobToClose != IntPtr.Zero) TerminateJobObject(jobToClose, 0); } catch { }
+                try { if (processToClose != IntPtr.Zero) WaitForSingleObject(processToClose, WorkerExitWaitMilliseconds); } catch { }
+                try { if (threadToClose != IntPtr.Zero) CloseHandle(threadToClose); } catch { }
+                try { if (processToClose != IntPtr.Zero) CloseHandle(processToClose); } catch { }
+                try { if (jobToClose != IntPtr.Zero) CloseHandle(jobToClose); } catch { }
+            }
 
             // Cleanup happens after the worker has exited so it is not holding
             // files open inside the profile / runtime directory.
@@ -412,10 +453,6 @@ internal static class WindowsSecurity
         if (!IsCurrentProcessAppContainer())
             return "Windows isolation: FAILED — this content worker is not running in an AppContainer.";
 
-        // Heuristic: native-AOT publishes do not ship a .runtimeconfig.json,
-        // and the broker enables the LPAC-style opt-out for those workers.
-        // The worker cannot verify this from its token, so this text reflects
-        // the broker's launch policy rather than measured token state.
         bool nativeAotWorker = !File.Exists(
             Path.Combine(AppContext.BaseDirectory,
                 Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "Retro96.exe") + ".runtimeconfig.json"));
@@ -427,11 +464,14 @@ internal static class WindowsSecurity
 
     /// <summary>
     /// Copies the worker binaries into the AppContainer's own local-data
-    /// folder so the lowbox token can execute them without re-ACLing anything
-    /// in the user's AppData tree. Returns the new runtime directory.
+    /// folder and grants explicit ReadAndExecute access to the specific
+    /// Package SID so both standard AppContainer and LPAC tokens can load them.
     /// </summary>
     internal static string PrepareWorkerRuntime(string sourceDirectory, string appContainerSid)
     {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("AppContainer worker preparation is only supported on Windows.");
+
         StartupDiagnostics.Step("HOST", "PrepareWorkerRuntime source=" + sourceDirectory + " SID=" + appContainerSid);
         if (!Directory.Exists(sourceDirectory))
             throw new DirectoryNotFoundException($"Retro96 build output was not found: {sourceDirectory}");
@@ -448,12 +488,9 @@ internal static class WindowsSecurity
         StartupDiagnostics.Step("HOST", "Worker runtime directory created=" + runtimeRoot);
         try
         {
-            // The AppContainer profile directory is created by Windows for this
-            // exact package SID. Keeping the worker below it avoids changing
-            // ACLs on the user's AppData tree just to make a lowbox executable
-            // runnable. The container's own storage permissions carry through.
             CopyDirectory(sourceDirectory, runtimeRoot);
-            StartupDiagnostics.Step("HOST", "Worker runtime copy completed.");
+            GrantPackageReadExecuteAccess(runtimeRoot, appContainerSid);
+            StartupDiagnostics.Step("HOST", "Worker runtime copy and ACL configuration completed.");
             return runtimeRoot;
         }
         catch
@@ -461,6 +498,23 @@ internal static class WindowsSecurity
             TryDeleteDirectory(runtimeRoot);
             throw;
         }
+    }
+
+    private static void GrantPackageReadExecuteAccess(string directoryPath, string appContainerSid)
+    {
+        var sid = new SecurityIdentifier(appContainerSid);
+        var dirInfo = new DirectoryInfo(directoryPath);
+        DirectorySecurity security = dirInfo.GetAccessControl();
+
+        var rule = new FileSystemAccessRule(
+            sid,
+            FileSystemRights.ReadAndExecute,
+            InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+            PropagationFlags.None,
+            AccessControlType.Allow);
+
+        security.AddAccessRule(rule);
+        dirInfo.SetAccessControl(security);
     }
 
     private static string GetContainerLocalAppData(string appContainerSid)
@@ -504,9 +558,23 @@ internal static class WindowsSecurity
                     {
                         if (!string.Equals(process.ProcessName, "Retro96", StringComparison.OrdinalIgnoreCase))
                             continue;
-                        if (!TryGetProcessAppContainerSid(process, out string? sid))
+
+                        if (TryGetProcessAppContainerSid(process, out string? sid, out int win32Error))
+                        {
+                            if (!string.IsNullOrEmpty(sid))
+                                activeSids.Add(sid);
+                        }
+                        else if (win32Error == ErrorAccessDenied)
+                        {
+                            // An elevated or protected Retro96 process is running whose token we cannot inspect;
+                            // abort the sweep rather than risk deleting its active profile.
                             return;
-                        if (!string.IsNullOrEmpty(sid)) activeSids.Add(sid);
+                        }
+                        // For transient exit errors (e.g. ERROR_INVALID_PARAMETER), continue enumerating.
+                    }
+                    catch (InvalidOperationException)
+                    {
+                        // Process exited between GetProcesses() and property access.
                     }
                     catch
                     {
@@ -538,9 +606,10 @@ internal static class WindowsSecurity
         catch { }
     }
 
-    private static bool TryGetProcessAppContainerSid(Process process, out string? sid)
+    private static bool TryGetProcessAppContainerSid(Process process, out string? sid, out int win32Error)
     {
         sid = null;
+        win32Error = 0;
         if (!OperatingSystem.IsWindows())
             return false;
 
@@ -549,22 +618,38 @@ internal static class WindowsSecurity
         try
         {
             if (!OpenProcessToken(process.Handle, TokenQuery, out token))
+            {
+                win32Error = Marshal.GetLastWin32Error();
                 return false;
+            }
+
             GetTokenInformation(token, TokenAppContainerSid, IntPtr.Zero, 0, out int required);
             if (required < IntPtr.Size)
+            {
+                win32Error = Marshal.GetLastWin32Error();
                 return false;
+            }
 
             tokenInfo = Marshal.AllocHGlobal(required);
             if (!GetTokenInformation(token, TokenAppContainerSid, tokenInfo, required, out _))
+            {
+                win32Error = Marshal.GetLastWin32Error();
                 return false;
+            }
 
             IntPtr appContainerSid = Marshal.ReadIntPtr(tokenInfo);
             if (appContainerSid != IntPtr.Zero)
                 sid = new SecurityIdentifier(appContainerSid).Value;
             return true;
         }
+        catch (Win32Exception ex)
+        {
+            win32Error = ex.NativeErrorCode;
+            return false;
+        }
         catch
         {
+            win32Error = (int)ErrorInvalidParameter;
             return false;
         }
         finally
@@ -611,17 +696,16 @@ internal static class WindowsSecurity
     /// placed on a kill-on-close Job, then resumed.
     /// </summary>
     /// <remarks>
-    /// On any failure after argument validation, the worker is terminated, all
+    /// On any failure—including validation errors—the worker is terminated, all
     /// handles are closed, and the per-worker AppContainer profile and owned
-    /// runtime copy are deleted — the same cleanup WorkerProcess.Dispose would
-    /// perform — so a failed launch leaves no isolation artifacts behind.
+    /// runtime copy are deleted so a failed launch leaves no isolation artifacts behind.
     /// <paramref name="useLpac"/> only takes effect for <see cref="TrustMode.High"/>.
     /// </remarks>
     internal static WorkerProcess StartWorker(
         TrustMode mode,
         string pipeName,
         string? appContainerSid,
-        string profileName,
+        string? profileName,
         string workerExecutable,
         string workerWorkingDirectory,
         bool useLpac,
@@ -629,39 +713,16 @@ internal static class WindowsSecurity
         string? workerArguments = null,
         int cpuRatePercent = 0)
     {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Isolated worker processes are only supported on Windows.");
+
         StartupDiagnostics.Step("HOST", "StartWorker called. Mode=" + mode + " exe=" + workerExecutable + " cwd=" + workerWorkingDirectory + " LPAC=" + useLpac);
-
-        bool applyAppContainer = mode is TrustMode.High or TrustMode.Medium;
-        bool applyLpac = mode == TrustMode.High && useLpac;
-
-        if (applyAppContainer && string.IsNullOrWhiteSpace(appContainerSid))
-            throw new InvalidOperationException("An AppContainer SID is required for High/Medium workers.");
-
-        bool useDefaultArguments = string.IsNullOrWhiteSpace(workerArguments);
-        if (useDefaultArguments)
-        {
-            if (string.IsNullOrWhiteSpace(pipeName))
-                throw new ArgumentException("A broker pipe name is required when default worker arguments are used.", nameof(pipeName));
-            if (pipeName.IndexOfAny(InvalidPipeNameCharacters) >= 0)
-                throw new ArgumentException("The broker pipe name contains characters that cannot be embedded in the worker command line.", nameof(pipeName));
-        }
-
-        if (!File.Exists(workerExecutable))
-            throw new FileNotFoundException("Retro96 worker executable was not found.", workerExecutable);
-
-        if (!Directory.Exists(workerWorkingDirectory))
-            throw new DirectoryNotFoundException($"Worker working directory was not found: {workerWorkingDirectory}");
-
-        // Commit-based per-process limits. The Low-tier limit exceeds 4 GiB,
-        // which UIntPtr cannot represent in a 32-bit host.
-        long memoryLimit = GetWorkerMemoryLimit(mode);
-        if (!Environment.Is64BitProcess && (ulong)memoryLimit > uint.MaxValue)
-            throw new PlatformNotSupportedException("This trust mode's worker memory limit exceeds 4 GiB and requires a 64-bit broker process.");
 
         IntPtr job = IntPtr.Zero;
         IntPtr process = IntPtr.Zero;
         IntPtr thread = IntPtr.Zero;
         IntPtr attrList = IntPtr.Zero;
+        bool attrListInitialized = false;
         IntPtr capsSid = IntPtr.Zero;
         IntPtr securityCaps = IntPtr.Zero;
         IntPtr mitigation = IntPtr.Zero;
@@ -670,6 +731,37 @@ internal static class WindowsSecurity
 
         try
         {
+            bool applyAppContainer = mode is TrustMode.High or TrustMode.Medium;
+            bool applyLpac = mode == TrustMode.High && useLpac;
+
+            if (applyAppContainer && string.IsNullOrWhiteSpace(appContainerSid))
+                throw new InvalidOperationException("An AppContainer SID is required for High/Medium workers.");
+
+            bool useDefaultArguments = string.IsNullOrWhiteSpace(workerArguments);
+            if (useDefaultArguments)
+            {
+                if (string.IsNullOrWhiteSpace(pipeName))
+                    throw new ArgumentException("A broker pipe name is required when default worker arguments are used.", nameof(pipeName));
+                if (pipeName.IndexOfAny(InvalidPipeNameCharacters) >= 0)
+                    throw new ArgumentException("The broker pipe name contains characters that cannot be embedded in the worker command line.", nameof(pipeName));
+            }
+            else if (workerArguments!.IndexOfAny(InvalidArgumentCharacters) >= 0)
+            {
+                throw new ArgumentException("Worker arguments contain disallowed control characters.", nameof(workerArguments));
+            }
+
+            if (!File.Exists(workerExecutable))
+                throw new FileNotFoundException("Retro96 worker executable was not found.", workerExecutable);
+
+            if (!Directory.Exists(workerWorkingDirectory))
+                throw new DirectoryNotFoundException($"Worker working directory was not found: {workerWorkingDirectory}");
+
+            // Commit-based per-process limits. The Low-tier limit exceeds 4 GiB,
+            // which UIntPtr cannot represent in a 32-bit host.
+            long memoryLimit = GetWorkerMemoryLimit(mode);
+            if (!Environment.Is64BitProcess && (ulong)memoryLimit > uint.MaxValue)
+                throw new PlatformNotSupportedException("This trust mode's worker memory limit exceeds 4 GiB and requires a 64-bit broker process.");
+
             job = CreateJobObject(IntPtr.Zero, null);
             StartupDiagnostics.Step("HOST", "CreateJobObject result=" + job);
             if (job == IntPtr.Zero)
@@ -692,6 +784,24 @@ internal static class WindowsSecurity
                 int e = Marshal.GetLastWin32Error();
                 StartupDiagnostics.Win32Error("HOST", "SetInformationJobObject", e);
                 throw new Win32Exception(e, "SetInformationJobObject failed.");
+            }
+
+            var uiRestrictions = new JOBOBJECT_BASIC_UI_RESTRICTIONS
+            {
+                UIRestrictionsClass = JobObjectUILimitHandles |
+                                      JobObjectUILimitReadClipboard |
+                                      JobObjectUILimitSystemParameters |
+                                      JobObjectUILimitDisplaySettings |
+                                      JobObjectUILimitGlobalAtoms |
+                                      JobObjectUILimitExitWindows
+            };
+
+            if (!SetInformationJobObjectUi(job, JobObjectBasicUIRestrictions, ref uiRestrictions,
+                    (uint)Marshal.SizeOf<JOBOBJECT_BASIC_UI_RESTRICTIONS>()))
+            {
+                int e = Marshal.GetLastWin32Error();
+                StartupDiagnostics.Win32Error("HOST", "SetInformationJobObject(UI)", e);
+                throw new Win32Exception(e, "SetInformationJobObject UI restrictions failed.");
             }
 
             if (cpuRatePercent is < 0 or > 100)
@@ -723,7 +833,7 @@ internal static class WindowsSecurity
             IntPtr attrSize = IntPtr.Zero;
             InitializeProcThreadAttributeList(IntPtr.Zero, attributeCount, 0, ref attrSize);
             int queryError = Marshal.GetLastWin32Error();
-            if (attrSize == IntPtr.Zero)
+            if (attrSize == IntPtr.Zero || queryError != ErrorInsufficientBuffer)
             {
                 StartupDiagnostics.Win32Error("HOST", "InitializeProcThreadAttributeList(size)", queryError);
                 throw new Win32Exception(
@@ -738,6 +848,7 @@ internal static class WindowsSecurity
                 StartupDiagnostics.Win32Error("HOST", "InitializeProcThreadAttributeList", e);
                 throw new Win32Exception(e, "InitializeProcThreadAttributeList failed.");
             }
+            attrListInitialized = true;
 
             if (applyAppContainer)
             {
@@ -878,7 +989,7 @@ internal static class WindowsSecurity
         }
         finally
         {
-            try { if (attrList != IntPtr.Zero) DeleteProcThreadAttributeList(attrList); } catch { }
+            try { if (attrListInitialized && attrList != IntPtr.Zero) DeleteProcThreadAttributeList(attrList); } catch { }
             try { if (attrList != IntPtr.Zero) Marshal.FreeHGlobal(attrList); } catch { }
             try { if (securityCaps != IntPtr.Zero) Marshal.FreeHGlobal(securityCaps); } catch { }
             try { if (capsSid != IntPtr.Zero) LocalFree(capsSid); } catch { }

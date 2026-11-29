@@ -576,8 +576,27 @@ public static class StyleResolver
         {
             "upper-roman" => FormatRomanCounter(value, lowercase: false),
             "lower-roman" => FormatRomanCounter(value, lowercase: true),
+            "lower-greek" => FormatGreekCounter(value),
             _ => value.ToString(System.Globalization.CultureInfo.InvariantCulture)
         };
+
+    private static string FormatGreekCounter(int value)
+    {
+        string[] letters =
+            ["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ",
+             "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω"];
+        if (value <= 0)
+            return value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        var result = new System.Text.StringBuilder();
+        while (value > 0)
+        {
+            value--;
+            result.Insert(0, letters[value % letters.Length]);
+            value /= letters.Length;
+        }
+        return result.ToString();
+    }
 
     private static string FormatRomanCounter(int value, bool lowercase)
     {

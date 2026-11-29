@@ -1454,7 +1454,12 @@ public class NamedBugHeadlessTests
                 "<iframe src=\"inner.html\" width=\"300\" height=\"200\"></iframe>" +
                 "<p>after</p></body></html>");
             await File.WriteAllTextAsync(Path.Combine(dir, "inner.html"),
-                "<html><body bgcolor=\"#ffffff\"><h1>Inner Frame Content</h1>" +
+                "<html><head><style><!--\n" +
+                "P.firstborder:first-letter{border:20px solid red}" +
+                "P.bg2:first-letter{background:red}\n--></style></head>" +
+                "<body bgcolor=\"#ffffff\"><h1>Inner Frame Content</h1>" +
+                "<p class='firstborder' id='frame-border'>This first letter should be bordered in red.</p>" +
+                "<p class='bg2' id='frame-background'>This should have a red background on its first letter.</p>" +
                 "<script>document.write(\"<p>JS-RAN-IN-FRAME</p>\");</script>" +
                 "</body></html>");
 
@@ -1494,6 +1499,21 @@ public class NamedBugHeadlessTests
                 Check.That(content.AbsoluteUrl.EndsWith("/inner.html"),
                     "the frame's absolute URL resolved against the file base",
                     content.AbsoluteUrl);
+
+                var frameBorderElement = content.Document.ElementDescendants()
+                    .First(element => element.GetAttr("id") == "frame-border");
+                var frameBackgroundElement = content.Document.ElementDescendants()
+                    .First(element => element.GetAttr("id") == "frame-background");
+                var frameBorderLetter = content.RootBox.Descendants().First(box =>
+                    box.Element == frameBorderElement && box.StyleOverride != null);
+                var frameBackgroundLetter = content.RootBox.Descendants().First(box =>
+                    box.Element == frameBackgroundElement && box.StyleOverride != null);
+                Check.That(frameBorderLetter.BorderTop == 20f &&
+                           frameBorderLetter.StyleOverride?.BorderTopStyle == BorderStyleValue.Solid &&
+                           frameBorderLetter.StyleOverride.BorderTopColor == Color.Red,
+                    "the loaded frame document computes the RichInStyle first-letter border",
+                    $"width={frameBorderLetter.BorderTop}; style={frameBorderLetter.StyleOverride?.BorderTopStyle}; " +
+                    $"color={frameBorderLetter.StyleOverride?.BorderTopColor}");
             }
 
             // ── 3. Missing local file → era error page, never a silent blank.
@@ -1662,6 +1682,22 @@ public class NamedBugHeadlessTests
                 using var loader = new ResourceLoader(cookies);
                 using var frameBmp = LayoutHarness.Render(
                     content.Document, content.RootBox, cache, loader);
+                var frameBorderLetter = content.RootBox.Descendants().First(box =>
+                    box.Element?.GetAttr("id") == "frame-border" && box.StyleOverride != null);
+                var frameBackgroundLetter = content.RootBox.Descendants().First(box =>
+                    box.Element?.GetAttr("id") == "frame-background" && box.StyleOverride != null);
+                var borderPixel = frameBmp.GetPixel(
+                    (int)(frameBorderLetter.BorderRect.Left + 10f),
+                    (int)(frameBorderLetter.BorderRect.Top + 0.5f));
+                var backgroundPixel = frameBmp.GetPixel(
+                    (int)(frameBackgroundLetter.BorderRect.Left + 1f),
+                    (int)(frameBackgroundLetter.BorderRect.Top + 1f));
+                Check.That(borderPixel.R > 180 && borderPixel.G < 100 && borderPixel.B < 100,
+                    "the first-letter border is painted red in the loaded frame",
+                    $"pixel={borderPixel}; rect={frameBorderLetter.BorderRect}");
+                Check.That(backgroundPixel.R > 180 && backgroundPixel.G < 100 && backgroundPixel.B < 100,
+                    "the first-letter background is painted red in the loaded frame",
+                    $"pixel={backgroundPixel}; rect={frameBackgroundLetter.BorderRect}");
                 var bg = frameBmp.GetPixel(2, 2);
                 bool ink = false;
                 for (int y = 0; y < frameBmp.Height && !ink; y += 4)

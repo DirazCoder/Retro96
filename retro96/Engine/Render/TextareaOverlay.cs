@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using Retro96.Drawing;
 using SkiaSharp;
@@ -20,8 +21,9 @@ public static class TextareaOverlay
     private const float ScrollbarGutter = 14f;
 
     internal static string NormalizeFindTextWithSourceMap(
-        string source, out List<int> sourceMap)
+        string? source, out List<int> sourceMap)
     {
+        source ??= string.Empty;
         sourceMap = new List<int>(source.Length);
         var normalized = new StringBuilder(source.Length);
         int pendingWhitespaceSource = -1;
@@ -55,6 +57,10 @@ public static class TextareaOverlay
                                  int scrollLine = 0,
                                  int visibleLineCount = int.MaxValue)
     {
+        if (g == null || font == null || brush == null || lines == null || lines.Count == 0)
+            return;
+
+        text ??= string.Empty;
         using var format = new StringFormat(StringFormat.GenericTypographic)
         {
             FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces,
@@ -70,9 +76,8 @@ public static class TextareaOverlay
         for (int line = first; line < last; line++)
         {
             var (start, end) = lines[line];
-            if (end <= start) continue;
+            if (end <= start || start < 0 || end > text.Length) continue;
             float drawY = y + (line - scrollLine) * lineHeight;
-            if (drawY + lineHeight < y - lineHeight) continue;
             g.DrawStringWithoutLegacyStrokeBoost(text[start..end], font, brush,
                 new RectangleF(x, drawY, Math.Max(1f, width), lineHeight), format);
         }
@@ -88,6 +93,10 @@ public static class TextareaOverlay
                                    int scrollLine = 0,
                                    int visibleLineCount = int.MaxValue)
     {
+        if (canvas == null || font == null || paint == null || lines == null || lines.Count == 0)
+            return;
+
+        text ??= string.Empty;
         int first = Math.Max(0, scrollLine);
         int last = visibleLineCount == int.MaxValue
             ? lines.Count
@@ -95,16 +104,15 @@ public static class TextareaOverlay
         for (int line = first; line < last; line++)
         {
             var (start, end) = lines[line];
-            if (end <= start) continue;
+            if (end <= start || start < 0 || end > text.Length) continue;
             float drawY = y + (line - scrollLine) * lineHeight;
-            if (drawY + lineHeight < y - lineHeight) continue;
             float baseline = drawY + font.AscentPx;
             canvas.DrawText(text[start..end], x, baseline,
                 SKTextAlign.Left, font.SkFont, paint);
         }
     }
 
-    internal static Layout CalculateLayout(SKCanvas canvas, string text, Font font,
+    internal static Layout CalculateLayout(SKCanvas? canvas, string text, Font font,
                                            float faceWidth, float faceHeight, bool wrapOff)
     {
         text ??= string.Empty;
@@ -127,8 +135,9 @@ public static class TextareaOverlay
                 lineHeight, visibleLines, false, horizontal);
 
         float reservedTextWidth = MaxLineWidthSkia(text, font, reservedLines);
+        bool reservedHorizontal = wrapOff && reservedTextWidth > reservedViewport + 0.5f;
         return new Layout(reservedLines, reservedTextWidth,
-            reservedViewport, lineHeight, visibleLines, true, horizontal);
+            reservedViewport, lineHeight, visibleLines, true, reservedHorizontal);
     }
 
     private static List<(int Start, int End)> BreakLinesCoreSkia(
@@ -286,17 +295,12 @@ public static class TextareaOverlay
             faceHeight - 4f - (horizontal ? ScrollbarGutter : 0f));
         int visibleLines = Math.Max(1, (int)Math.Floor(availableHeight / lineHeight));
 
-        // No vertical scrollbar is necessary, so use the full text gutter.
         if (fullLines.Count <= visibleLines || faceWidth < 16f)
         {
             return new Layout(fullLines, fullTextWidth, fullViewport,
                 lineHeight, visibleLines, false, horizontal);
         }
 
-        // Once a bar is needed, reserve its gutter before wrapping. This is
-        // deliberately a two-pass calculation: using a narrower width can add
-        // lines, but if it somehow removes overflow we fall back to the full
-        // width rather than leaving an unnecessary scrollbar gutter.
         float reservedViewport = Math.Max(1f, fullViewport - ScrollbarGutter);
         var reservedLines = BreakLinesCore(g, text, font, reservedViewport, wrapOff);
         if (reservedLines.Count <= visibleLines)
@@ -306,8 +310,9 @@ public static class TextareaOverlay
         }
 
         float reservedTextWidth = MaxLineWidth(g, text, font, reservedLines);
+        bool reservedHorizontal = wrapOff && reservedTextWidth > reservedViewport + 0.5f;
         return new Layout(reservedLines, reservedTextWidth,
-            reservedViewport, lineHeight, visibleLines, true, horizontal);
+            reservedViewport, lineHeight, visibleLines, true, reservedHorizontal);
     }
 
     public static List<RectangleF> SelectionRects(
@@ -316,7 +321,7 @@ public static class TextareaOverlay
     {
         var rects = new List<RectangleF>();
         text ??= string.Empty;
-        if (selEnd <= selStart) return rects;
+        if (g == null || font == null || selEnd <= selStart) return rects;
 
         var layout = CalculateLayout(g, text, font, face.Width, face.Height, wrapOff);
         float textX = face.X + 3 - scrollX;
@@ -351,7 +356,7 @@ public static class TextareaOverlay
     {
         var rects = new List<RectangleF>();
         text ??= string.Empty;
-        if (selEnd <= selStart) return rects;
+        if (font == null || selEnd <= selStart) return rects;
 
         float textX = face.X + 3f - scrollX;
         float textY = face.Y + 2f - scrollY;
@@ -397,7 +402,6 @@ public static class TextareaOverlay
 
             if (breakAt == segmentStart)
             {
-                // Empty hard-break-separated line.
                 lines.Add((segmentStart, segmentStart));
             }
             else
@@ -409,7 +413,6 @@ public static class TextareaOverlay
             if (breakAt >= text.Length)
                 break;
 
-            // Consume exactly one logical newline. CRLF is one break.
             cursor = breakAt + 1;
             if (text[breakAt] == '\r' && cursor < text.Length && text[cursor] == '\n')
                 cursor++;
@@ -417,7 +420,6 @@ public static class TextareaOverlay
             segmentStart = cursor;
             if (segmentStart == text.Length)
             {
-                // Trailing newline creates the expected empty line after it.
                 lines.Add((text.Length, text.Length));
                 break;
             }
@@ -519,7 +521,16 @@ public static class TextareaOverlay
         while (p < end)
         {
             int next = NextTextElementBoundary(text, p, end);
-            if (string.IsNullOrWhiteSpace(text[p..next]))
+            bool allWs = true;
+            for (int i = p; i < next; i++)
+            {
+                if (!char.IsWhiteSpace(text[i]))
+                {
+                    allWs = false;
+                    break;
+                }
+            }
+            if (allWs)
                 best = next;
             p = next;
         }
@@ -529,7 +540,7 @@ public static class TextareaOverlay
     private static int NextTextElementBoundary(string text, int start, int end)
     {
         if (start >= end) return end;
-        var enumerator = System.Globalization.StringInfo.GetTextElementEnumerator(text, start);
+        var enumerator = StringInfo.GetTextElementEnumerator(text, start);
         if (!enumerator.MoveNext()) return Math.Min(end, start + 1);
         int next = enumerator.ElementIndex + enumerator.GetTextElement().Length;
         if (next <= start) next = start + 1;
