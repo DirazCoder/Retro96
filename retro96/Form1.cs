@@ -3452,7 +3452,7 @@ public partial class Form1 : Form
 
 <BR>
 
-<TABLE WIDTH=""600"" BORDER=""1"" CELLPADDING=""10"" CELLSPACING=""0"" BGCOLOR=""#F2F2F2"">
+<TABLE WIDTH=""600"" BORDER=""0"" STYLE=""border: 1px solid #AAB6C5"" CELLPADDING=""10"" CELLSPACING=""0"" BGCOLOR=""#F2F2F2"">
 <TR><TD ALIGN=""LEFT"">
 <FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>Search</B></FONT><BR>
 <FORM ACTION=""http://frogfind.com"" METHOD=""GET"">

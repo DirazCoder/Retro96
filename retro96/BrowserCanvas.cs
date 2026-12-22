@@ -160,7 +160,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private readonly Timer _blinkTimer = new() { Interval = 500 };
     private readonly Timer _jsTimer = new() { Interval = 16 };
     private readonly Timer _resizeReflowTimer = new() { Interval = 150 };
-    private readonly List<ContextMenuStrip> _contextMenus = new();
+    private readonly List<ToolStripDropDown> _contextMenus = new();
 
     private const int DeviceCapsVRefresh = 116;
 
@@ -285,7 +285,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private int _fieldClickCount;
 
     private DomElement? _contextElement;
-    private ContextMenuStrip? _openSelectMenu;
+    private ToolStripDropDown? _openSelectMenu;
 
     // In-page find state is backed by rendered text runs rather than just
     // Element.InnerText. This avoids duplicate matches on nested containers
@@ -1028,9 +1028,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// or showing a block changes the flow, so the whole tree must be
     /// rebuilt and re-applied.
     /// </summary>
+    // Set while JS timers run, so one tick costs at most one full reflow.
+    private bool _batchingReflow, _reflowQueued;
+
     public void ReflowDocument()
     {
         if (_document == null || _rootBox == null) return;
+        if (_batchingReflow) { _reflowQueued = true; return; }
         foreach (var element in _document.ElementDescendants())
             element.IsCompositedLayer = false;
         ReflowDocumentToStableViewport();
@@ -2224,7 +2228,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         int w = ClientSize.Width;
         int h = ClientSize.Height;
-        bool useTopLevelScrollbars = !IsTopLevelFrameset || IsGestureZoomActive;
+        bool useTopLevelScrollbars = !IsTopLevelFrameset;
         if (useTopLevelScrollbars && _showVerticalScrollbar)
             w = Math.Max(0, w - (int)TopScrollbarExtent);
         if (useTopLevelScrollbars && _showHorizontalScrollbar)
@@ -2236,13 +2240,19 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// This is deliberately different from the physical paint viewport so
     /// text wrapping/flow changes instead of scaling a screenshot. </summary>
     public System.Drawing.Size GetLayoutViewportSize()
-        => GetLayoutViewportSizeForScrollbarState(
+    {
+        if (IsGestureZoomActive &&
+            _lastLayoutWidth > 0 && _lastLayoutHeight > 0)
+            return new System.Drawing.Size(_lastLayoutWidth, _lastLayoutHeight);
+
+        return GetLayoutViewportSizeForScrollbarState(
             _showVerticalScrollbar, _showHorizontalScrollbar, _layoutZoom);
+    }
 
     private System.Drawing.Size GetLayoutViewportSizeForScrollbarState(
         bool verticalScrollbar, bool horizontalScrollbar, float zoom)
     {
-        bool useTopLevelScrollbars = !IsTopLevelFrameset || IsGestureZoomActive;
+        bool useTopLevelScrollbars = !IsTopLevelFrameset;
         int width = Math.Max(1, ClientSize.Width -
             (useTopLevelScrollbars && verticalScrollbar ? (int)TopScrollbarExtent : 0));
         int height = Math.Max(1, ClientSize.Height -
@@ -2522,6 +2532,39 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return recorder.EndRecording();
     }
 
+    /// <summary>For pages too big to cache at this zoom: rasterize only the
+    /// visible area offscreen, never straight to the GL framebuffer.</summary>
+    private static void DrawPictureViaViewport(
+        SKCanvas canvas, SKPicture picture, GRContext? gpuContext)
+    {
+        var bounds = canvas.DeviceClipBounds;
+        if (bounds.Width <= 0 || bounds.Height <= 0) return;
+
+        using var surface = gpuContext == null ? null : SKSurface.Create(gpuContext, true,
+            new SKImageInfo(bounds.Width, bounds.Height,
+                SKColorType.Bgra8888, SKAlphaType.Premul), 0);
+        if (surface == null)
+        {
+            canvas.DrawPicture(picture);
+            return;
+        }
+
+        var matrix = canvas.TotalMatrix;
+        matrix.TransX -= bounds.Left;
+        matrix.TransY -= bounds.Top;
+        surface.Canvas.Clear(SKColors.Transparent);
+        surface.Canvas.SetMatrix(matrix);
+        surface.Canvas.DrawPicture(picture);
+        surface.Canvas.Flush();
+
+        using var image = surface.Snapshot();
+        int state = canvas.Save();
+        canvas.ResetMatrix();
+        canvas.DrawImage(image, bounds.Left, bounds.Top,
+            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+        canvas.RestoreToCount(state);
+    }
+
     private static bool DrawRasterizedDisplayList(
         SKCanvas canvas,
         SKPicture picture,
@@ -2580,6 +2623,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private SKPicture? GetRootDisplayList(GRContext? gpuContext = null)
     {
+        Renderer.CrispRects = EffectiveZoom >= 1f;
         if (_displayListsDirty || _rootDisplayList == null)
         {
             _rootDisplayList?.Dispose();
@@ -2830,13 +2874,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 var picture = GetRootDisplayList(currentGpuContext);
                 if (picture != null)
                 {
-                    // Gesture scale is transient; keep vector playback instead
-                    // of rebuilding a full-page raster at every zoom step.
-                    if (IsGestureZoomActive ||
-                        !DrawRasterizedDisplayList(canvas, picture, currentGpuContext,
+                    // Gesture zoom must rasterize too: replaying straight to the
+                    // GL framebuffer drops the path-clipped borders.
+                    if (!DrawRasterizedDisplayList(canvas, picture, currentGpuContext,
                             _rootDisplayListSize.Width, _rootDisplayListSize.Height,
                             zoom, ref _rootRasterizedDisplayList))
-                        canvas.DrawPicture(picture);
+                        DrawPictureViaViewport(canvas, picture, currentGpuContext);
                 }
                 if (_rootBox != null)
                 {
@@ -2981,8 +3024,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (picture != null)
                 {
                     _frameRasterizedDisplayLists.TryGetValue(view, out var rasterized);
-                    if (!IsGestureZoomActive &&
-                        _frameDisplayListSizes.TryGetValue(view, out var pictureSize) &&
+                    if (_frameDisplayListSizes.TryGetValue(view, out var pictureSize) &&
                         DrawRasterizedDisplayList(canvas, picture, gpuContext,
                             pictureSize.Width, pictureSize.Height, EffectiveZoom,
                             ref rasterized))
@@ -2995,7 +3037,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                             _frameRasterizedDisplayLists[view] = rasterized;
                         else
                             _frameRasterizedDisplayLists.Remove(view);
-                        canvas.DrawPicture(picture);
+                        DrawPictureViaViewport(canvas, picture, gpuContext);
                     }
                 }
                 if (view.RootBox != null)
@@ -3855,13 +3897,50 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
+    // Occlusion testing walks most of the tree, and animated pages repaint
+    // constantly. Results are kept in document coordinates; a reflow makes new
+    // boxes, so old entries simply get collected.
+    private static readonly ConditionalWeakTable<LayoutBox,
+        Dictionary<(RectangleF Span, float ScrollX, float ScrollY), IReadOnlyList<RectangleF>>>
+        OverlayRectCache = new();
+
     private static IReadOnlyList<RectangleF> VisibleOverlayRects(
         LayoutBox box, RectangleF span, float offsetX, float offsetY,
         RectangleF? additionalClip = null)
     {
+        float scrollX = 0f, scrollY = 0f;
+        for (var current = box; current != null; current = current.Parent)
+        {
+            scrollX += current.ScrollOffsetX;
+            scrollY += current.ScrollOffsetY;
+        }
+
+        var entries = OverlayRectCache.GetOrCreateValue(box);
+        var key = (span, scrollX, scrollY);
+        if (!entries.TryGetValue(key, out var document))
+        {
+            // Moving text (tickers) adds a new span each step; don't hoard them.
+            if (entries.Count >= 8) entries.Clear();
+            entries[key] = document = ComputeOverlayRects(box, span);
+        }
+
+        var result = new List<RectangleF>(document.Count);
+        foreach (var source in document)
+        {
+            var rect = source;
+            rect.Offset(offsetX, offsetY);
+            if (additionalClip is { } clip)
+                rect = IntersectRect(rect, clip);
+            if (rect.Width > 0.01f && rect.Height > 0.01f)
+                result.Add(rect);
+        }
+        return result;
+    }
+
+    private static IReadOnlyList<RectangleF> ComputeOverlayRects(LayoutBox box, RectangleF span)
+    {
+        const float offsetX = 0f, offsetY = 0f;
         var initial = ClipOverlayRectToAncestors(box, span, offsetX, offsetY);
-        if (additionalClip is { } clip)
-            initial = IntersectRect(initial, clip);
         if (initial.Width <= 0.01f || initial.Height <= 0.01f)
             return Array.Empty<RectangleF>();
 
@@ -5791,6 +5870,19 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         Invalidate();
     }
 
+    public void ScrollElementIntoView(DomElement element, bool alignTop)
+    {
+        // Top-level page only: frame boxes are in their own frame's coordinates.
+        if (!ReferenceEquals(element.OwnerDocument(), _document) ||
+            element.LayoutBox is not { } box)
+            return;
+
+        var target = box.BorderRect;
+        float viewportHeight = GetViewportSize().Height / Math.Max(0.25f, EffectiveZoom);
+        float y = alignTop ? target.Top : target.Bottom - viewportHeight;
+        ScrollTo((int)_scrollOffset.X, (int)y);
+    }
+
     public void ScrollBy(float dx, float dy)
     {
         float x = float.IsFinite(_scrollOffset.X) ? _scrollOffset.X + dx : dx;
@@ -6165,10 +6257,38 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// the other scrollbar is needed; probing the four states avoids the old
     /// one-frame V/H oscillation during repeated zoom operations.
     /// </summary>
-    private bool ReflowDocumentToStableViewport()
+    private bool ReflowDocumentToStableViewport(bool preserveGestureViewport = false)
     {
         if (_document == null || _fontCache == null || _imageCache == null || _resourceLoader == null)
             return false;
+
+        if (preserveGestureViewport && IsGestureZoomActive &&
+            _lastLayoutWidth > 0 && _lastLayoutHeight > 0)
+        {
+            LayoutBox gestureRoot;
+            try
+            {
+                Engine.Css.StyleResolver.Resolve(_document, _lastLayoutWidth);
+                gestureRoot = LayoutEngineApi.BuildLayoutTree(
+                    _document, _lastLayoutWidth, _lastLayoutHeight);
+            }
+            catch (Exception ex)
+            {
+                Retro96.DebugLog.WriteException("Reflow page during gesture zoom", ex);
+                return false;
+            }
+
+            float gestureKeepScrollX = _scrollOffset.X;
+            float gestureKeepScrollY = _scrollOffset.Y;
+            ApplyRelayout(_document, gestureRoot);
+            UpdateScrollBars(scheduleReflow: false, recomputeVisibility: false);
+            if (float.IsFinite(gestureKeepScrollX))
+                _scrollOffset.X = Math.Max(0f, gestureKeepScrollX);
+            if (float.IsFinite(gestureKeepScrollY))
+                _scrollOffset.Y = Math.Max(0f, gestureKeepScrollY);
+            ClampScrollOffsetToDocument();
+            return true;
+        }
 
         float zoom = Math.Max(0.25f, _layoutZoom);
         var states = new (bool Vertical, bool Horizontal)[]
@@ -6181,6 +6301,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool stableV = false, stableH = false;
         int stableWidth = 0, stableHeight = 0;
         int stableScore = int.MaxValue;
+        bool stableIsLatest = false;
 
         foreach (var state in states.Distinct())
         {
@@ -6193,6 +6314,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             LayoutBox candidate;
             try { candidate = LayoutEngineApi.BuildLayoutTree(_document, vp.Width, vp.Height); }
             catch { continue; }
+            stableIsLatest = false;
 
             var extent = GetDocumentContentExtent(candidate, vp.Width, vp.Height);
             var expected = SolveScrollbarVisibility(
@@ -6211,7 +6333,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 stableWidth = vp.Width;
                 stableHeight = vp.Height;
                 stableScore = score;
+                stableIsLatest = true;
             }
+
+            // Timer-driven pages reflow many times a second. If the current
+            // scrollbar state still holds, don't lay out the other three.
+            if (stableIsLatest &&
+                state == (_showVerticalScrollbar, _showHorizontalScrollbar))
+                break;
         }
 
         LayoutBox? finalRoot = stableRoot;
@@ -6235,17 +6364,22 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (finalRoot == null)
             return false;
 
-        // The candidate was built with the selected viewport width. Re-resolve
-        // and rebuild once so the document's computed styles and the committed
-        // layout tree are guaranteed to describe the same viewport. Without this
-        // final synchronization, a multi-state probe could leave the DOM's style
-        // cache at the last probe width while painting the earlier centered tree.
-        try { Engine.Css.StyleResolver.Resolve(_document, finalWidth); } catch { }
-        try
+        // Rebuilding is only needed if a later probe overwrote the DOM's styles
+        // and layout boxes after the chosen candidate was built.
+        if (!stableIsLatest)
         {
-            finalRoot = LayoutEngineApi.BuildLayoutTree(_document, finalWidth, finalHeight);
+            // The candidate was built with the selected viewport width. Re-resolve
+            // and rebuild once so the document's computed styles and the committed
+            // layout tree are guaranteed to describe the same viewport. Without this
+            // final synchronization, a multi-state probe could leave the DOM's style
+            // cache at the last probe width while painting the earlier centered tree.
+            try { Engine.Css.StyleResolver.Resolve(_document, finalWidth); } catch { }
+            try
+            {
+                finalRoot = LayoutEngineApi.BuildLayoutTree(_document, finalWidth, finalHeight);
+            }
+            catch { return false; }
         }
-        catch { return false; }
 
         // Preserve the current document position across interaction-only
         // reflows. Re-centering immediately after ApplyRelayout could zero the
@@ -7596,8 +7730,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float styleViewportWidth = 800f;
                 if (ReferenceEquals(doc, _document))
                 {
-                    styleViewportWidth = Math.Max(1f,
-                        GetViewportSize().Width / Math.Max(0.25f, EffectiveZoom));
+                    styleViewportWidth = GetLayoutViewportSize().Width;
                 }
                 else if (TryFindFrameViewByDocument(doc, out _, out _, out var frameKey) &&
                          frameKey != null)
@@ -7654,7 +7787,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 //
                 // Use the same stable reflow used by resize/zoom so hover/active
                 // CSS can still change geometry without corrupting scroll state.
-                if (!ReflowDocumentToStableViewport())
+                if (!ReflowDocumentToStableViewport(preserveGestureViewport: IsGestureZoomActive))
                     throw new InvalidOperationException("Unable to rebuild the page for interaction state.");
             }
             else if (frameView != null && frameKey != null)
@@ -8045,7 +8178,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _focusedFrame = null;
         _keyboardFocusFrame = null;
         _hasKeyboardFocusContext = true;
-        var fixedHit = HitTestFixedPositionedBox(_rootBox,
+        var fixedHit = HitTestFixedPositionedBox(
             x - PaintScrollX, y - PaintScrollY);
         if (fixedHit != null)
         {
@@ -8345,7 +8478,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        UpdateOverflowScrollHover(e.Location);
+        if (_selecting)
+            TrackOverflowScrollHover(null);
+        else
+            UpdateOverflowScrollHover(e.Location);
 
         // A pressed link owns the mouse gesture from down to up.  Do not run
         // hover hit-testing or text-selection logic while it is captured: a
@@ -8377,7 +8513,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // AWT 1.0/1.1 has explicit mouse enter/exit events. Track the applet
         // under the pointer even when no button is pressed; dragging remains
         // captured by the pressed applet above.
-        if (_rootBox != null)
+        if (_rootBox != null && !_selecting)
         {
             float hx = e.X / EffectiveZoom + PaintScrollX;
             float hy = e.Y / EffectiveZoom + PaintScrollY;
@@ -8653,7 +8789,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             float y = e.Y / EffectiveZoom + PaintScrollY;
             LayoutBox? f = null;
             LayoutBox selectionRoot = _rootBox!;
-            var fixedSelectionRoot = HitTestFixedPositionedBox(_rootBox!,
+            var fixedSelectionRoot = HitTestFixedPositionedBox(
                 x - PaintScrollX, y - PaintScrollY);
             if (fixedSelectionRoot != null)
             {
@@ -8824,7 +8960,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _pressedControl.HasAttr("href") && ReferenceEquals(_pressedControlFrame, hoverFrame);
         bool selectionInteraction = (_selAnchor != null && _selFocus != null) || _selectAllPage;
         bool interactionRelayout = !fieldInteraction && !pressedLinkInteraction &&
-            !IsGestureZoomActive && !selectionInteraction && !skipHoverRelayout &&
+            !selectionInteraction && !skipHoverRelayout &&
             !IsZoomInteractionStabilizing;
         UpdateCssInteractionState(doc, element, doc.ActiveElement, doc.FocusedElement,
             relayout: interactionRelayout);
@@ -8841,8 +8977,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     TryGetFrameRelativeClientPoint(oldFrame, mx, my, out oldClientX, out oldClientY);
                 oldJs?.FireEvent(_lastHoveredElement, "onmouseout",
                     oldJs.CreateMouseEvent("onmouseout", oldClientX, oldClientY, 0));
-                bool hoverRelayout = !IsGestureZoomActive &&
-                    !skipHoverRelayout &&
+                bool hoverRelayout = !skipHoverRelayout &&
                     !IsZoomInteractionStabilizing &&
                     _selAnchor == null && _selFocus == null && !_selectAllPage;
                 if (oldFrame != null)
@@ -9478,35 +9613,20 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return box;
     }
 
-    private static LayoutBox? HitTestFixedPositionedBox(
-        LayoutBox root, float viewportX, float viewportY)
+    private LayoutBox? HitTestFixedPositionedBox(float viewportX, float viewportY)
     {
-        var fixedRoots = new List<LayoutBox>();
-        foreach (var candidate in root.Descendants())
+        if (_rootBox == null) return null;
+        if (!_rootFixedBoxesCached)
         {
-            if (candidate.Element?.Style?.Position != PositionValue.Fixed ||
-                !ReferenceEquals(candidate.Element.LayoutBox, candidate))
-                continue;
-
-            bool insideFixedAncestor = false;
-            for (var ancestor = candidate.Parent; ancestor != null; ancestor = ancestor.Parent)
-            {
-                if (ancestor.Element?.Style?.Position == PositionValue.Fixed &&
-                    ReferenceEquals(ancestor.Element.LayoutBox, ancestor))
-                {
-                    insideFixedAncestor = true;
-                    break;
-                }
-            }
-            if (!insideFixedAncestor)
-                fixedRoots.Add(candidate);
+            _rootFixedBoxes.AddRange(Renderer.CollectTopLevelFixedBoxes(_rootBox));
+            _rootFixedBoxesCached = true;
         }
 
         // Fixed boxes paint above the scrolled document. Test them back-to-front
         // so hit-testing follows that same stacking order.
-        for (int i = fixedRoots.Count - 1; i >= 0; i--)
+        for (int i = _rootFixedBoxes.Count - 1; i >= 0; i--)
         {
-            var hit = HitTestDeepestBox(fixedRoots[i], viewportX, viewportY);
+            var hit = HitTestDeepestBox(_rootFixedBoxes[i], viewportX, viewportY);
             if (hit != null)
                 return hit;
         }
@@ -9833,8 +9953,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             var hoverJs = _lastHoveredFrame?.Interpreter ?? _jsInterpreter;
             hoverJs?.FireEvent(_lastHoveredElement, "onmouseout");
-            bool hoverRelayout = !IsGestureZoomActive &&
-                !IsZoomInteractionStabilizing &&
+            bool hoverRelayout = !IsZoomInteractionStabilizing &&
                 _selAnchor == null && _selFocus == null && !_selectAllPage;
             if (_lastHoveredFrame != null)
                 UpdateCssInteractionState(_lastHoveredFrame.Document, null,
@@ -10363,7 +10482,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         catch { try { menu.Dispose(); } catch { } }
     }
 
-    private void TrackMenu(ContextMenuStrip menu)
+    private void TrackMenu(ToolStripDropDown menu)
     {
         _contextMenus.Add(menu);
         menu.Closed += (s, e) =>
@@ -10374,7 +10493,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         };
     }
 
-    private void RemoveMenu(ContextMenuStrip menu)
+    private void RemoveMenu(ToolStripDropDown menu)
     {
         if (_contextMenus.Remove(menu))
         {
@@ -11808,16 +11927,19 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                       ?? options.FirstOrDefault();
 
         CloseOpenSelectMenu();
-        var menu = new ContextMenuStrip
+        // A bare drop-down, not a ContextMenuStrip: menu margins don't fit a list.
+        var menu = new ToolStripDropDown
         {
             // Keep the popup open while the pointer merely leaves its bounds,
             // while restoring normal dismissal for a committed item click or
             // a click elsewhere on the page.  AutoClose=true does exactly that
             // without making simple pointer travel outside the popup dismiss it.
-            AutoClose = true
+            AutoClose = true,
+            DropShadowEnabled = false,
+            Padding = new Padding(1),
+            Renderer = new ClassicPopupRenderer()
         };
         _openSelectMenu = menu;
-        const int popupWidth = 220;
         const int popupMaxHeight = 360;
         int selectedIndex = Math.Max(0, options.IndexOf(currentOpt!));
         ListBox optionList;
@@ -11897,10 +12019,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return;
                 }
 
-                e.DrawBackground();
-                e.Graphics.DrawString((string)list.Items[e.Index]!,
-                    list.Font, System.Drawing.Brushes.Black, left, e.Bounds.Top + 1f);
-                e.DrawFocusRectangle();
+                bool highlighted = (e.State & DrawItemState.Selected) != 0;
+                using var rowBrush = new System.Drawing.SolidBrush(highlighted
+                    ? System.Drawing.Color.Navy : System.Drawing.Color.White);
+                e.Graphics.FillRectangle(rowBrush, e.Bounds);
+                e.Graphics.DrawString((string)list.Items[e.Index]!, list.Font,
+                    highlighted ? System.Drawing.Brushes.White : System.Drawing.Brushes.Black,
+                    left, e.Bounds.Top + 1f);
             };
             list.MouseClick += (_, e) =>
             {
@@ -11957,12 +12082,31 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             menu.Close(ToolStripDropDownCloseReason.ItemClicked);
         }
 
-        optionList.Font = Font;
+        var anchorRoot = frameView != null ? frameView.RootBox : _rootBox;
+        var anchor = anchorRoot != null ? FindBoxForElement(anchorRoot, select) : null;
+        float popupZoom = Math.Max(0.25f, EffectiveZoom);
+        var popupFont = new System.Drawing.Font("Microsoft Sans Serif",
+            Math.Max(8f, (select.Style?.FontSize ?? 13f) * popupZoom),
+            System.Drawing.GraphicsUnit.Pixel);
+        menu.Disposed += (_, _) => popupFont.Dispose();
+        optionList.Font = popupFont;
+        optionList.BackColor = System.Drawing.Color.White;
+        optionList.ForeColor = System.Drawing.Color.Black;
+        if (optionList.DrawMode == DrawMode.OwnerDrawFixed)
+            optionList.ItemHeight = Math.Min(255, popupFont.Height + 2);
+        // Opt out of visual styles so the scrollbar is the old 3-D kind.
+        optionList.HandleCreated += (_, _) => SetWindowTheme(optionList.Handle, "", "");
         optionList.IntegralHeight = false;
         int rowHeight = Math.Max(1, optionList.ItemHeight);
         int visibleRows = Math.Max(1, Math.Min(isMultiple ? options.Count : rows.Count,
             (popupMaxHeight - 4) / rowHeight));
         int popupHeight = visibleRows * rowHeight + 4;
+        // As wide as the control, or wider if a label needs it.
+        int popupWidth = (int)Math.Ceiling((anchor?.BorderRect.Width ?? 150f) * popupZoom);
+        foreach (var row in rows)
+            popupWidth = Math.Max(popupWidth,
+                TextRenderer.MeasureText(row.Label, popupFont).Width + (int)row.Indent
+                + SystemInformation.VerticalScrollBarWidth + 6);
         optionList.Size = new System.Drawing.Size(popupWidth, popupHeight);
         var host = new ToolStripControlHost(optionList)
         {
@@ -11972,6 +12116,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             Size = optionList.Size
         };
         menu.Items.Add(host);
+        menu.Opened += (_, _) => optionList.Focus(); // for the mouse wheel
         menu.Disposed += (s, e) =>
         {
             if (ReferenceEquals(_openSelectMenu, menu))
@@ -12023,6 +12168,20 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         TrackMenu(menu);
         menu.Show(this, pt);
+    }
+
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr window, string appName, string idList);
+
+    /// <summary>A flat white list with a 1px black edge, like a 90s combo box.</summary>
+    private sealed class ClassicPopupRenderer : ToolStripRenderer
+    {
+        protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e) =>
+            e.Graphics.Clear(System.Drawing.Color.White);
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) =>
+            e.Graphics.DrawRectangle(System.Drawing.Pens.Black,
+                0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
     }
 
     private bool TryGetFrameRelativeClientPoint(FrameView target, float pageX, float pageY,
@@ -12562,19 +12721,37 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
 
-        _jsInterpreter?.TickTimers();
+        // A modal dialog inside a timer re-enters this tick; only the outer one flushes.
+        bool outerBatch = !_batchingReflow;
+        _batchingReflow = true;
+        try
+        {
+            _jsInterpreter?.TickTimers();
 
-        // Frame scripts run on their own interpreters — tick those too, or
-        // a setTimeout loop inside an iframe (a clock widget) never fires.
-        // A timer callback can navigate/rebuild the frame tree, which mutates
-        // _frames while this callback is running. Snapshot the views first so
-        // that navigation from a timer cannot invalidate the dictionary
-        // enumerator and crash the WinForms UI timer.
-        var frameViews = new List<FrameView>();
-        foreach (var view in _frames.Values)
-            CollectFrameViews(view, frameViews);
-        foreach (var view in frameViews)
-            view.Interpreter?.TickTimers();
+            // Frame scripts run on their own interpreters — tick those too, or
+            // a setTimeout loop inside an iframe (a clock widget) never fires.
+            // A timer callback can navigate/rebuild the frame tree, which mutates
+            // _frames while this callback is running. Snapshot the views first so
+            // that navigation from a timer cannot invalidate the dictionary
+            // enumerator and crash the WinForms UI timer.
+            var frameViews = new List<FrameView>();
+            foreach (var view in _frames.Values)
+                CollectFrameViews(view, frameViews);
+            foreach (var view in frameViews)
+                view.Interpreter?.TickTimers();
+        }
+        finally
+        {
+            if (outerBatch)
+            {
+                _batchingReflow = false;
+                if (_reflowQueued)
+                {
+                    _reflowQueued = false;
+                    ReflowDocument();
+                }
+            }
+        }
 
         var statusJs = _lastHoveredFrame?.Interpreter ?? _jsInterpreter;
         var status = statusJs?.WindowObject?.Get("status");
@@ -12611,9 +12788,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     public float VisualZoomFactor => EffectiveZoom;
 
     /// <summary>Move the shared discrete zoom ladder by one step for toolbar,
-    /// menu, keyboard, or other control-driven zoom.  Control zoom is intentionally
+    /// menu, keyboard, or other control-driven zoom. Control zoom is intentionally
     /// independent from the pointer-gesture zoom layer: it reads and changes only
-    /// the committed layout zoom.  Starting a control zoom therefore does not inherit
+    /// the committed layout zoom. Starting a control zoom therefore does not inherit
     /// a temporary Ctrl+wheel scale or pan.
     /// </summary>
     public bool ChangeZoomStep(int direction, System.Drawing.Point? anchorClient = null)
@@ -12646,9 +12823,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float previousGesturePanX = _gesturePanX;
         float previousGesturePanY = _gesturePanY;
 
-        // This method is the committed/control zoom path.  A Ctrl+wheel gesture
+        // This method is the committed/control zoom path. A Ctrl+wheel gesture
         // lives in its own visual transform and must never become the input value
-        // for a button/menu zoom.  Clear that temporary layer before calculating
+        // for a button/menu zoom. Clear that temporary layer before calculating
         // the control anchor so the control operation is based strictly on the
         // committed layout zoom.
         bool hadGestureZoom = Math.Abs(previousGesture - 1f) >= 0.0005f ||
@@ -12710,7 +12887,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
         }
 
-        // Control/menu zoom owns only the committed layout scale.  Gesture zoom
+        // Control/menu zoom owns only the committed layout scale. Gesture zoom
         // was cleared above and is never folded into this value.
         _layoutZoom = next;
         _gestureZoom = 1f;
@@ -12806,6 +12983,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _gesturePanX = 0f;
         _gesturePanY = 0f;
         _lastGesturePoint = clientPoint;
+        _skipHoverRelayoutOnceAfterZoom = false;
+        _zoomInteractionStabilizeUntilTicks = 0;
 
         float effectiveAfter = Math.Max(0.0001f, EffectiveZoom);
         float nextScrollX = docX - clientPoint.X / effectiveAfter;
@@ -12815,7 +12994,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         ClampScrollOffsetToDocument();
         _resizeReflowTimer.Stop();
-        _zoomInteractionStabilizeUntilTicks = Environment.TickCount64 + 1200;
         UpdateScrollBars(
             scheduleReflow: false,
             recomputeVisibility: !IsGestureZoomActive);

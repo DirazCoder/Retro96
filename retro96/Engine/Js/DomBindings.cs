@@ -187,6 +187,43 @@ public sealed class DocumentBindingsState
         return true;
     }
 
+    /// <summary>Moves an already-placed absolute box without a reflow. Only
+    /// inside a clipping ancestor, so the document extent can't change.</summary>
+    public bool TryMovePositioned(
+        DomElement element, string property, float value,
+        IReadOnlyDictionary<string, string> currentDeclarations)
+    {
+        if (_reflowPending || property is not ("left" or "top") || !float.IsFinite(value) ||
+            element.Style is not { Position: PositionValue.Absolute, Right: null, Bottom: null } style ||
+            element.LayoutBox is not { IsAbsolutelyPositioned: true } box ||
+            // auto width depends on "left" unless the text can't wrap
+            style.Width == null && style.WhiteSpace != WhiteSpaceValue.Nowrap ||
+            !InlinePixelDeclarationMatchesStyle(element, property, currentDeclarations))
+            return false;
+
+        float? old = property == "left" ? style.Left : style.Top;
+        if (old == null) return false;
+
+        bool clipped = false;
+        for (var p = element.Parent as DomElement; p != null; p = p.Parent as DomElement)
+        {
+            if (p.TagName is "body" or "html" || p.Style is not { } parentStyle) continue;
+            if (parentStyle.Overflow is OverflowValue.Scroll or OverflowValue.Auto) return false;
+            clipped |= parentStyle.Overflow == OverflowValue.Hidden;
+        }
+        if (!clipped) return false;
+
+        float delta = value - old.Value;
+        if (property == "left") style.Left = value; else style.Top = value;
+        if (delta != 0f)
+        {
+            Retro96.Engine.Layout.LayoutEngine.OffsetBoxTree(
+                box, property == "left" ? delta : 0f, property == "top" ? delta : 0f);
+            Canvas?.RequestRerender();
+        }
+        return true;
+    }
+
     public bool RequestPaintOnlyClassUpdate(DomElement element, string newClass)
     {
         if (_reflowPending ||
@@ -262,7 +299,7 @@ public sealed class DocumentBindingsState
     }
 
     private static bool IsPaintOnlyStyleProperty(string property) =>
-        property is "visibility" or "color" or "background-color" or
+        property is "visibility" or "color" or "background-color" or "z-index" or
             "background-repeat" or "background-position" or "text-decoration" or
             "outline-color" or "outline-style" or "outline-width";
 
@@ -3190,6 +3227,15 @@ public static class DomBindings
                         : JsValue.FromObject(WrapNode(child));
                 }, _scope, "insertBefore"));
 
+            if (name == "scrollIntoView")
+                return JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    EnsureLayoutForGeometryRead();
+                    _canvas?.ScrollElementIntoView(
+                        _element, args.Length == 0 || args[0].ToBoolean());
+                    return JsValue.Undefined;
+                }, _scope, "scrollIntoView"));
+
             if (name == "removeChild")
                 return JsValue.FromFunction(new JsFunction((self, args) =>
                 {
@@ -3634,7 +3680,8 @@ public static class DomBindings
             bool fastVisualUpdate =
                 (key == "left" || key == "top" || key == "width" || key == "height") &&
                 TryParsePixelLength(v, out float pixelValue) &&
-                _state?.RequestCompositedGeometryUpdate(_element, key, pixelValue, decls) == true;
+                (_state?.RequestCompositedGeometryUpdate(_element, key, pixelValue, decls) == true ||
+                 _state?.TryMovePositioned(_element, key, pixelValue, decls) == true);
             if (v.Length == 0 || v.Equals("null", StringComparison.OrdinalIgnoreCase) ||
                 v.Equals("undefined", StringComparison.OrdinalIgnoreCase))
                 decls.Remove(key);

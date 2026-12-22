@@ -266,8 +266,24 @@ public static class LayoutEngine
                             && elem.TagName != "br"
                             && elem.TagName != "wbr")
                         {
-                            result.AddRange(GenerateBoxes(elem, parentBox,
-                                containingWidth, parentIsPre));
+                            var inlineChildren = GenerateBoxes(elem, parentBox,
+                                containingWidth, parentIsPre);
+                            if (inlineChildren.Count > 0)
+                            {
+                                if (inlineChildren[0].Element != elem)
+                                {
+                                    inlineChildren[0].InlineWrapperMarginLeft += style.MarginLeftPercent.HasValue
+                                        ? containingWidth * style.MarginLeftPercent.Value / 100f
+                                        : style.MarginLeft;
+                                }
+                                if (inlineChildren[^1].Element != elem)
+                                {
+                                    inlineChildren[^1].InlineWrapperMarginRight += style.MarginRightPercent.HasValue
+                                        ? containingWidth * style.MarginRightPercent.Value / 100f
+                                        : style.MarginRight;
+                                }
+                            }
+                            result.AddRange(inlineChildren);
                             break;
                         }
 
@@ -1647,8 +1663,16 @@ public static class LayoutEngine
             }
         }
 
+        LayoutPositionedChildren(box, contentX, currentY + prevMarginBottom);
+    }
+
+    /// <summary>Places absolute/fixed children and applies relative offsets.
+    /// Every block formatter must call this after its in-flow pass.</summary>
+    internal static void LayoutPositionedChildren(LayoutBox box, float contentX, float staticY)
+    {
         foreach (var child in box.Children.Where(c => c.IsAbsolutelyPositioned))
         {
+            ResolveBoxPercentages(child, box.Width);
             var st = child.Element?.Style;
 
             if (st?.Left == null && st?.LeftPercent == null &&
@@ -1656,7 +1680,7 @@ public static class LayoutEngine
                 child.X = contentX;
             if (st?.Top == null && st?.TopPercent == null &&
                 st?.Bottom == null && st?.BottomPercent == null)
-                child.Y = currentY + prevMarginBottom;
+                child.Y = staticY;
 
             var positionedContainingBlock = st?.Position == PositionValue.Fixed
                 ? FindViewportContainingBlock(box)
@@ -1672,6 +1696,15 @@ public static class LayoutEngine
                     positionedContainingBlock.Width - child.MarginLeft -
                     child.MarginRight - chrome);
                 child.Width = TableLayout.MeasureShrinkToFitContentWidth(child, available);
+            }
+            if (st?.HeightPercent is { } heightPercent)
+            {
+                float basis = st.Position == PositionValue.Fixed &&
+                    positionedContainingBlock.ViewportHeight > 0f
+                        ? positionedContainingBlock.ViewportHeight
+                        : positionedContainingBlock.Height + positionedContainingBlock.PaddingTop
+                            + positionedContainingBlock.PaddingBottom;
+                if (basis > 0f) child.Height = basis * heightPercent / 100f;
             }
             LayoutBlock(child, positionedContainingBlock.Width, positionedContainingBlock.Height);
             LayoutAbsolute(child, positionedContainingBlock);
@@ -2139,7 +2172,7 @@ public static class LayoutEngine
         _ => false
     };
 
-    private static void OffsetBoxTree(LayoutBox box, float dx, float dy)
+    internal static void OffsetBoxTree(LayoutBox box, float dx, float dy)
     {
         if (dx == 0f && dy == 0f) return;
 
