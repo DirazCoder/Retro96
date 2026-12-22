@@ -15,10 +15,16 @@ public static class ErrorPage
                     .Replace("'", "&#39;");
     }
 
+    /// <summary>The engine has no word-wrap property, so long URLs need
+    /// explicit break points. Takes already-escaped text.</summary>
+    private static string Breakable(string escaped) =>
+        escaped.Replace("/", "/<wbr>").Replace("?", "?<wbr>")
+               .Replace("&amp;", "&amp;<wbr>").Replace("<<wbr>", "<");
+
     private static string Footer => @"
 <div class=""footer"">
-  <span>&copy; DirazCoder 2026</span>
   <a href=""retro96://home"">Home</a>
+  <span>&copy; DirazCoder 2026</span>
 </div>";
 
     private static string MakePageShell(string titleColor, string titleText, string bodyContent) => $@"<!DOCTYPE HTML PUBLIC ""-//W3C//DTD HTML 4.01//EN"" ""http://www.w3.org/TR/html4/strict.dtd"">
@@ -35,7 +41,6 @@ public static class ErrorPage
     .brand {{ float: right; color: #dbe6f2; font-size: 9pt; font-weight: bold; }}
     .content {{ padding: 18px; }}
     .warning {{ margin-bottom: 16px; border: 1px solid #c5cfdb; background-color: #f2f5f9; }}
-    .warning-mark {{ float: left; width: 5px; margin-right: 10px; background-color: {titleColor}; }}
     .warning-copy {{ padding: 8px; }}
     .warning-title {{ color: #202833; font-weight: bold; }}
     .warning-subtitle {{ color: #526579; font-size: 9pt; }}
@@ -65,9 +70,8 @@ public static class ErrorPage
 </html>";
 
     private static string WarningBanner(string title, string subtitle, string border, string fg) => $@"
-<div class=""warning"">
-  <div class=""warning-mark"" style=""background-color: {border}"">&nbsp;</div>
-  <div class=""warning-copy"">
+<div class=""warning"" style=""border-left: 5px solid {border}"">
+    <div class=""warning-copy"">
     <span class=""warning-title"" style=""color: {fg}"">{EscapeHtml(title)}</span><br>
     <span class=""warning-subtitle"">{EscapeHtml(subtitle)}</span>
   </div>
@@ -83,7 +87,7 @@ public static class ErrorPage
         string body = $@"
 {WarningBanner("Unable to Connect", "A network connection could not be established.", "#cc0000", "#800000")}
 <p><b>Requested address:</b></p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <p><b>The technical reason:</b> {escapedMessage}</p>
 <hr>
 <p><b>Here are a few things you can try to fix this:</b></p>
@@ -130,7 +134,7 @@ public static class ErrorPage
 <p><b><span class=""lead"">Heads up!</span></b> This site's security certificate couldn't be verified.
 Proceeding could expose your personal info to prying eyes.</p>
 <hr>
-<p><b>URL:</b> <code class=""code"">{escapedUrl}</code></p>
+<p><b>URL:</b> <code class=""code"">{Breakable(escapedUrl)}</code></p>
 <p><b>What went wrong:</b> {escapedMessage}</p>
 <p>A valid certificate is how a website proves it is who it claims to be.
 Without one, your connection isn't secure, and someone else might be able to
@@ -155,7 +159,7 @@ read the information you send.</p>
         string escapedUrl = EscapeHtml(url);
         string body = $@"
 {WarningBanner("Connection Timed Out", "The server did not respond in time.", "#cc0000", "#800000")}
-<p>The server at <b><code class=""code"">{escapedUrl}</code></b> did not respond before the connection timed out.</p>
+<p>The server at <b><code class=""code"">{Breakable(escapedUrl)}</code></b> did not respond before the connection timed out.</p>
 <p>I waited as long as I could, but eventually had to give up.</p>
 <hr>
 <p><b>Why did this happen?</b></p>
@@ -178,7 +182,7 @@ read the information you send.</p>
         string body = $@"
 {WarningBanner("Redirect Loop Detected", "The page redirected too many times.", "#cc0000", "#800000")}
 <p>To prevent an endless loop, Retro96 stopped loading this page after repeated redirects.</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <p>The page redirected more than <b>5 times</b>. This is almost always a mistake
 on the website's end.</p>
 <hr>
@@ -196,7 +200,7 @@ administrator know so they can fix their server configuration.</p>";
         string body = $@"
 {WarningBanner("404 \u2014 Page Not Found", "The requested URL could not be found on the server.", "#cc0000", "#800000")}
 <p>The page or file you're looking for doesn't seem to exist:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <hr>
 <p><b>Here are some ideas:</b></p>
 <ul>
@@ -217,7 +221,7 @@ administrator know so they can fix their server configuration.</p>";
         string body = $@"
 {WarningBanner("403 \u2014 Access Denied", "You do not have permission to view this page.", "#cc0000", "#800000")}
 <p>Sorry, you don't have permission to view this page.</p>
-<p><b>URL:</b> <code class=""code"">{escapedUrl}</code></p>
+<p><b>URL:</b> <code class=""code"">{Breakable(escapedUrl)}</code></p>
 <p>The server understood the request, but it's refusing to show you anything. This could be because:</p>
 <ul>
   <li>You need to log in to see this page.</li>
@@ -242,7 +246,7 @@ administrator know so they can fix their server configuration.</p>";
         string body = $@"
 {WarningBanner("500 \u2014 Internal Server Error", "Something went wrong on the server.", "#cc0000", "#800000")}
 <p>The server encountered an error and could not finish loading this page.</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 {detailHtml}
 <hr>
 <p><b>This isn't a problem with Retro96.</b> The site's code likely crashed.</p>
@@ -263,7 +267,7 @@ administrator know so they can fix their server configuration.</p>";
         string body = $@"
 {WarningBanner("Invalid Address", "The address you entered could not be parsed.", "#cc0000", "#800000")}
 <p>I can't open this address because it doesn't look quite right:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <p><b>Common mistakes to look out for:</b></p>
 <ul>
   <li>Forgetting the <code class=""code"">http://</code> at the very beginning.</li>
@@ -312,7 +316,7 @@ administrator know so they can fix their server configuration.</p>";
         string body = $@"
 {WarningBanner("Protocol Not Supported", "Retro96 does not know how to handle this URL scheme.", "#cc0000", "#800000")}
 <p>I'm not sure how to open this kind of address:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <p>The <b><code class=""code"">{escapedProtocol}://</code></b> part of that link isn't something I know how to handle.</p>
 <hr>
 <p><b>Here's what I can handle:</b></p>
@@ -401,7 +405,7 @@ Once it's set up, <a href=""retro96://reload""><b>reload this page</b></a>.</p>
         string body = $@"
 {WarningBanner("FTP Error", "The FTP server could not be contacted or returned an error.", "#cc0000", "#800000")}
 <p class=""lead"">I ran into a snag while trying to connect to this FTP server:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <p><b>The server said:</b> {escapedMessage}</p>
 <hr>
 <p><b>Things to check:</b></p>
@@ -427,7 +431,7 @@ Once it's set up, <a href=""retro96://reload""><b>reload this page</b></a>.</p>
         string body = $@"
 {WarningBanner("400 \u2014 Bad Request", "The server could not understand the request.", "#cc0000", "#800000")}
 <p>The server couldn't understand the request I sent for this address:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 {detailHtml}
 <hr>
 <p>This usually means the address was typed in a way the server refuses to
@@ -450,7 +454,7 @@ understand. Look out for weird characters and try again.</p>
 {WarningBanner("401 \u2014 Authorization Required", "This site requires a username and password.", "#cc9900", "#996600")}
 <p class=""lead"">The server at this address is asking for a username and password before it
 will let you in:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 {realmHtml}
 <hr>
 <p>Type your login details into the prompt, or hit <b>Cancel</b> to stay where
@@ -469,7 +473,7 @@ to the site's admin.</p>
         string body = $@"
 {WarningBanner("503 \u2014 Service Unavailable", "The server is temporarily unavailable.", "#cc9900", "#996600")}
 <p class=""lead"">The server is temporarily refusing to handle requests for this page:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <p>Don't worry, this is usually temporary! The server might just be overwhelmed
 with visitors or down for a quick tune-up.</p>
 <hr>
@@ -488,7 +492,7 @@ with visitors or down for a quick tune-up.</p>
         string body = $@"
 {WarningBanner(statusText, "The server returned an unexpected status code.", "#cc0000", "#800000")}
 <p class=""lead"">The server responded with an unexpected status code (<b>{statusCode}</b>) for:</p>
-<blockquote><code class=""code""><b>{escapedUrl}</b></code></blockquote>
+<blockquote><code class=""code""><b>{Breakable(escapedUrl)}</b></code></blockquote>
 <hr>
 <p>If the server included any extra info, it will be shown below:</p>";
         return MakePageShell("#000080", statusText, body);

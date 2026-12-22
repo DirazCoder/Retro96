@@ -908,6 +908,7 @@ public static class TableLayout
         }
 
         cell.Height = Math.Max(0f, floatBottom - contentY);
+        LayoutEngine.LayoutPositionedChildren(cell, contentX, currentY);
     }
 
     private static void ResolveChildPercentageWidth(LayoutBox child, float contentW)
@@ -1020,6 +1021,7 @@ public static class TableLayout
 
         if (box.Height <= 0f)
             box.Height = Math.Max(0f, currentY - contentY);
+        LayoutEngine.LayoutPositionedChildren(box, contentX, currentY);
     }
 
     private static void AlignBlockChild(
@@ -1193,6 +1195,15 @@ public static class TableLayout
 
     private static string ResolveVAlign(DomElement? cellElem, DomElement? rowElem)
     {
+        if (cellElem?.Style is { OwnVerticalAlign: true } css)
+            return css.VerticalAlign switch
+            {
+                VerticalAlign.Top => "top",
+                VerticalAlign.Bottom => "bottom",
+                VerticalAlign.Middle => "middle",
+                _ => "baseline"
+            };
+
         string? v = cellElem?.GetAttr("valign")?.Trim().ToLowerInvariant();
         if (string.IsNullOrEmpty(v))
             v = rowElem?.GetAttr("valign")?.Trim().ToLowerInvariant();

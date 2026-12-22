@@ -835,8 +835,8 @@ public static class InlineLayout
                                   || frag.ReplacedImage != null;
                     items.Add(new MeasuredItem(frag, w, h, asc, contentHeight, leadingTop,
                         GetVAlignMode(frag), atomic,
-                        atomic || isFirstLetter ? frag.MarginLeft : 0f,
-                        atomic || isFirstLetter ? frag.MarginRight : 0f));
+                        atomic || isFirstLetter ? frag.MarginLeft : frag.InlineWrapperMarginLeft,
+                        atomic || isFirstLetter ? frag.MarginRight : frag.InlineWrapperMarginRight));
                     lastWasSpace = isSpace;
                 }
             }
@@ -904,10 +904,12 @@ public static class InlineLayout
             item.Box.BorderRight = borderRight;
 
             float marginLeft = firstFragment
-                ? style.MarginLeft + (style.MarginLeftPercent ?? 0f) * containerWidth / 100f
+                ? item.MarginL + style.MarginLeft +
+                    (style.MarginLeftPercent ?? 0f) * containerWidth / 100f
                 : item.MarginL;
             float marginRight = lastFragment
-                ? style.MarginRight + (style.MarginRightPercent ?? 0f) * containerWidth / 100f
+                ? item.MarginR + style.MarginRight +
+                    (style.MarginRightPercent ?? 0f) * containerWidth / 100f
                 : item.MarginR;
             items[i] = item with
             {
@@ -1280,6 +1282,8 @@ public static class InlineLayout
             if (preFrags.Count == 0)
                 return new List<LayoutBox> { box };
 
+            preFrags[0].InlineWrapperMarginLeft = box.InlineWrapperMarginLeft;
+            preFrags[^1].InlineWrapperMarginRight = box.InlineWrapperMarginRight;
             parentPre!.Children.RemoveAt(idxPre);
             parentPre.Children.InsertRange(idxPre, preFrags);
             return preFrags;
@@ -1323,6 +1327,8 @@ public static class InlineLayout
         if (frags.Count == 0)
             return new List<LayoutBox> { box };
 
+        frags[0].InlineWrapperMarginLeft = box.InlineWrapperMarginLeft;
+        frags[^1].InlineWrapperMarginRight = box.InlineWrapperMarginRight;
         parent!.Children.RemoveAt(idx);
         parent.Children.InsertRange(idx, frags);
 

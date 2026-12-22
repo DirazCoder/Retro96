@@ -58,6 +58,7 @@ public class LayoutBox
     public float X, Y, Width, Height;
     public float ViewportWidth, ViewportHeight;
     public ComputedStyle? StyleOverride { get; set; }
+    public float InlineWrapperMarginLeft, InlineWrapperMarginRight;
     public bool ShrinkToFitCell { get; set; }
     public float TableGridTopInset { get; set; }
     public float TableGridBottomInset { get; set; }

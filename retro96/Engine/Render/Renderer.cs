@@ -148,6 +148,10 @@ public class Renderer : IDisposable
         _strokePaints.Clear();
     }
 
+    /// <summary>Set by the canvas at 100% zoom and above; below that, aliased
+    /// 1px rules could disappear altogether.</summary>
+    internal static bool CrispRects;
+
     private sealed class SkiaRenderContext : IDisposable
     {
         private const char LegacyBulletMarker = '\uE000';
@@ -180,10 +184,17 @@ public class Renderer : IDisposable
         }
 
         public void FillRectangle(SKPaint paint, RectangleF rect) =>
-            Canvas.DrawRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height), paint);
+            FillRectangle(paint, rect.X, rect.Y, rect.Width, rect.Height);
 
-        public void FillRectangle(SKPaint paint, float x, float y, float width, float height) =>
+        public void FillRectangle(SKPaint paint, float x, float y, float width, float height)
+        {
+            // Antialiasing both a background and the border over it lets the
+            // background bleed through as a faint seam at fractional zoom.
+            bool antialias = paint.IsAntialias;
+            if (CrispRects) paint.IsAntialias = false;
             Canvas.DrawRect(SKRect.Create(x, y, width, height), paint);
+            paint.IsAntialias = antialias;
+        }
 
         public void DrawRectangle(SKPaint paint, RectangleF rect) =>
             Canvas.DrawRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height), paint);
@@ -913,9 +924,6 @@ public class Renderer : IDisposable
                 blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
                 skipFixedPositioned);
 
-            foreach (var box in overflowText)
-                PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
-
             if (showFocusOutline)
                 PaintFocusedElementOutline(g, rootBox, focusedElement);
         }
@@ -949,6 +957,11 @@ public class Renderer : IDisposable
             focusedElement, skipAnimatedContent, skipAnimatedImages, skipFixedPositioned,
             negativeParticipants: negative);
 
+        // Held-back overflow text is still in-flow: it goes under positioned layers.
+        if (isRoot && _deferredOverflowTextBoxes != null)
+            foreach (var box in _deferredOverflowTextBoxes)
+                PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
+
         foreach (var item in zero.OrderBy(x => x.TreeOrder))
             PaintStackingParticipant(g, item.Box, fonts, images, hoveredElement,
                 blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
@@ -967,15 +980,43 @@ public class Renderer : IDisposable
     {
         var previous = _paintingDeferredStackingEntry;
         _paintingDeferredStackingEntry = box;
+        int clipState = g.Save();
         try
         {
+            ClipToOverflowAncestors(g, box);
             PaintBox(g, box, fonts, images, hoveredElement, blinkVisible,
                 focusedElement, skipAnimatedContent, skipAnimatedImages,
                 skipFixedPositioned);
         }
         finally
         {
+            g.Restore(clipState);
             _paintingDeferredStackingEntry = previous;
+        }
+    }
+
+    // An absolute box escapes clips below its containing block, so those
+    // ancestors are skipped. Body/html overflow belongs to the viewport.
+    private static void ClipToOverflowAncestors(SkiaRenderContext g, LayoutBox box)
+    {
+        var position = box.Element?.Style?.Position;
+        if (position == PositionValue.Fixed) return;
+        bool escaping = position == PositionValue.Absolute;
+
+        for (var p = box.Parent; p != null; p = p.Parent)
+        {
+            if (p.Element is not { Style: { } style } element ||
+                !ReferenceEquals(element.LayoutBox, p))
+                continue;
+            if (escaping && style.Position == PositionValue.Static)
+                continue;
+
+            if (style.Overflow != OverflowValue.Visible &&
+                element.TagName is not ("body" or "html"))
+                g.SetClip(p.PaddingRect, SKClipOperation.Intersect);
+
+            if (style.Position == PositionValue.Fixed) return;
+            escaping = style.Position == PositionValue.Absolute;
         }
     }
 
@@ -1175,7 +1216,7 @@ public class Renderer : IDisposable
     {
         if (box == null) return;
 
-        if (box.Element?.Style?.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
+        if (box.EffectiveStyle?.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
             return;
 
         // Animated and composited subtrees are omitted from the cached display
@@ -1211,7 +1252,8 @@ public class Renderer : IDisposable
             box.Element.Style.Display != DisplayValue.Inline &&
             !(box.StyleOverride is { } overrideStyle &&
               ReferenceEquals(box.Element.Style.FirstLetterStyle, overrideStyle));
-        if (!isDecorationFragment && !ShouldConcealEmptyCell(box))
+        if (!isDecorationFragment && !ShouldConcealEmptyCell(box) &&
+            !(box.BoxType == BoxType.Inline && IsBorderedInline(box.Element)))
         {
             PaintBackground(g, box, images);
             PaintBorder(g, box);
@@ -1286,6 +1328,8 @@ public class Renderer : IDisposable
         if (_deferredOverflowTextBoxes?.Contains(box) != true)
             PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
 
+        PaintBorderedInlines(g, box);
+
         foreach (var child in PaintOrder(box))
         {
             // FIX: one bad subtree used to abort every sibling after it
@@ -1307,6 +1351,89 @@ public class Renderer : IDisposable
             g.Restore(clipState);
             if (scrollMetrics.HasVerticalScrollbar || scrollMetrics.HasHorizontalScrollbar)
                 PaintOverflowScrollbars(g, box, scrollMetrics);
+        }
+    }
+
+    private static List<LayoutBox> OverlayLayers(LayoutBox root) =>
+        root.Descendants().Where(b => b.Element?.Style is { } s &&
+            ReferenceEquals(b.Element.LayoutBox, b) &&
+            (s.Position is PositionValue.Absolute or PositionValue.Fixed && s.ZIndex >= 0 ||
+             s.Position == PositionValue.Relative && s.ZIndex > 0)).ToList();
+
+    private static bool IsUnderLayer(LayoutBox box, List<LayoutBox> layers)
+    {
+        foreach (var layer in layers)
+        {
+            bool inside = false;
+            for (var p = box; p != null && !inside; p = p.Parent)
+                inside = ReferenceEquals(p, layer);
+            if (!inside && layer.BorderRect.IntersectsWith(box.BorderRect))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsBorderedInline(DomElement? e) =>
+        e?.Style is { Display: DisplayValue.Inline, Position: PositionValue.Static } s &&
+        e.TagName is not ("img" or "input" or "select" or "textarea" or "button") &&
+        (s.BorderTopStyle is not (BorderStyleValue.None or BorderStyleValue.Hidden) && s.BorderTopWidth > 0f);
+
+    /// <summary>Draws each bordered inline once per line, around all of its
+    /// text, including text owned by nested elements such as &lt;b&gt;.</summary>
+    private void PaintBorderedInlines(SkiaRenderContext g, LayoutBox block)
+    {
+        Dictionary<DomElement, List<RectangleF>>? lines = null;
+        foreach (var child in block.Children)
+        {
+            if (child.BoxType != BoxType.Inline || string.IsNullOrWhiteSpace(child.TextRun))
+                continue;
+            for (var e = child.Element; e != null && !ReferenceEquals(e, block.Element);
+                 e = e.Parent as DomElement)
+            {
+                if (!IsBorderedInline(e)) continue;
+                lines ??= new();
+                if (!lines.TryGetValue(e, out var rects)) lines[e] = rects = new();
+                var r = child.ContentRect;
+                if (rects.Count > 0 && r.Top < rects[^1].Bottom - 1f)
+                    rects[^1] = RectangleF.FromLTRB(Math.Min(rects[^1].Left, r.Left), Math.Min(rects[^1].Top, r.Top),
+                        Math.Max(rects[^1].Right, r.Right), Math.Max(rects[^1].Bottom, r.Bottom));
+                else
+                    rects.Add(r);
+            }
+        }
+        if (lines == null) return;
+
+        foreach (var (e, rects) in lines)
+        {
+            var s = e.Style!;
+            if (s.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
+                continue;
+            for (int i = 0; i < rects.Count; i++)
+            {
+                float left = i == 0 ? s.BorderLeftWidth : 0f;
+                float right = i == rects.Count - 1 ? s.BorderRightWidth : 0f;
+                float top = s.BorderTopWidth, bottom = s.BorderBottomWidth;
+                var c = rects[i];
+                var rect = RectangleF.FromLTRB(
+                    c.Left - left - (i == 0 ? s.PaddingLeft : 0f),
+                    c.Top - top - s.PaddingTop,
+                    c.Right + right + (i == rects.Count - 1 ? s.PaddingRight : 0f),
+                    c.Bottom + bottom + s.PaddingBottom);
+                var back = s.BackgroundColor;
+                if (back != Color.Empty && back != Color.Transparent)
+                    g.FillRectangle(FillPaintFor(back), rect);
+                else
+                    back = ResolveLocalBackground(e, Color.White);
+
+                PaintBorderSide(g, rect, top, s.BorderTopStyle, BorderColorOrBlack(s.BorderTopColor),
+                    BorderSide.Top, back, left, right, true);
+                PaintBorderSide(g, rect, right, s.BorderRightStyle, BorderColorOrBlack(s.BorderRightColor),
+                    BorderSide.Right, back, top, bottom, true);
+                PaintBorderSide(g, rect, bottom, s.BorderBottomStyle, BorderColorOrBlack(s.BorderBottomColor),
+                    BorderSide.Bottom, back, left, right, true);
+                PaintBorderSide(g, rect, left, s.BorderLeftStyle, BorderColorOrBlack(s.BorderLeftColor),
+                    BorderSide.Left, back, top, bottom, true);
+            }
         }
     }
 
@@ -1871,7 +1998,7 @@ public class Renderer : IDisposable
 
         // The outset frame belongs to the legacy HTML border attribute;
         // CSS-authored table borders use their computed style below.
-        if (elem.TagName == "table" && elem.HasAttr("border") && box.BorderTop > 0)
+        if (UsesLegacyTableFrame(box))
         {
             PaintTableOuterBorder(g, box);
             return;
@@ -2292,29 +2419,17 @@ public class Renderer : IDisposable
         return hide && !collapsedTable && box.Children.Count == 0;
     }
 
+    private static bool UsesLegacyTableFrame(LayoutBox box) =>
+        box.Element is { TagName: "table" } table &&
+        table.HasAttr("border") && box.BorderTop > 0 &&
+        table.Style?.OwnBorderTopStyle != true;
+
     private static void PaintTableOuterBorder(SkiaRenderContext g, LayoutBox box)
     {
         var rect = GetTableGridBorderRect(box);
         if (rect.Width <= 0 || rect.Height <= 0) return;
 
         float w = Math.Max(1, box.BorderTop);
-        var matrix = g.Canvas.TotalMatrix;
-        float scaleX = MathF.Abs(matrix.ScaleX);
-        float scaleY = MathF.Abs(matrix.ScaleY);
-        if (!float.IsFinite(scaleX) || scaleX < 0.01f) scaleX = 1f;
-        if (!float.IsFinite(scaleY) || scaleY < 0.01f) scaleY = 1f;
-        float offsetX = matrix.TransX;
-        float offsetY = matrix.TransY;
-        float left = (MathF.Round(rect.Left * scaleX + offsetX) - offsetX) / scaleX;
-        float top = (MathF.Round(rect.Top * scaleY + offsetY) - offsetY) / scaleY;
-        float right = (MathF.Round(rect.Right * scaleX + offsetX) - offsetX) / scaleX;
-        float bottom = (MathF.Round(rect.Bottom * scaleY + offsetY) - offsetY) / scaleY;
-        rect = new RectangleF(left, top, Math.Max(0f, right - left),
-            Math.Max(0f, bottom - top));
-        int borderPixelsX = Math.Max(1, (int)MathF.Round(w * scaleX));
-        int borderPixelsY = Math.Max(1, (int)MathF.Round(w * scaleY));
-        float pixelWidth = 1f / scaleX;
-        float pixelHeight = 1f / scaleY;
         Color background = ResolveLocalBackground(box.Element, Color.White);
         Color surroundingBackground = ResolveLocalBackground(
             box.Element?.Parent as DomElement, Color.White);
@@ -2323,39 +2438,8 @@ public class Renderer : IDisposable
         Color dark = EnsureBevelContrast(Color.FromArgb(0x80, 0x80, 0x80), background, preferLighter: false);
         using var brushDark = CreateFillPaint(dark, antialias: false);
         using var brushLight = CreateFillPaint(light, antialias: false);
-        if (NeedsStrongBevelOutline(background))
-        {
-            using var outline = CreateStrokePaint(BevelOutlineColor(background), 1);
-            g.DrawRectangle(outline, rect.X, rect.Y, Math.Max(0, rect.Width - 1), Math.Max(0, rect.Height - 1));
-        }
 
-        // Paint in device-pixel-sized bands on snapped edges so zoom does not
-        // leave fractional antialiased seams between neighboring border lines.
-        for (int inset = 0; inset < Math.Max(borderPixelsX, borderPixelsY); inset++)
-        {
-            float insetX = inset * pixelWidth;
-            float insetY = inset * pixelHeight;
-            float ringLeft = rect.Left + insetX;
-            float ringTop = rect.Top + insetY;
-            float ringRight = rect.Right - insetX;
-            float ringBottom = rect.Bottom - insetY;
-            if (ringRight <= ringLeft || ringBottom <= ringTop) break;
-
-            if (inset < borderPixelsY)
-            {
-                g.FillRectangle(brushLight, ringLeft, ringTop,
-                    ringRight - ringLeft, pixelHeight);
-                g.FillRectangle(brushDark, ringLeft, ringBottom - pixelHeight,
-                    ringRight - ringLeft, pixelHeight);
-            }
-            if (inset < borderPixelsX)
-            {
-                g.FillRectangle(brushLight, ringLeft, ringTop,
-                    pixelWidth, ringBottom - ringTop);
-                g.FillRectangle(brushDark, ringRight - pixelWidth, ringTop,
-                    pixelWidth, ringBottom - ringTop);
-            }
-        }
+        FillBevelFrame(g, rect, w, brushLight, brushDark);
     }
 
     internal static void PaintLegacyTableBorders(SKCanvas canvas, LayoutBox root)
@@ -2364,10 +2448,10 @@ public class Renderer : IDisposable
         ArgumentNullException.ThrowIfNull(root);
 
         using var context = new SkiaRenderContext(canvas);
+        var layers = OverlayLayers(root);
         foreach (var box in root.Descendants().Prepend(root))
         {
-            if (box.Element is { TagName: "table" } table &&
-                table.HasAttr("border") && box.BorderTop > 0)
+            if (UsesLegacyTableFrame(box) && !IsUnderLayer(box, layers))
                 PaintTableOuterBorder(context, box);
         }
     }
@@ -2380,10 +2464,12 @@ public class Renderer : IDisposable
         ArgumentNullException.ThrowIfNull(root);
 
         using var context = new SkiaRenderContext(canvas);
+        var layers = OverlayLayers(root);
         foreach (var box in root.Descendants().Prepend(root))
         {
             var element = box.Element;
-            if (element == null || !ReferenceEquals(element.LayoutBox, box))
+            if (element == null || !ReferenceEquals(element.LayoutBox, box) ||
+                IsUnderLayer(box, layers))
                 continue;
 
             string type = element.TagName == "input"
@@ -2698,12 +2784,11 @@ public class Renderer : IDisposable
         var dark = EnsureBevelContrast(Shade(color, 0.55f), background, preferLighter: false);
         var light = EnsureBevelContrast(Tint(color, 0.65f), background, preferLighter: true);
         int half = (thick + 1) / 2;
-        using var penDark = CreateStrokePaint(dark, 1);
-        using var penLight = CreateStrokePaint(light, 1);
+        // Filled rows, not stroked lines: 1px strokes vanish under gesture zoom.
         for (int i = 0; i < thick; i++)
         {
             float y = rect.Y + i;
-            g.DrawLine(i < half ? penDark : penLight, x1, y, x2, y);
+            g.FillRectangle(FillPaintFor(i < half ? dark : light), x1, y - 0.5f, x2 - x1, 1f);
         }
     }
 
@@ -3335,21 +3420,21 @@ public class Renderer : IDisposable
 
             foreach (var (deco, decorationColor) in decorations)
             {
-                var decoP = StrokePaintFor(decorationColor);
+                var decoP = FillPaintFor(decorationColor); // strokes vanish under gesture zoom
                 if (deco == TextDecoration.Underline)
                 {
                     float uy = textY + font.GetHeight() - 1;
-                    g.DrawLine(decoP, lineLeft, uy, lineRight, uy);
+                    g.FillRectangle(decoP, lineLeft, uy - 0.5f, lineRight - lineLeft, 1f);
                 }
                 else if (deco == TextDecoration.LineThrough)
                 {
                     float sy = textY + font.GetHeight() / 2f;
-                    g.DrawLine(decoP, lineLeft, sy, lineRight, sy);
+                    g.FillRectangle(decoP, lineLeft, sy - 0.5f, lineRight - lineLeft, 1f);
                 }
                 else if (deco == TextDecoration.Overline)
                 {
-                    g.DrawLine(decoP, lineLeft, textY,
-                        lineRight, textY);
+                    g.FillRectangle(decoP, lineLeft, textY - 0.5f,
+                        lineRight - lineLeft, 1f);
                 }
             }
         }
@@ -3918,7 +4003,7 @@ public class Renderer : IDisposable
     private static Color BevelShadowColor(Color background)
     {
         float l = RelativeLuminance(background);
-        if (l >= 0.82f) return Color.FromArgb(0x58, 0x58, 0x58);
+        if (l >= 0.82f) return Color.FromArgb(0x80, 0x80, 0x80);
         if (l <= 0.12f) return Color.FromArgb(0x28, 0x28, 0x28);
         return Color.FromArgb(0x60, 0x60, 0x60);
     }
@@ -3930,19 +4015,9 @@ public class Renderer : IDisposable
         // On white/near-white surfaces, a near-white highlight is effectively
         // invisible.  Keep it light enough to read as a raised edge, but make
         // it a definite neutral grey so the bevel remains visible.
-        if (l >= 0.90f) return Color.FromArgb(0xC8, 0xC8, 0xC8);
-        if (l >= 0.72f) return Color.FromArgb(0xD0, 0xD0, 0xD0);
-        if (l >= 0.50f) return Color.FromArgb(0xD8, 0xD8, 0xD8);
+        if (l >= 0.50f) return Color.FromArgb(0xC8, 0xC8, 0xC8);
         if (l <= 0.12f) return Color.FromArgb(0xF8, 0xF8, 0xF8);
         return Color.FromArgb(0xF0, 0xF0, 0xF0);
-    }
-
-    private static Color BevelOutlineColor(Color background)
-    {
-        float l = RelativeLuminance(background);
-        if (l >= 0.82f) return Color.FromArgb(0x70, 0x70, 0x70);
-        if (l <= 0.12f) return Color.FromArgb(0xD8, 0xD8, 0xD8);
-        return Color.FromArgb(0x70, 0x70, 0x70);
     }
 
     /// <summary>
@@ -3986,34 +4061,40 @@ public class Renderer : IDisposable
 
     internal static void PaintSunkenRect(Graphics g, RectangleF rect, int size, Color background = default)
     {
-        if (background == Color.Empty || background == Color.Transparent)
-            background = Color.White;
-        Color dark = EnsureBevelContrast(Color.FromArgb(0x80, 0x80, 0x80), background, preferLighter: false);
-        Color light = EnsureBevelContrast(Color.White, background, preferLighter: true);
-        using var penDark = new Pen(dark, 1);
-        using var penLight = new Pen(light, 1);
-        if (NeedsStrongBevelOutline(background))
-        {
-            using var outline = new Pen(BevelOutlineColor(background), 1);
-            g.DrawRectangle(outline, rect.Left, rect.Top,
-                Math.Max(0, rect.Width - 1), Math.Max(0, rect.Height - 1));
-        }
-        for (int i = 0; i < size; i++)
-        {
-            float x0 = rect.Left + i, y0 = rect.Top + i;
-            float x1 = rect.Right - i - 1, y1 = rect.Bottom - i - 1;
-            if (x1 < x0 || y1 < y0) break;
-            g.DrawLine(penDark, x0, y0, x1, y0);
-            g.DrawLine(penDark, x0, y0, x0, y1);
-            g.DrawLine(penLight, x0, y1, x1, y1);
-            g.DrawLine(penLight, x1, y0, x1, y1);
-        }
+        using var context = new SkiaRenderContext(g.Canvas);
+        PaintAdaptiveBevel(context, rect, size, background, sunken: true);
     }
 
     /// <summary>2-tone raised (outset) rectangle frame, `size` px thick.</summary>
     private static void PaintRaisedRect(
         SkiaRenderContext g, RectangleF rect, int size, Color background = default) =>
         PaintAdaptiveBevel(g, rect, size, background, sunken: false);
+
+    /// <summary>Mitred two-tone frame. Recorded and live passes must share
+    /// this geometry, so it never snaps to the current device scale.</summary>
+    private static void FillBevelFrame(SkiaRenderContext g, RectangleF rect, float width,
+        SKPaint topLeft, SKPaint bottomRight)
+    {
+        float w = Math.Min(width, Math.Min(rect.Width, rect.Height) / 2f);
+        float l = rect.Left, t = rect.Top, r = rect.Right, b = rect.Bottom;
+
+        // Lay the whole ring down first so the mitre can never leave a gap.
+        g.FillRectangle(bottomRight, l, t, r - l, w);
+        g.FillRectangle(bottomRight, l, b - w, r - l, w);
+        g.FillRectangle(bottomRight, l, t, w, b - t);
+        g.FillRectangle(bottomRight, r - w, t, w, b - t);
+
+        using var builder = new SKPathBuilder();
+        builder.MoveTo(l, t);
+        builder.LineTo(r, t);
+        builder.LineTo(r - w, t + w);
+        builder.LineTo(l + w, t + w);
+        builder.LineTo(l + w, b - w);
+        builder.LineTo(l, b);
+        builder.Close();
+        using var path = builder.Detach();
+        g.Canvas.DrawPath(path, topLeft);
+    }
 
     private static void PaintAdaptiveBevel(
         SkiaRenderContext g, RectangleF rect, int size, Color background, bool sunken)
@@ -4023,24 +4104,6 @@ public class Renderer : IDisposable
         if (background == Color.Empty || background == Color.Transparent)
             background = Color.White;
 
-        var matrix = g.Canvas.TotalMatrix;
-        float scaleX = MathF.Abs(matrix.ScaleX);
-        float scaleY = MathF.Abs(matrix.ScaleY);
-        if (!float.IsFinite(scaleX) || scaleX < 0.01f) scaleX = 1f;
-        if (!float.IsFinite(scaleY) || scaleY < 0.01f) scaleY = 1f;
-        float offsetX = matrix.TransX;
-        float offsetY = matrix.TransY;
-        float left = (MathF.Round(rect.Left * scaleX + offsetX) - offsetX) / scaleX;
-        float top = (MathF.Round(rect.Top * scaleY + offsetY) - offsetY) / scaleY;
-        float right = (MathF.Round(rect.Right * scaleX + offsetX) - offsetX) / scaleX;
-        float bottom = (MathF.Round(rect.Bottom * scaleY + offsetY) - offsetY) / scaleY;
-        rect = new RectangleF(left, top, Math.Max(0f, right - left),
-            Math.Max(0f, bottom - top));
-
-        int borderPixelsX = Math.Max(1, (int)MathF.Round(size * scaleX));
-        int borderPixelsY = Math.Max(1, (int)MathF.Round(size * scaleY));
-        float pixelWidth = 1f / scaleX;
-        float pixelHeight = 1f / scaleY;
         Color light = EnsureBevelContrast(Color.White, background, preferLighter: true);
         Color dark = EnsureBevelContrast(Color.FromArgb(0x80, 0x80, 0x80),
             background, preferLighter: false);
@@ -4048,40 +4111,8 @@ public class Renderer : IDisposable
         Color bottomRight = sunken ? light : dark;
         using var brushTopLeft = CreateFillPaint(topLeft, antialias: false);
         using var brushBottomRight = CreateFillPaint(bottomRight, antialias: false);
-        if (NeedsStrongBevelOutline(background))
-        {
-            using var outline = CreateStrokePaint(BevelOutlineColor(background), 1);
-            g.DrawRectangle(outline, rect.Left, rect.Top,
-                Math.Max(0f, rect.Width - pixelWidth),
-                Math.Max(0f, rect.Height - pixelHeight));
-        }
 
-        for (int inset = 0; inset < Math.Max(borderPixelsX, borderPixelsY); inset++)
-        {
-            float insetX = inset * pixelWidth;
-            float insetY = inset * pixelHeight;
-            float ringLeft = rect.Left + insetX;
-            float ringTop = rect.Top + insetY;
-            float ringRight = rect.Right - insetX;
-            float ringBottom = rect.Bottom - insetY;
-            if (ringRight <= ringLeft || ringBottom <= ringTop)
-                break;
-
-            if (inset < borderPixelsY)
-            {
-                g.FillRectangle(brushTopLeft, ringLeft, ringTop,
-                    ringRight - ringLeft, pixelHeight);
-                g.FillRectangle(brushBottomRight, ringLeft, ringBottom - pixelHeight,
-                    ringRight - ringLeft, pixelHeight);
-            }
-            if (inset < borderPixelsX)
-            {
-                g.FillRectangle(brushTopLeft, ringLeft, ringTop,
-                    pixelWidth, ringBottom - ringTop);
-                g.FillRectangle(brushBottomRight, ringRight - pixelWidth, ringTop,
-                    pixelWidth, ringBottom - ringTop);
-            }
-        }
+        FillBevelFrame(g, rect, size, brushTopLeft, brushBottomRight);
     }
 
     private void PaintFileInput(SkiaRenderContext g, LayoutBox box, FontCache fonts,

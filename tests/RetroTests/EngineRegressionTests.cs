@@ -812,6 +812,29 @@ public class EngineRegressionTests
     }
 
     [Fact]
+    public void InlineListItemMarginsSeparateNestedLinks()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><head><style>#nav li{display:inline;margin-right:15px}</style></head>" +
+            "<body><ul id='nav'><li><a>Overview</a></li><li><a>Data Table</a></li>" +
+            "<li><a>Notes</a></li></ul></body></html>");
+        var overview = LayoutHarness.TextBoxContaining(root, "Overview");
+        var data = LayoutHarness.TextBoxContaining(root, "Data");
+        var table = LayoutHarness.TextBoxContaining(root, "Table");
+        var notes = LayoutHarness.TextBoxContaining(root, "Notes");
+
+        Check.That(overview != null && data != null &&
+                   data.X - overview.BorderRect.Right >= 14f,
+            "inline list-item margin-right separates nested link text",
+            $"gap={data?.X - overview?.BorderRect.Right:0.#}");
+        Check.That(table != null && notes != null &&
+                   notes.X - table.BorderRect.Right >= 14f,
+            "inline list-item margin-right separates each adjacent link",
+            $"gap={notes?.X - table?.BorderRect.Right:0.#}");
+        Check.Done();
+    }
+
+    [Fact]
     public void InlineBackgroundIncludesPaddingAndPaddingAffectsFollowingContent()
     {
         var (doc, root) = LayoutHarness.Parse(
@@ -3145,6 +3168,43 @@ public class EngineRegressionTests
         Check.That(blkRuns.Count == 2 && blkRuns[0].TextRun == "AB",
             "block elements get their :before run inside the block box",
             blkRuns.Count > 0 ? blkRuns[0].TextRun ?? "" : "(none)");
+        Check.Done();
+    }
+
+    [Fact]
+    public void HiddenGeneratedAfterContentIsNotPainted()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><head><style>" +
+            "#clearfix:after{content:'.';display:block;height:0;clear:both;visibility:hidden}" +
+            "</style></head><body><div id='clearfix'>Visible</div></body></html>");
+        var element = doc.ElementDescendants().First(e => e.GetAttr("id") == "clearfix");
+        var generatedDot = root.Descendants().First(box =>
+            box.Element == element && box.TextRun == "." &&
+            ReferenceEquals(box.StyleOverride, element.Style?.GeneratedAfter));
+        using var images = new ImageCache { CookieStore = new CookieStore() };
+        using var loader = new ResourceLoader(new CookieStore());
+        using var bitmap = LayoutHarness.Render(doc, root, images, loader);
+
+        int darkPixels = 0;
+        int left = Math.Max(0, (int)MathF.Floor(generatedDot.X));
+        int right = Math.Min(bitmap.Width, (int)MathF.Ceiling(generatedDot.X + generatedDot.Width));
+        int top = Math.Max(0, (int)MathF.Floor(generatedDot.Y - 2f));
+        int bottom = Math.Min(bitmap.Height,
+            (int)MathF.Ceiling(generatedDot.Y + generatedDot.Height + 2f));
+        for (int y = top; y < bottom; y++)
+        for (int x = left; x < right; x++)
+        {
+            var pixel = bitmap.GetPixel(x, y);
+            if (pixel.R < 100 && pixel.G < 100 && pixel.B < 100)
+                darkPixels++;
+        }
+
+        Check.That(generatedDot.StyleOverride?.Visibility == VisibilityValue.Hidden,
+            "generated clearfix text retains visibility:hidden");
+        Check.That(darkPixels == 0,
+            "visibility:hidden suppresses generated pseudo-element paint",
+            $"dark pixels in generated text bounds={darkPixels}");
         Check.Done();
     }
 
