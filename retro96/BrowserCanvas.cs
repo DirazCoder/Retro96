@@ -4780,8 +4780,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!HasAuthoredFieldBorder(el))
         {
             using var focusPen = new Pen(Color.FromArgb(0, 0, 128), 1);
-            g.DrawRectangle(focusPen, face.X - scrollX, face.Y - scrollY,
-                face.Width - 1, face.Height - 1);
+            g.DrawRectangle(focusPen, face.X - 1 - scrollX, face.Y - 1 - scrollY,
+                face.Width + 1, face.Height + 1);
         }
 
     }
@@ -5036,7 +5036,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         g.Restore(state);
 
         using var focusPen = new Pen(Color.FromArgb(0, 0, 128), 1);
-        g.DrawRectangle(focusPen, face.X, face.Y, face.Width - 1, face.Height - 1);
+        g.DrawRectangle(focusPen, face.X - 1, face.Y - 1, face.Width + 1, face.Height + 1);
     }
 
     private readonly record struct TextareaScrollbarMetrics(
@@ -5229,8 +5229,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
               focusStyle.OwnBorderBottomStyle || focusStyle.OwnBorderLeftStyle))
         {
             using var focusPen = new Pen(Color.FromArgb(0, 0, 128), 1);
-            g.DrawRectangle(focusPen, face.X - scrollX, face.Y - scrollY,
-                face.Width - 1, face.Height - 1);
+            g.DrawRectangle(focusPen, face.X - 1 - scrollX, face.Y - 1 - scrollY,
+                face.Width + 1, face.Height + 1);
         }
     }
 
