@@ -1481,7 +1481,7 @@ public static class StyleResolver
             case "font":
                 {
                     var color = ParseHtmlColor(elem.GetAttr("color"));
-                    if (color is { } c) style.Color = c;
+                    if (color is { } c) { style.Color = c; style.OwnColor = true; }
 
                     if (elem.HasAttr("face"))
                     {
