@@ -104,6 +104,18 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         public float Zoom { get; } = zoom;
         public Dictionary<(int Column, int Row), SKImage> Tiles { get; } = new();
 
+        public void Discard(IReadOnlyList<RectangleF> areas)
+        {
+            float side = TileSize / Zoom;
+            foreach (var key in Tiles.Keys.ToList())
+            {
+                var bounds = new RectangleF(key.Column * side, key.Row * side, side, side);
+                if (!areas.Any(bounds.IntersectsWith)) continue;
+                Tiles.Remove(key, out var stale);
+                stale!.Dispose();
+            }
+        }
+
         public void Dispose()
         {
             foreach (var tile in Tiles.Values)
@@ -7731,6 +7743,40 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Mouse
     // ─────────────────────────────────────────────────────────────────────
 
+    /// <summary>Re-records one document's display list but keeps every tile
+    /// that the style change didn't touch.</summary>
+    private bool TryRepaintChangedAreas(DomDocument doc, Dictionary<DomElement, int> stylesBefore)
+    {
+        if (_displayListsDirty) return false;
+
+        FrameView? view = null;
+        var root = _rootBox;
+        if (!ReferenceEquals(doc, _document))
+        {
+            if (!TryFindFrameViewByDocument(doc, out view, out _, out _) || view == null)
+                return false;
+            root = view.RootBox;
+        }
+        if (root == null ||
+            !PaintDiff.TryGetDirtyRects(doc, root, stylesBefore, out var dirty))
+            return false;
+
+        if (view == null)
+        {
+            _rootDisplayList?.Dispose();
+            _rootDisplayList = null;
+            _rootRasterizedDisplayList?.Discard(dirty);
+        }
+        else
+        {
+            if (_frameDisplayLists.Remove(view, out var picture))
+                picture.Dispose();
+            if (_frameRasterizedDisplayLists.TryGetValue(view, out var raster))
+                raster.Discard(dirty);
+        }
+        return true;
+    }
+
     private static bool IsSameOrAncestor(DomElement candidate, DomElement? stateElement)
     {
         for (DomNode? node = stateElement; node != null; node = node.Parent)
@@ -7776,6 +7822,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // reflow path. Hover rules that affect geometry still reflow below.
         if (!relayout)
         {
+            // Focus rings and pressed controls paint from more than computed
+            // style, so only a pure hover change is safe to redraw in part.
+            var stylesBefore = hoverStyleChanged && !activeChanged && !focusedChanged
+                ? PaintDiff.Snapshot(doc)
+                : null;
+
             if (hoveredChanged || activeChanged || focusedChanged)
             {
                 float styleViewportWidth = 800f;
@@ -7800,6 +7852,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 catch (Exception ex)
                 {
                     Retro96.DebugLog.WriteException("Resolve active CSS styles", ex);
+                    stylesBefore = null;
                     RequestRerender();
                 }
             }
@@ -7810,7 +7863,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // unstyled link must not invalidate and re-record the entire page.
             if (hoverStyleChanged || activeChanged || focusedChanged)
             {
-                InvalidateDisplayLists();
+                if (stylesBefore == null || !TryRepaintChangedAreas(doc, stylesBefore))
+                    InvalidateDisplayLists();
                 Invalidate();
             }
             return;
