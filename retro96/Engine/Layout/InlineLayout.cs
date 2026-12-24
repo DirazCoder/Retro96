@@ -476,9 +476,8 @@ public static class InlineLayout
                             ? MeasureTextWidth(new string('0', size), style) + 12f
                             : 0f;
                         float buttonWidth = Math.Max(92f,
-                            MeasureTextWidth("Choose File", style) + 24f);
-                        float labelWidth = Math.Max(132f,
-                            MeasureTextWidth("No file chosen", style) + 14f);
+                            MeasureTextWidth("Browse...", style) + 24f);
+                        const float labelWidth = 132f;
                         width = Math.Max(
                             legacyWidth,
                             buttonWidth + labelWidth + 12f);
@@ -1910,6 +1909,13 @@ public static class SelectRowModel
 {
     public const float GroupIndent = 12f;
 
+    public static bool IsDisabled(DomElement option) =>
+        option.HasAttr("disabled") ||
+        option.Parent is DomElement { TagName: "optgroup" } group && group.HasAttr("disabled");
+
+    public static bool IsSelectable(SelectRow row) =>
+        row.Option != null && !IsDisabled(row.Option);
+
     public static int FindSelectableRow(IReadOnlyList<SelectRow> rows, int start, int direction)
     {
         if (rows.Count == 0 || direction == 0)
@@ -1917,7 +1923,7 @@ public static class SelectRowModel
 
         int step = Math.Sign(direction);
         for (int index = start; index >= 0 && index < rows.Count; index += step)
-            if (rows[index].Option != null)
+            if (IsSelectable(rows[index]))
                 return index;
         return -1;
     }
