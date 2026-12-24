@@ -622,8 +622,7 @@ public class JsInterpreter
             ? eventName.ToLowerInvariant()
             : "on" + eventName.ToLowerInvariant();
         if (_domEventProperties.TryGetValue(element, out var handlers) &&
-            handlers.TryGetValue(key, out var found) &&
-            found != null)
+            handlers.TryGetValue(key, out var found))
         {
             value = found;
             string id = element.GetAttr("id") ?? "";
@@ -816,7 +815,6 @@ public class JsInterpreter
         }
         else if (wrapperForProperty != null &&
             wrapperForProperty.Properties.TryGetValue(normalizedEvent, out var wrapperHandler) &&
-            wrapperHandler != null &&
             wrapperHandler.Type == JsType.Function)
         {
             Retro96.DebugLog.JsWrite($"FIRE_EVENT PATH=wrapper-property event='{normalizedEvent}' handler={DescribeJsValue(wrapperHandler)}");
@@ -1973,40 +1971,120 @@ public class JsInterpreter
             return ExecuteExpression(b.Right);
         }
 
+        // Left-deep chains of the SAME operator (a+b+c+d… parses
+        // iteratively into ((a+b)+c)+d, unboundedly deep) are folded in a
+        // loop instead of one interpreter frame per link — evaluation
+        // order and results are identical (leftmost operand first, each
+        // link applied in source order), and 70k-term chains can no longer
+        // overflow the real .NET stack (regress-394673's && / || shape).
+        if (b.Left is BinaryExpr chain && chain.Operator == b.Operator)
+        {
+            var rights = new List<Expr>();
+            Expr node = b;
+            while (node is BinaryExpr link && link.Operator == b.Operator)
+            {
+                rights.Add(link.Right);
+                node = link.Left;
+            }
+            JsValue acc = ExecuteExpression(node);
+            for (int i = rights.Count - 1; i >= 0; i--)
+                acc = ApplyBinary(b.Operator, acc, ExecuteExpression(rights[i]));
+            return acc;
+        }
+
         JsValue left = ExecuteExpression(b.Left);
         JsValue right = ExecuteExpression(b.Right);
-
-        return b.Operator switch
-        {
-            "+" => Add(left, right),
-            "-" => JsValue.From(left.ToNumber() - right.ToNumber()),
-            "*" => JsValue.From(left.ToNumber() * right.ToNumber()),
-            "/" => JsValue.From(left.ToNumber() / right.ToNumber()),
-            "%" => JsValue.From(left.ToNumber() % right.ToNumber()),
-            "&" => JsValue.From((double)(ToInt32(left) & ToInt32(right))),
-            "|" => JsValue.From((double)(ToInt32(left) | ToInt32(right))),
-            "^" => JsValue.From((double)(ToInt32(left) ^ ToInt32(right))),
-            "<<" => JsValue.From((double)(ToInt32(left) << (ToInt32(right) & 31))),
-            ">>" => JsValue.From((double)(ToInt32(left) >> (ToInt32(right) & 31))),
-            ">>>" => JsValue.From((double)((uint)ToInt32(left) >> (ToInt32(right) & 31))),
-            "==" => JsValue.From(left.AbstractEquals(right)),
-            "!=" => JsValue.From(!left.AbstractEquals(right)),
-            "===" => JsValue.From(left.StrictEquals(right)),
-            "!==" => JsValue.From(!left.StrictEquals(right)),
-            "<"  => JsValue.From(RelationalCmp(left, right, swap: false) == Cmp3.True),
-            ">"  => JsValue.From(RelationalCmp(left, right, swap: true) == Cmp3.True),
-            "<=" => JsValue.From(RelationalCmp(left, right, swap: true) == Cmp3.False),
-            ">=" => JsValue.From(RelationalCmp(left, right, swap: false) == Cmp3.False),
-            _ => throw new JsInterpreterException($"Unknown binary operator: {b.Operator}")
-        };
+        return ApplyBinary(b.Operator, left, right);
     }
+
+    private JsValue ApplyBinary(string op, JsValue left, JsValue right) => op switch
+    {
+        "+" => Add(left, right),
+        "-" => JsValue.From(left.ToNumber() - right.ToNumber()),
+        "*" => JsValue.From(left.ToNumber() * right.ToNumber()),
+        "/" => JsValue.From(left.ToNumber() / right.ToNumber()),
+        "%" => JsValue.From(left.ToNumber() % right.ToNumber()),
+        "&" => JsValue.From((double)(ToInt32(left) & ToInt32(right))),
+        "|" => JsValue.From((double)(ToInt32(left) | ToInt32(right))),
+        "^" => JsValue.From((double)(ToInt32(left) ^ ToInt32(right))),
+        "<<" => JsValue.From((double)(ToInt32(left) << (ToInt32(right) & 31))),
+        ">>" => JsValue.From((double)(ToInt32(left) >> (ToInt32(right) & 31))),
+        ">>>" => JsValue.From((double)((uint)ToInt32(left) >> (ToInt32(right) & 31))),
+        "==" => JsValue.From(left.AbstractEquals(right)),
+        "!=" => JsValue.From(!left.AbstractEquals(right)),
+        "===" => JsValue.From(left.StrictEquals(right)),
+        "!==" => JsValue.From(!left.StrictEquals(right)),
+        "<"  => JsValue.From(RelationalCmp(left, right, swap: false) == Cmp3.True),
+        ">"  => JsValue.From(RelationalCmp(left, right, swap: true) == Cmp3.True),
+        "<=" => JsValue.From(RelationalCmp(left, right, swap: true) == Cmp3.False),
+        ">=" => JsValue.From(RelationalCmp(left, right, swap: false) == Cmp3.False),
+        _ => throw new JsInterpreterException($"Unknown binary operator: {op}")
+    };
 
     private JsValue ExecuteLogical(LogicalExpr l)
     {
+        // Left-deep same-operator chains (a && b && c …, unbounded via the
+        // iterative parser) evaluate iteratively: leftmost first, each link
+        // short-circuiting exactly as the nested tree would
+        // (regress-394673: 70,000-term chains).
+        if (l.Left is LogicalExpr chain && chain.Operator == l.Operator)
+        {
+            var rights = new List<Expr>();
+            Expr node = l;
+            while (node is LogicalExpr link && link.Operator == l.Operator)
+            {
+                rights.Add(link.Right);
+                node = link.Left;
+            }
+            JsValue acc = ExecuteExpression(node);
+            if (l.Operator == "&&")
+            {
+                for (int i = rights.Count - 1; i >= 0; i--)
+                {
+                    if (!acc.ToBoolean()) return acc;
+                    acc = ExecuteExpression(rights[i]);
+                }
+            }
+            else
+            {
+                for (int i = rights.Count - 1; i >= 0; i--)
+                {
+                    if (acc.ToBoolean()) return acc;
+                    acc = ExecuteExpression(rights[i]);
+                }
+            }
+            return acc;
+        }
+
         JsValue left = ExecuteExpression(l.Left);
         if (l.Operator == "&&")
             return left.ToBoolean() ? ExecuteExpression(l.Right) : left;
         return left.ToBoolean() ? left : ExecuteExpression(l.Right);
+    }
+
+    private JsValue ExecuteMember(MemberExpr member)
+    {
+        // Left-deep member chains (a.b.c.d…, unbounded via the iterative
+        // parser) evaluate in a loop: the object expression runs once, then
+        // each property resolves left-to-right against the previous
+        // result — same order and results as the nested tree.
+        if (member.Object is MemberExpr)
+        {
+            var links = new List<MemberExpr>();
+            Expr node = member;
+            while (node is MemberExpr link)
+            {
+                links.Add(link);
+                node = link.Object;
+            }
+            JsValue acc = ExecuteExpression(node);
+            for (int i = links.Count - 1; i >= 0; i--)
+                acc = GetProperty(acc, GetMemberPropertyName(links[i]));
+            return acc;
+        }
+
+        JsValue objVal = ExecuteExpression(member.Object);
+        return GetProperty(objVal, GetMemberPropertyName(member));
     }
 
     private JsValue ExecuteUnary(UnaryExpr u)
@@ -2151,12 +2229,6 @@ public class JsInterpreter
         return result.Type is JsType.Object or JsType.Function
             ? result
             : JsValue.FromObject(newObj);
-    }
-
-    private JsValue ExecuteMember(MemberExpr member)
-    {
-        JsValue objVal = ExecuteExpression(member.Object);
-        return GetProperty(objVal, GetMemberPropertyName(member));
     }
 
     private JsValue ReadIdentifier(Identifier id)

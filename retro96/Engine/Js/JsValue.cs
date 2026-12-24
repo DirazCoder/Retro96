@@ -23,84 +23,90 @@ public enum JsType
 /// Objects carrying a numeric "value" property (Date, Number wrappers)
 /// convert to numbers through it — valueOf semantics, so +new Date() is
 /// the epoch milliseconds instead of NaN parsed off the formatted string.
+///
+/// REPRESENTATION: a tagged struct — 24 bytes, no heap allocation per
+/// value (this used to be a class, which put every loop counter outside
+/// a small-int instance cache on the GC heap). The boolean payload rides
+/// in _number (1.0/0.0); strings/objects/functions ride in _payload.
+///
+/// Equality operators are deliberately NOT defined: with the old class,
+/// == was reference equality against shared singletons (never an
+/// observable identity), and a struct without operators turns every
+/// accidental ==/!= into a compile error so no caller can silently
+/// change meaning. Compare .Type, use StrictEquals/AbstractEquals, or
+/// the IsUndefined/IsNull helpers.
 /// </summary>
-public class JsValue
+public readonly struct JsValue : IEquatable<JsValue>
 {
-    public JsType Type { get; internal set; }
+    public JsType Type { get; }
 
-    private double _numberValue;
-    private string? _stringValue;
-    private bool _boolValue;
-    private JsObject? _objectValue;
-    private JsFunction? _functionValue;
+    private readonly double _numberValue;
+    private readonly object? _payload;
 
-    public static JsValue Undefined { get; } = new() { Type = JsType.Undefined };
-    public static JsValue Null      { get; } = new() { Type = JsType.Null };
-    public static JsValue True      { get; } = new() { Type = JsType.Boolean, _boolValue = true };
-    public static JsValue False     { get; } = new() { Type = JsType.Boolean, _boolValue = false };
-    private static readonly JsValue NegativeZero = new() { Type = JsType.Number, _numberValue = -0.0 };
-
-    // Instance cache — JsValue is immutable after construction and the
-    // tree-walking interpreter churns small integers (loop counters, array
-    // indices) millions of times per script. Sharing boxed instances keeps
-    // arithmetic out of the allocator. Identity of a JsValue is never
-    // observable (only JsObject identity is), so this is semantically
-    // transparent; −0 keeps its own instance so 1/x keeps the sign.
-    private static readonly JsValue[] SmallInts = CreateSmallInts();
-    private static JsValue[] CreateSmallInts()
+    private JsValue(JsType type, double number, object? payload)
     {
-        var a = new JsValue[1104];                       // covers −64 … 1039
-        for (int i = 0; i < a.Length; i++)
-            a[i] = new JsValue { Type = JsType.Number, _numberValue = i - 64 };
-        return a;
+        Type = type;
+        _numberValue = number;
+        _payload = payload;
     }
+
+    public static JsValue Undefined { get; } = new(JsType.Undefined, 0, null);
+    public static JsValue Null      { get; } = new(JsType.Null, 0, null);
+    public static JsValue True      { get; } = new(JsType.Boolean, 1, null);
+    public static JsValue False     { get; } = new(JsType.Boolean, 0, null);
+
+    public bool IsUndefined() => Type == JsType.Undefined;
+    public bool IsNull() => Type == JsType.Null;
 
     public static JsValue From(bool v)      => v ? True : False;
-    public static JsValue From(double v)
-    {
-        // −0 keeps its own instance so 1/x keeps the sign (it falls through
-        // the small-int cache because (long)(−0.0) == 0 == −0.0)
-        if (v == 0.0 && double.IsNegativeInfinity(1 / v)) return NegativeZero;
-        if (v is >= -64.0 and <= 1039.0)
-        {
-            long iv = (long)v;
-            if (iv == v) return SmallInts[(int)iv + 64];
-        }
-        return new JsValue { Type = JsType.Number, _numberValue = v };
-    }
-    public static JsValue From(int v) =>
-        v is >= -64 and <= 1039 ? SmallInts[v + 64]
-                                : new JsValue { Type = JsType.Number, _numberValue = v };
-    public static JsValue From(string v)    => new() { Type = JsType.String,   _stringValue = v ?? "" };
-    public static JsValue FromObject(JsObject o)    => new() { Type = JsType.Object,   _objectValue = o ?? throw new ArgumentNullException(nameof(o)) };
-    public static JsValue FromFunction(JsFunction f) => new() { Type = JsType.Function, _functionValue = f ?? throw new ArgumentNullException(nameof(f)) };
+    public static JsValue From(double v)   => new(JsType.Number, v, null);
+    public static JsValue From(int v)      => new(JsType.Number, v, null);
+    public static JsValue From(string v)   => new(JsType.String, 0, v ?? "");
+    public static JsValue FromObject(JsObject o)    => new(JsType.Object, 0, o ?? throw new ArgumentNullException(nameof(o)));
+    public static JsValue FromFunction(JsFunction f) => new(JsType.Function, 0, f ?? throw new ArgumentNullException(nameof(f)));
 
     public double GetNumber() =>
         Type == JsType.Number ? _numberValue
         : throw new InvalidOperationException("JsValue is not a Number");
 
     public string GetString() =>
-        Type == JsType.String ? _stringValue!
+        Type == JsType.String ? (string)_payload!
         : throw new InvalidOperationException("JsValue is not a String");
 
     public bool GetBool() =>
-        Type == JsType.Boolean ? _boolValue
+        Type == JsType.Boolean ? _numberValue != 0.0
         : throw new InvalidOperationException("JsValue is not a Boolean");
 
     public JsObject GetObject() =>
-        Type == JsType.Object && _objectValue != null ? _objectValue
+        Type == JsType.Object && _payload is JsObject obj ? obj
         : throw new InvalidOperationException("JsValue is not an Object");
 
     public JsFunction GetFunction() =>
-        Type == JsType.Function && _functionValue != null ? _functionValue
+        Type == JsType.Function && _payload is JsFunction fn ? fn
         : throw new InvalidOperationException("JsValue is not a Function");
 
     /// <summary>The object behind an Object OR Function value (functions are objects).</summary>
     public JsObject GetObjectOrFunction() => Type switch
     {
-        JsType.Object   => _objectValue ?? throw new InvalidOperationException("Object value is null"),
-        JsType.Function => _functionValue ?? throw new InvalidOperationException("Function value is null"),
+        JsType.Object   => (JsObject)(_payload ?? throw new InvalidOperationException("Object value is null")),
+        JsType.Function => (JsFunction)(_payload ?? throw new InvalidOperationException("Function value is null")),
         _ => throw new InvalidOperationException($"Cannot use {Type} as an object")
+    };
+
+    // ── Structural equality (payload-aware; used by Equals and any boxed
+    //    comparisons). NaN compares unequal to itself here just like
+    //    StrictEquals; this is NOT the JS == operator.
+    // ───────────────────────────────────────────────────────────────────
+
+    public bool Equals(JsValue other) => StrictEquals(other);
+    public override bool Equals(object? obj) => obj is JsValue v && StrictEquals(v);
+
+    public override int GetHashCode() => Type switch
+    {
+        JsType.Undefined or JsType.Null => (int)Type,
+        JsType.Boolean => HashCode.Combine(Type, _numberValue != 0.0),
+        JsType.Number  => HashCode.Combine(Type, _numberValue),
+        _ => HashCode.Combine(Type, _payload)
     };
 
     // ── Conversions ─────────────────────────────────────────────────────────
@@ -109,9 +115,9 @@ public class JsValue
     {
         JsType.Undefined => double.NaN,
         JsType.Null      => 0.0,
-        JsType.Boolean   => _boolValue ? 1.0 : 0.0,
+        JsType.Boolean   => _numberValue != 0.0 ? 1.0 : 0.0,
         JsType.Number    => _numberValue,
-        JsType.String    => StringToNumber(_stringValue!),
+        JsType.String    => StringToNumber((string)_payload!),
         JsType.Object or JsType.Function => ToPrimitive().ToNumber(),
         _ => double.NaN
     };
@@ -120,9 +126,9 @@ public class JsValue
     {
         JsType.Undefined => "undefined",
         JsType.Null      => "null",
-        JsType.Boolean   => _boolValue ? "true" : "false",
+        JsType.Boolean   => _numberValue != 0.0 ? "true" : "false",
         JsType.Number    => NumberToString(_numberValue),
-        JsType.String    => _stringValue!,
+        JsType.String    => (string)_payload!,
         JsType.Object or JsType.Function => ToPrimitive(preferString: true).ToJsString(),
         _ => "undefined"
     };
@@ -130,9 +136,9 @@ public class JsValue
     public bool ToBoolean() => Type switch
     {
         JsType.Undefined or JsType.Null => false,
-        JsType.Boolean  => _boolValue,
+        JsType.Boolean  => _numberValue != 0.0,
         JsType.Number   => !(_numberValue == 0.0 || double.IsNaN(_numberValue)),
-        JsType.String   => !string.IsNullOrEmpty(_stringValue),
+        JsType.String   => !string.IsNullOrEmpty((string?)_payload),
         JsType.Object or JsType.Function => true,
         _ => false
     };
@@ -168,8 +174,6 @@ public class JsValue
 
     public bool AbstractEquals(JsValue other)
     {
-        if (other == null) throw new ArgumentNullException(nameof(other));
-
         if (Type == other.Type)
             return StrictEquals(other);
 
@@ -210,17 +214,16 @@ public class JsValue
 
     public bool StrictEquals(JsValue other)
     {
-        if (other == null) throw new ArgumentNullException(nameof(other));
         if (Type != other.Type) return false;
 
         return Type switch
         {
             JsType.Undefined or JsType.Null => true,
-            JsType.Boolean  => _boolValue == other._boolValue,
+            JsType.Boolean  => (_numberValue != 0.0) == (other._numberValue != 0.0),
             JsType.Number   => NumberEquals(_numberValue, other._numberValue),
-            JsType.String   => _stringValue == other._stringValue,
-            JsType.Object   => ReferenceEquals(_objectValue, other._objectValue),
-            JsType.Function => ReferenceEquals(_functionValue, other._functionValue),
+            JsType.String   => string.Equals((string?)_payload, (string?)other._payload, StringComparison.Ordinal),
+            JsType.Object   => ReferenceEquals(_payload, other._payload),
+            JsType.Function => ReferenceEquals(_payload, other._payload),
             _ => false
         };
     }

@@ -80,7 +80,7 @@ public class JsScope
     {
         int idx = IndexOf(name);
         if (idx >= 0) { value = _values[idx]; return true; }
-        value = null!;
+        value = default;
         return false;
     }
 
@@ -90,7 +90,7 @@ public class JsScope
     /// object takes precedence there.</summary>
     internal bool TryGetSlot(string name, ref int slot, out JsValue value)
     {
-        value = null!;
+        value = default;
         if (Parent == null) return false;
         if ((uint)slot >= (uint)_count || !string.Equals(_names[slot], name))
         {
@@ -137,7 +137,7 @@ public class JsScope
         System.Array.Copy(_values, idx + 1, _values, idx, _count - idx - 1);
         _count--;
         _names[_count] = null!;
-        _values[_count] = null!;
+        _values[_count] = default;
         // Later slots moved down.
         if (_index != null) BuildIndex();
         return true;
@@ -392,7 +392,7 @@ public sealed class JsWithScope : JsScope
             value = Object.Get(name);
             return true;
         }
-        value = null!;
+        value = default;
         return false;
     }
 
