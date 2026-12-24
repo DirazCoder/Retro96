@@ -2447,6 +2447,9 @@ public class Renderer : IDisposable
         Color light = EnsureBevelContrast(
             Color.White, surroundingBackground, preferLighter: true);
         Color dark = EnsureBevelContrast(Color.FromArgb(0x80, 0x80, 0x80), background, preferLighter: false);
+        // BORDERCOLOR flattens the bevel to one colour, as IE did.
+        if (box.Element?.HasAttr("bordercolor") == true && box.Element.Style is { } style)
+            light = dark = style.BorderTopColor;
         using var brushDark = CreateFillPaint(dark, antialias: false);
         using var brushLight = CreateFillPaint(light, antialias: false);
 

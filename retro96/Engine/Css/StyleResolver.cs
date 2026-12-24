@@ -948,6 +948,22 @@ public static class StyleResolver
             "font-style" or "font-variant" or "font-size-adjust" or
             "font-stretch" or "line-height";
 
+    // IE BORDERCOLOR: the element's own value, else the row's or table's.
+    // Stops at the nearest table so nested tables don't inherit it.
+    private static void ApplyBorderColorAttr(DomElement elem, ComputedStyle style)
+    {
+        for (DomElement? e = elem; e != null; e = e.Parent as DomElement)
+        {
+            if (ParseHtmlColor(e.GetAttr("bordercolor")) is { } c)
+            {
+                style.BorderTopColor = style.BorderRightColor =
+                    style.BorderBottomColor = style.BorderLeftColor = c;
+                return;
+            }
+            if (e.TagName == "table") return;
+        }
+    }
+
     private static void ResolveCurrentColorBorders(ComputedStyle style)
     {
         if (style.BorderTopColor == Color.Empty) style.BorderTopColor = style.Color;
@@ -1522,6 +1538,7 @@ public static class StyleResolver
                     }
                     if (elem.HasAttr("nowrap"))
                         style.WhiteSpace = WhiteSpaceValue.Nowrap;
+                    ApplyBorderColorAttr(elem, style);
                     break;
                 }
 
@@ -1530,6 +1547,7 @@ public static class StyleResolver
                 {
                     var bg = ParseHtmlColor(elem.GetAttr("bgcolor"));
                     if (bg is { } c) style.BackgroundColor = c;
+                    ApplyBorderColorAttr(elem, style);
                     break;
                 }
 
