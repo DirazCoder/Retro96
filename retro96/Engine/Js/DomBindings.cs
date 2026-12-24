@@ -3286,6 +3286,7 @@ public static class DomBindings
             if (name == "className")
             {
                 string className = value.ToJsString();
+                if (className == _element.GetAttr("class")) return;
                 bool composited = _state?.RequestCompositedClassUpdate(_element) == true;
                 bool paintOnly = !composited &&
                     _state?.RequestPaintOnlyClassUpdate(_element, className) == true;
@@ -3313,7 +3314,8 @@ public static class DomBindings
                     _element.Children[0] is DomText oldText &&
                     source.Count == 1 &&
                     source[0] is DomText newText &&
-                    _state?.TryUpdateFixedWidthText(_element, oldText, newText.Data) == true)
+                    (oldText.Data == newText.Data ||
+                     _state?.TryUpdateFixedWidthText(_element, oldText, newText.Data) == true))
                 {
                     oldText.Data = newText.Data;
                     return;
@@ -3335,6 +3337,9 @@ public static class DomBindings
             // node and reflow the page.
             if (name is "innerText" or "text")
             {
+                if (_element.Children.Count == 1 && _element.Children[0] is DomText shown &&
+                    shown.Data == value.ToJsString())
+                    return;
                 foreach (var oldChild in _element.Children.ToList())
                     _element.RemoveChild(oldChild);
                 _element.AppendChild(new DomText { Data = value.ToJsString() });
@@ -3651,7 +3656,9 @@ public static class DomBindings
         {
             if (name == "cssText")
             {
-                _element.SetAttr("style", value.ToJsString());
+                string css = value.ToJsString();
+                if (css == _element.GetAttr("style")) return;
+                _element.SetAttr("style", css);
                 Reflow("style.cssText");
                 return;
             }
@@ -3679,13 +3686,18 @@ public static class DomBindings
             string v = value.ToJsString().Trim();
             var decls = ParseCurrent();
             string key = NormalizeStyleKey(name);
+            bool removes = v.Length == 0 || v.Equals("null", StringComparison.OrdinalIgnoreCase) ||
+                v.Equals("undefined", StringComparison.OrdinalIgnoreCase);
+            // Animation loops rewrite the same value every tick; that must not reflow.
+            if (removes ? !decls.ContainsKey(key)
+                        : decls.TryGetValue(key, out string? current) && current == v)
+                return;
             bool fastVisualUpdate =
                 (key == "left" || key == "top" || key == "width" || key == "height") &&
                 TryParsePixelLength(v, out float pixelValue) &&
                 (_state?.RequestCompositedGeometryUpdate(_element, key, pixelValue, decls) == true ||
                  _state?.TryMovePositioned(_element, key, pixelValue, decls) == true);
-            if (v.Length == 0 || v.Equals("null", StringComparison.OrdinalIgnoreCase) ||
-                v.Equals("undefined", StringComparison.OrdinalIgnoreCase))
+            if (removes)
                 decls.Remove(key);
             else
                 decls[key] = v;
@@ -3703,14 +3715,17 @@ public static class DomBindings
         {
             double n = value.ToNumber();
             var decls = ParseCurrent();
+            string pixels = double.IsNaN(n) ? "0px" :
+                $"{n.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}px";
+            if (decls.TryGetValue(property, out string? current) && current == pixels)
+                return;
             bool fastVisualUpdate =
                 (property == "left" || property == "top" ||
                  property == "width" || property == "height") &&
                 float.IsFinite((float)n) &&
                 _state?.RequestCompositedGeometryUpdate(
                     _element, property, (float)n, decls) == true;
-            decls[property] = double.IsNaN(n) ? "0px" :
-                $"{n.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)}px";
+            decls[property] = pixels;
             _element.SetAttr("style",
                 string.Join("; ", decls.Select(kv => $"{kv.Key}: {kv.Value}")));
             if (!fastVisualUpdate) Reflow($"style.{property}");
@@ -4184,8 +4199,9 @@ public static class DomBindings
             // always positioned boxes).
             decls.TryAdd("position", "absolute");
             mutate(decls);
-            _element.SetAttr("style",
-                string.Join("; ", decls.Select(kv => $"{kv.Key}: {kv.Value}")));
+            string css = string.Join("; ", decls.Select(kv => $"{kv.Key}: {kv.Value}"));
+            if (css == _element.GetAttr("style")) return;
+            _element.SetAttr("style", css);
             try { _state.RequestReflow(); }
             catch { /* best-effort reflow */ }
         }
