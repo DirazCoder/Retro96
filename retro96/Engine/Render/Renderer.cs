@@ -2564,7 +2564,7 @@ public class Renderer : IDisposable
                 var face = box.ContentRect;
                 float buttonWidth = Math.Min(92f, Math.Max(34f, rect.Width - 8f));
                 var buttonRect = new RectangleF(
-                    face.X + 2, face.Y + 2,
+                    face.Right - buttonWidth - 2, face.Y + 2,
                     buttonWidth, Math.Max(1f, face.Height - 4));
                 Color buttonFace = disabled
                     ? Color.FromArgb(0xD8, 0xD8, 0xD8)

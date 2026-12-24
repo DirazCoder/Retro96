@@ -1484,6 +1484,9 @@ public static class LayoutEngine
                 FlushInlineRun();
                 pendingInline.Add(child);
                 FlushInlineRun();
+                // It moves up onto the border later, so only its lower half takes up room.
+                currentY = Math.Max(contentY,
+                    box.BorderRect.Top + box.BorderTop / 2f + child.BorderRect.Height / 2f);
                 continue;
             }
 
