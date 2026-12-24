@@ -3312,19 +3312,28 @@ public class Renderer : IDisposable
                 // it is NOT a general pointer-hover color.
                 Color docLink = StyleResolver.GetLinkColor(ownerDoc);
 
+                // <font color> or CSS on an element inside the link beats
+                // the link colour for its own text, not for the underline.
+                bool innerHasColor = false;
+                for (DomNode? n = elemForStyle; n != null && n != linkAnchor; n = n.Parent)
+                    innerHasColor |= (n as DomElement)?.Style?.OwnColor == true;
+
+                Color linkColor = textColor;
                 if (!linkHasAuthorColor)
                 {
                     if (active)
-                        textColor = StyleResolver.GetALinkColor(ownerDoc);
+                        linkColor = StyleResolver.GetALinkColor(ownerDoc);
                     else if (visited)
-                        textColor = StyleResolver.GetVLinkColor(ownerDoc);
+                        linkColor = StyleResolver.GetVLinkColor(ownerDoc);
                     else
-                        textColor = docLink;
+                        linkColor = docLink;
                 }
+
+                if (!innerHasColor) textColor = linkColor;
 
                 linkDecorationColor = linkHasAuthorColor
                     ? EffectiveTextColor(linkAnchor!.Style!)
-                    : textColor;
+                    : linkColor;
             }
             else if (linkAnchor?.Style is { } anchorStyle)
                 linkDecorationColor = EffectiveTextColor(anchorStyle);
