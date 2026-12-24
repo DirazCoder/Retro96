@@ -946,14 +946,16 @@ public static class DomBindings
             return JsValue.Undefined;
         }));
 
-        // Viewport size excludes the scrollbars; "outer" approximates the
-        // window frame.
-        var vp = canvas.GetViewportSize();
+        // inner* is in CSS pixels (scrollbars excluded, divided by page zoom) so
+        // it matches what layout uses; "outer" approximates the window frame in
+        // screen pixels.
+        var vp = canvas.GetLayoutViewportSize();
+        var screenVp = canvas.GetViewportSize();
         var outer = canvas.GetOuterSize();
         w.Set("innerWidth", JsValue.From(vp.Width));
         w.Set("innerHeight", JsValue.From(vp.Height));
-        w.Set("outerWidth", JsValue.From(outer.Width > 0 ? outer.Width : vp.Width));
-        w.Set("outerHeight", JsValue.From(outer.Height > 0 ? outer.Height : vp.Height));
+        w.Set("outerWidth", JsValue.From(outer.Width > 0 ? outer.Width : screenVp.Width));
+        w.Set("outerHeight", JsValue.From(outer.Height > 0 ? outer.Height : screenVp.Height));
 
         // window.status / defaultStatus — the #1 script of the era
         // (onMouseOver="window.status='...'; return true").  Seeded once;

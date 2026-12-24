@@ -45,6 +45,7 @@ public class BrowserCanvas
     public IAsyncResult BeginInvoke(Action method) { method(); return null!; }
     public object EndInvoke(IAsyncResult result) => null!;
     public Size GetViewportSize() => new(800, 600);
+    public Size GetLayoutViewportSize() => new(800, 600);
     public void SubmitForm(DomElement? form, object? clickCoords, bool dispatchSubmitEvent = true) { }
     public void UpdateDocumentTitle(string title) { }
     public void RequestRerender() { Log.Rerenders++; }

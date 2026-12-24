@@ -613,7 +613,8 @@ public static class InlineLayout
 
     private readonly record struct MeasuredItem(
         LayoutBox Box, float W, float H, float Asc, float ContentHeight, float LeadingTop, VAlignMode VA,
-        bool Atomic, float MarginL, float MarginR, bool IsHardLineBreak = false, bool IsBreakOpportunity = false);
+        bool Atomic, float MarginL, float MarginR, bool IsHardLineBreak = false, bool IsBreakOpportunity = false,
+        bool BreakBefore = false);
 
     private static VAlignMode GetVAlignMode(LayoutBox box)
     {
@@ -927,6 +928,15 @@ public static class InlineLayout
         float lineW = 0f;
         int lastWbrLineIndex = -1;
         float lineWAtLastWbr = 0f;
+        bool wbrPending = false;
+
+        void AppendToLine(MeasuredItem item)
+        {
+            if (lineItems.Count > 0)
+                lineW += InterItemLetterSpacing(lineItems[^1].Box, item.Box);
+            lineItems.Add(item);
+            lineW += item.MarginL + item.W + item.MarginR;
+        }
 
         void ResetWbrState()
         {
@@ -947,6 +957,7 @@ public static class InlineLayout
 
             if (it.IsBreakOpportunity)
             {
+                wbrPending = true;
                 if (lineItems.Count > 0)
                 {
                     lastWbrLineIndex = lineItems.Count;
@@ -1060,20 +1071,53 @@ public static class InlineLayout
             }
 
             bool keepSearchSubmitTogether = IsSubmitFollowingSearchField(it, lineItems);
+            if (wbrPending)
+            {
+                it = it with { BreakBefore = true };
+                wbrPending = false;
+            }
+
+            // An element boundary is not a break opportunity: in "<b>word</b>,"
+            // the comma takes "word" down with it. With no opportunity anywhere
+            // on the line, the glued run overflows instead.
+            int breakAt = 0;
             if (!nowrap && lineItems.Count > 0 && lineW + outerW > availW &&
                 !keepSearchSubmitTogether)
+            {
+                breakAt = lineItems.Count;
+                MeasuredItem next = it;
+                while (breakAt > 0 && !CanBreakBetween(lineItems[breakAt - 1], next))
+                    next = lineItems[--breakAt];
+            }
+
+            if (breakAt > 0)
             {
                 if (LayoutTrace.Enabled)
                     LayoutTrace.Log($"  WRAP at y={currentY:F1}: lineW={lineW:F1} + outerW={outerW:F1} " +
                         $"> availW={availW:F1} (word=\"{Truncate(it.Box.TextRun)}\")");
+                var carried = lineItems.GetRange(breakAt, lineItems.Count - breakAt);
+                if (carried.Count > 0)
+                {
+                    var head = lineItems.GetRange(0, breakAt);
+                    lineItems.Clear();
+                    lineW = 0f;
+                    head.ForEach(AppendToLine);
+                }
                 currentY += FlushLine(lineItems, containerX, currentY, lineW,
                                       containerWidth, containerStyle, floats,
                                       justifyLine: true, firstLine);
+                bool leftFirstLine = firstLine;
                 firstLine = false;
                 lineItems.Clear();
                 lineW = 0f;
                 ResetWbrState();
                 RecomputeAvailableWidth();
+                foreach (var item in carried)
+                {
+                    bool restyle = leftFirstLine &&
+                        GetFirstLineStyle(item.Box, containerStyle) != null;
+                    AppendToLine(restyle ? Remeasure(item, null) : item);
+                }
                 if (firstLineStyle != null)
                 {
                     it = Remeasure(it, null);
@@ -1081,7 +1125,7 @@ public static class InlineLayout
                 }
                 if (LayoutTrace.Enabled)
                     LayoutTrace.Log($"  new availW at y={currentY:F1} => {availW:F1}");
-                if (it.Box.TextRun == " ")
+                if (lineItems.Count == 0 && it.Box.TextRun == " ")
                 {
                     it.Box.X = containerX;
                     it.Box.Y = currentY;
@@ -1103,17 +1147,10 @@ public static class InlineLayout
                 lineW = 0f;
                 ResetWbrState();
                 RecomputeAvailableWidth();
-                foreach (var carried in carryPart)
-                {
-                    if (lineItems.Count > 0) lineW += InterItemLetterSpacing(lineItems[^1].Box, carried.Box);
-                    lineItems.Add(carried);
-                    lineW += carried.MarginL + carried.W + carried.MarginR;
-                }
+                carryPart.ForEach(AppendToLine);
             }
 
-            if (lineItems.Count > 0) lineW += InterItemLetterSpacing(lineItems[^1].Box, it.Box);
-            lineItems.Add(it);
-            lineW += outerW;
+            AppendToLine(it);
         }
 
         if (lineItems.Count > 0)
@@ -1123,6 +1160,11 @@ public static class InlineLayout
 
         return Math.Max(0f, currentY - startY);
     }
+
+    // Atomic boxes (images, controls) may wrap on either side without a space.
+    private static bool CanBreakBetween(in MeasuredItem previous, in MeasuredItem next) =>
+        next.BreakBefore || previous.Atomic || next.Atomic ||
+        previous.Box.TextRun is [.., ' '] || next.Box.TextRun is [' ', ..];
 
     private static string ReverseTextElements(string text)
     {
@@ -1212,7 +1254,7 @@ public static class InlineLayout
             MeasureBox(piece, out float width, out float height, out float ascent,
                 out float contentHeight, out float leadingTop);
             measured.Add(new MeasuredItem(piece, width, height, ascent, contentHeight, leadingTop,
-                GetVAlignMode(piece), false, 0f, 0f));
+                GetVAlignMode(piece), false, 0f, 0f, BreakBefore: true));
         }
         return measured;
     }
