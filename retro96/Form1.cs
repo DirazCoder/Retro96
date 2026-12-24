@@ -163,6 +163,7 @@ public partial class Form1 : Form
     private readonly HashSet<string> _visitedUrls = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<Form1> _childWindows = new();
     private CancellationTokenSource? _loadCts;
+    private readonly Dictionary<string, Task<HttpResult>> _prefetchedScripts = new();
     private System.Windows.Forms.Timer? _metaRefreshTimer;
     private string? _currentPageUrl;
     private string? _referrerUrl;          // document.referrer for the next page
@@ -1285,13 +1286,9 @@ public partial class Form1 : Form
         _visitedUrls.Add(url.ToAbsolute());
         document.VisitedUrls.UnionWith(_visitedUrls);
 
-        BeginInvoke(() => _statusLabel.Text = "Fetching images…");
-        await PrefetchImagesAsync(document, url, ct,
-            reflowWhenLoaded: false, myGeneration, repaintWhenLoaded: false);
         if (myGeneration != _navGeneration) return;
-        ApplyLoadedImageDimensions(document, url);
 
-        // The canvas may have been resized while image prefetch was awaiting.
+        // The canvas may have been resized while stylesheets were loading.
         // Navigation has cleared the old page at that point, so its Resize
         // handler cannot reflow anything; sample the viewport only now, just
         // before resolving media queries and building the first layout.
@@ -1317,43 +1314,7 @@ public partial class Form1 : Form
             {
                 UpdatePage(document, rootBox, url.ToAbsolute(),
                     new HistoryEntry(url.ToAbsolute(), postData));
-                DispatchImageLoadEvents(document, url, interpreter);
-                var win = interpreter.WindowObject;
-                if (win != null && win.Get("onload") is { Type: JsType.Function } onload)
-                    interpreter.CallHandler(onload, Retro96.Engine.Js.JsValue.FromObject(win));
-                var body = document.ElementDescendants()
-                    .FirstOrDefault(e => e.TagName == "body");
-                if (body != null && BrowserRuntime.JavaScriptEnabled)
-                {
-                    DebugLog.Write($"BODY ONLOAD: found attrs={body.Attrs.Count} " +
-                                   $"handlers=[{string.Join(",", body.EventHandlers.Keys)}]");
-                    // Body attributes can pass through HTML recovery paths
-                    // that preserve Attrs but not the event-handler map.
-                    // Restore the canonical inline handler before dispatch.
-                    var bodyOnload = body.GetAttr("onload");
-                    DebugLog.Write($"BODY ONLOAD: source='{bodyOnload ?? "<null>"}'");
-                    if (!string.IsNullOrEmpty(bodyOnload))
-                        body.EventHandlers["onload"] = bodyOnload;
-                    try
-                    {
-                        interpreter.FireEvent(body, "onload");
-                    }
-                    catch (Exception ex)
-                    {
-                        DebugLog.WriteException("BODY ONLOAD FireEvent", ex);
-                    }
-
-                    // Canonical body onload dispatch is the single execution path.
-                }
-                else
-                    DebugLog.Write("BODY ONLOAD: body element not found");
-                if (BrowserRuntime.JavaScriptEnabled)
-                {
-                    foreach (var elem in document.ElementDescendants()
-                                 .Where(e => !ReferenceEquals(e, body) &&
-                                            e.EventHandlers.ContainsKey("onload")))
-                        interpreter.FireEvent(elem, "onload");
-                }
+                _ = LoadImagesThenFireOnloadAsync(document, url, interpreter, ct, myGeneration);
                 if (BrowserRuntime.FramesEnabled)
                     _ = LoadFramesAsync(document, rootBox);
             }
@@ -1417,6 +1378,70 @@ public partial class Form1 : Form
                     _metaRefreshTimer.Start();
                 });
             }
+        }
+    }
+
+    // Runs after the first paint. onload still waits for images, as pages expect.
+    private async Task LoadImagesThenFireOnloadAsync(DomDocument document, ParsedUrl url,
+        JsInterpreter interpreter, CancellationToken ct, long myGeneration)
+    {
+        try
+        {
+            await PrefetchImagesAsync(document, url, ct,
+                reflowWhenLoaded: false, myGeneration);
+            if (myGeneration != _navGeneration) return;
+
+            bool mayHaveResized = BrowserRuntime.ImagesEnabled &&
+                document.ElementDescendants().Any(e => e.TagName == "img" &&
+                    !(e.HasAttr("width") && e.HasAttr("height")));
+            ApplyLoadedImageDimensions(document, url);
+            if (mayHaveResized)
+                _canvas.ReflowDocument();
+
+            DispatchImageLoadEvents(document, url, interpreter);
+            var win = interpreter.WindowObject;
+            if (win != null && win.Get("onload") is { Type: JsType.Function } onload)
+                interpreter.CallHandler(onload, Retro96.Engine.Js.JsValue.FromObject(win));
+            var body = document.ElementDescendants()
+                .FirstOrDefault(e => e.TagName == "body");
+            if (body != null && BrowserRuntime.JavaScriptEnabled)
+            {
+                DebugLog.Write($"BODY ONLOAD: found attrs={body.Attrs.Count} " +
+                               $"handlers=[{string.Join(",", body.EventHandlers.Keys)}]");
+                // Body attributes can pass through HTML recovery paths
+                // that preserve Attrs but not the event-handler map.
+                // Restore the canonical inline handler before dispatch.
+                var bodyOnload = body.GetAttr("onload");
+                DebugLog.Write($"BODY ONLOAD: source='{bodyOnload ?? "<null>"}'");
+                if (!string.IsNullOrEmpty(bodyOnload))
+                    body.EventHandlers["onload"] = bodyOnload;
+                try
+                {
+                    interpreter.FireEvent(body, "onload");
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.WriteException("BODY ONLOAD FireEvent", ex);
+                }
+
+                // Canonical body onload dispatch is the single execution path.
+            }
+            else
+                DebugLog.Write("BODY ONLOAD: body element not found");
+            if (BrowserRuntime.JavaScriptEnabled)
+            {
+                foreach (var elem in document.ElementDescendants()
+                             .Where(e => !ReferenceEquals(e, body) &&
+                                        e.EventHandlers.ContainsKey("onload")))
+                    interpreter.FireEvent(elem, "onload");
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteException($"Post-paint load gen={myGeneration}", ex);
         }
     }
 
@@ -1519,6 +1544,8 @@ public partial class Form1 : Form
         // later merely overwrites the same slots.
         _jsInterpreter.RegisterRuntimeBuiltins();
 
+        PrefetchExternalScripts(html, url);
+
         var document = HtmlParser.Parse(html, url, _cookieStore,
             BrowserRuntime.ScriptingEnabled
                 ? (doc, src, isVbScript) => RunInlineScript(doc, src, isVbScript, _jsInterpreter!, _jsState!)
@@ -1527,6 +1554,47 @@ public partial class Form1 : Form
                 ? LoadExternalScript : null);
 
         return (document, _jsInterpreter, _jsState);
+    }
+
+    // Only starts downloads; the parser still executes scripts in source order.
+    private void PrefetchExternalScripts(string html, ParsedUrl pageUrl)
+    {
+        _prefetchedScripts.Clear();
+        if (_resourceLoader == null || !BrowserRuntime.ScriptingEnabled ||
+            !BrowserRuntime.JavaScriptEnabled || !BrowserRuntime.ExternalScriptsEnabled)
+            return;
+
+        var baseUrl = pageUrl;
+        foreach (var tag in HtmlTokenizer.Tokenize(html, scriptingEnabled: true).OfType<StartTag>())
+        {
+            try
+            {
+                if (tag.Name == "base" && tag.Attrs.TryGetValue("href", out var baseHref))
+                    baseUrl = pageUrl.Resolve(baseHref);
+                if (tag.Name != "script" || !tag.Attrs.TryGetValue("src", out var src) ||
+                    string.IsNullOrWhiteSpace(src))
+                    continue;
+
+                // Deliberately narrower than the parser's rules: skipping a
+                // script costs nothing, fetching one it won't run does.
+                string language = tag.Attrs.GetValueOrDefault("language", "").Trim().ToLowerInvariant();
+                string type = tag.Attrs.GetValueOrDefault("type", "").Trim().ToLowerInvariant();
+                if (language is not ("" or "javascript") || type is not ("" or "text/javascript"))
+                    continue;
+
+                var target = baseUrl.Resolve(src.Trim());
+                string key = target.ToAbsolute();
+                if (!target.IsHttp || _prefetchedScripts.ContainsKey(key)) continue;
+
+                var requestBase = baseUrl;
+                _prefetchedScripts[key] = Task.Run(() => _resourceLoader.FetchAsync(
+                    key, requestBase, _cookieStore));
+            }
+            catch (Exception ex)
+            {
+                DebugLog.WriteException("Prefetch script", ex);
+            }
+        }
     }
 
     private string? LoadExternalScript(DomDocument document, string sourceUrl)
@@ -1538,8 +1606,10 @@ public partial class Form1 : Form
             // script execution blocks tokenization at its source position.
             // Await the asynchronous, deduplicated resource loader from a
             // worker so a WinForms synchronization context cannot deadlock.
-            var task = Task.Run(() => _resourceLoader.FetchAsync(
-                sourceUrl, document.BaseUrl, _cookieStore));
+            string key = document.BaseUrl.Resolve(sourceUrl).ToAbsolute();
+            if (!_prefetchedScripts.Remove(key, out var task))
+                task = Task.Run(() => _resourceLoader.FetchAsync(
+                    sourceUrl, document.BaseUrl, _cookieStore));
             var result = task.GetAwaiter().GetResult();
             return result is HttpSuccess ok ? DecodeBody(ok) : null;
         }
@@ -1624,45 +1694,48 @@ public partial class Form1 : Form
             : null;
         var links = StylesheetLinkSelection.SelectForDocument(document, selectedTitle);
 
-        foreach (var link in links)
+        // Fetch together, insert in document order so the cascade is unchanged.
+        var pending = links
+            .Select(link => (Link: link,
+                Css: LoadStylesheetTextAsync(link.GetAttr("href")!, baseUrl, importBase, ct)))
+            .ToList();
+        foreach (var (link, css) in pending)
         {
-            string href = link.GetAttr("href")!;
-            try
-            {
-                // Local pages (file:// base) read their stylesheets from
-                // disk — the HTTP fetcher knows nothing about files.
-                if (baseUrl.Scheme == "file")
-                {
-                    string abs = ImageCache.ResolveUrl(href, importBase.ToAbsolute());
-                    var localParsed = ParsedUrl.Parse(abs);
-                    var localPath = LocalPathFromFileUrl(localParsed);
-                    if (localPath != null && File.Exists(localPath))
-                    {
-                        string cssText = await File.ReadAllTextAsync(localPath);
-                        cssText = await ExpandCssImportsAsync(cssText, localParsed, ct, 0, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-                        StylesheetLinkSelection.InsertLoadedStylesheet(
-                            document, link, cssText);
-                    }
-                    continue;
-                }
+            if (await css is { } cssText)
+                StylesheetLinkSelection.InsertLoadedStylesheet(document, link, cssText);
+        }
+    }
 
-                var res = await _resourceLoader!.FetchAsync(href, importBase, _cookieStore);
-                if (res is HttpSuccess css)
-                {
-                    string cssText = DecodeBody(css);
-                    ParsedUrl stylesheetUrl = string.IsNullOrWhiteSpace(css.EffectiveUrl)
-                        ? importBase.Resolve(href)
-                        : ParsedUrl.Parse(css.EffectiveUrl);
-                    cssText = await ExpandCssImportsAsync(cssText, stylesheetUrl, ct, 0,
-                        new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-                    StylesheetLinkSelection.InsertLoadedStylesheet(
-                        document, link, cssText);
-                }
-            }
-            catch (Exception ex)
+    private async Task<string?> LoadStylesheetTextAsync(string href, ParsedUrl baseUrl,
+        ParsedUrl importBase, CancellationToken ct)
+    {
+        try
+        {
+            // Local pages (file:// base) read their stylesheets from
+            // disk — the HTTP fetcher knows nothing about files.
+            if (baseUrl.Scheme == "file")
             {
-                DebugLog.WriteException($"Fetch stylesheet '{href}'", ex);
+                string abs = ImageCache.ResolveUrl(href, importBase.ToAbsolute());
+                var localParsed = ParsedUrl.Parse(abs);
+                var localPath = LocalPathFromFileUrl(localParsed);
+                if (localPath == null || !File.Exists(localPath)) return null;
+                string localText = await File.ReadAllTextAsync(localPath);
+                return await ExpandCssImportsAsync(localText, localParsed, ct, 0,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             }
+
+            var res = await _resourceLoader!.FetchAsync(href, importBase, _cookieStore);
+            if (res is not HttpSuccess css) return null;
+            ParsedUrl stylesheetUrl = string.IsNullOrWhiteSpace(css.EffectiveUrl)
+                ? importBase.Resolve(href)
+                : ParsedUrl.Parse(css.EffectiveUrl);
+            return await ExpandCssImportsAsync(DecodeBody(css), stylesheetUrl, ct, 0,
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteException($"Fetch stylesheet '{href}'", ex);
+            return null;
         }
     }
 
@@ -1677,6 +1750,7 @@ public partial class Form1 : Form
         if (depth < 8 && !string.IsNullOrWhiteSpace(cssText))
         {
             var (_, imports) = CssParser.Parse(cssText);
+            var siblings = new List<(CssImportRule Import, Task<(string Text, ParsedUrl Url)?> Fetch)>();
             foreach (var import in imports.Take(32))
             {
                 try
@@ -1684,27 +1758,21 @@ public partial class Form1 : Form
                     string abs = baseUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase)
                         ? FileUrls.Resolve(baseUrl, import.Url)
                         : baseUrl.Resolve(import.Url).ToAbsolute();
-                    if (!visited.Add(abs)) continue;
+                    if (visited.Add(abs))
+                        siblings.Add((import, FetchCssImportAsync(abs, baseUrl, ct)));
+                }
+                catch (Exception ex)
+                {
+                    DebugLog.WriteException($"Resolve CSS import '{import.Url}'", ex);
+                }
+            }
 
-                    string importedText;
-                    var parsed = ParsedUrl.Parse(abs);
-                    if (parsed.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string? path = LocalPathFromFileUrl(parsed);
-                        if (path == null || !File.Exists(path)) continue;
-                        importedText = await File.ReadAllTextAsync(path, ct);
-                    }
-                    else if (parsed.IsHttp)
-                    {
-                        var result = await _resourceLoader!.FetchAsync(abs, baseUrl, _cookieStore);
-                        if (result is not HttpSuccess imported) continue;
-                        importedText = DecodeBody(imported);
-                        if (!string.IsNullOrWhiteSpace(imported.EffectiveUrl))
-                            parsed = ParsedUrl.Parse(imported.EffectiveUrl);
-                    }
-                    else continue;
-
-                    string expanded = await ExpandCssImportsAsync(importedText, parsed,
+            foreach (var (import, fetch) in siblings)
+            {
+                try
+                {
+                    if (await fetch is not { } imported) continue;
+                    string expanded = await ExpandCssImportsAsync(imported.Text, imported.Url,
                         ct, depth + 1, visited);
                     if (import.Media is { Count: > 0 })
                         prefix.Append("@media ").Append(string.Join(", ", import.Media))
@@ -1724,6 +1792,25 @@ public partial class Form1 : Form
             baseUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase)
                 ? FileUrls.Resolve(baseUrl, rawUrl)
                 : baseUrl.Resolve(rawUrl).ToAbsolute());
+    }
+
+    private async Task<(string Text, ParsedUrl Url)?> FetchCssImportAsync(
+        string abs, ParsedUrl baseUrl, CancellationToken ct)
+    {
+        var parsed = ParsedUrl.Parse(abs);
+        if (parsed.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))
+        {
+            string? path = LocalPathFromFileUrl(parsed);
+            if (path == null || !File.Exists(path)) return null;
+            return (await File.ReadAllTextAsync(path, ct), parsed);
+        }
+        if (!parsed.IsHttp) return null;
+
+        var result = await _resourceLoader!.FetchAsync(abs, baseUrl, _cookieStore);
+        if (result is not HttpSuccess imported) return null;
+        if (!string.IsNullOrWhiteSpace(imported.EffectiveUrl))
+            parsed = ParsedUrl.Parse(imported.EffectiveUrl);
+        return (DecodeBody(imported), parsed);
     }
 
     private async Task PrefetchImagesAsync(DomDocument doc, ParsedUrl baseUrl,
