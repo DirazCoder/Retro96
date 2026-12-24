@@ -4443,19 +4443,19 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         if (inputType == "file")
         {
-            const string buttonLabel = "Choose File";
+            const string buttonLabel = "Browse...";
             string chosen = el.GetAttr("data-file-name") ?? string.Empty;
-            string label = chosen.Length == 0 ? "No file chosen" : chosen;
+            string label = chosen;
             int labelStart = buttonLabel.Length + 1;
 
             float lineHeight = Math.Max(1f, font.GetHeight(g));
             float buttonWidth = 92f;
             float actualButtonWidth = Math.Min(buttonWidth, Math.Max(34f, face.Width - 8f));
             var button = new RectangleF(
-                face.X + 2f, face.Y + 2f, actualButtonWidth, Math.Max(1f, face.Height - 4f));
+                face.Right - actualButtonWidth - 2f, face.Y + 2f, actualButtonWidth, Math.Max(1f, face.Height - 4f));
             var labelRect = new RectangleF(
-                button.Right + 6f, face.Y + 1f,
-                Math.Max(0f, face.Right - button.Right - 9f),
+                face.X + 4f, face.Y + 1f,
+                Math.Max(0f, button.Left - face.X - 8f),
                 Math.Max(1f, face.Height - 2f));
 
             // The file input exposes one logical search string but two distinct
@@ -10164,8 +10164,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (type == "file")
                 {
                     string chosen = el.GetAttr("data-file-name") ?? string.Empty;
-                    string label = chosen.Length == 0 ? "No file chosen" : chosen;
-                    return "Choose File " + label;
+                    return "Browse... " + chosen;
                 }
 
                 string value = el.GetAttr("value") ?? string.Empty;
@@ -11388,7 +11387,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         int scrollOffset = GetSelectScrollOffset(select);
         int index = scrollOffset + (int)Math.Floor((y - box.ContentRect.Y) / rowHeight);
         if (index < scrollOffset || index >= Math.Min(scrollOffset + visibleRows, rows.Count)) return;
-        if (rows[index].IsGroupHeader) return;
+        if (!Engine.Layout.SelectRowModel.IsSelectable(rows[index])) return;
 
         var captured = rows[index].Option!;
         // Range selection works in OPTION index space, not row space.
@@ -11406,7 +11405,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             foreach (var option in options)
                 option.SetAttr("selected", null);
             for (int i = lo; i <= hi; i++)
-                options[i].SetAttr("selected", "");
+                if (!Engine.Layout.SelectRowModel.IsDisabled(options[i]))
+                    options[i].SetAttr("selected", "");
         }
         else
         {
@@ -11984,6 +11984,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 int index = e.Index;
                 bool selected = e.NewValue == CheckState.Checked;
+                if (index >= 0 && index < options.Count &&
+                    Engine.Layout.SelectRowModel.IsDisabled(options[index]))
+                {
+                    e.NewValue = e.CurrentValue;
+                    return;
+                }
                 BeginInvoke((Action)(() =>
                 {
                     if (index < 0 || index >= options.Count || menu.IsDisposed) return;
@@ -12016,7 +12022,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 if (restoringSelection) return;
                 int index = list.SelectedIndex;
-                if (index >= 0 && rows[index].Option != null)
+                if (index >= 0 && Engine.Layout.SelectRowModel.IsSelectable(rows[index]))
                 {
                     lastSelectableRow = index;
                     return;
@@ -12043,6 +12049,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
 
                 bool highlighted = (e.State & DrawItemState.Selected) != 0;
+                if (row.Option != null && Engine.Layout.SelectRowModel.IsDisabled(row.Option))
+                {
+                    e.Graphics.FillRectangle(System.Drawing.SystemBrushes.Window, e.Bounds);
+                    e.Graphics.DrawString((string)list.Items[e.Index]!, list.Font,
+                        System.Drawing.SystemBrushes.GrayText, left, e.Bounds.Top + 1f);
+                    return;
+                }
+
                 using var rowBrush = new System.Drawing.SolidBrush(highlighted
                     ? System.Drawing.Color.Navy : System.Drawing.Color.White);
                 e.Graphics.FillRectangle(rowBrush, e.Bounds);
@@ -12054,6 +12068,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 int rowIndex = list.IndexFromPoint(e.Location);
                 if (rowIndex >= 0 && rowIndex < rows.Count &&
+                    Engine.Layout.SelectRowModel.IsSelectable(rows[rowIndex]) &&
                     rows[rowIndex].Option is { } option)
                     ApplySelectedOption(options.IndexOf(option));
                 else if (rowIndex >= 0 && rowIndex < rows.Count)
@@ -12088,7 +12103,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
 
                 if (e.KeyCode != Keys.Enter || list.SelectedIndex < 0) return;
-                if (rows[list.SelectedIndex].Option is { } option)
+                if (Engine.Layout.SelectRowModel.IsSelectable(rows[list.SelectedIndex]) &&
+                    rows[list.SelectedIndex].Option is { } option)
                     ApplySelectedOption(options.IndexOf(option));
                 e.Handled = true;
             };

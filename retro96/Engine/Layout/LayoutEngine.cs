@@ -1479,6 +1479,14 @@ public static class LayoutEngine
                 continue;
             }
 
+            if (box.Element?.TagName == "fieldset" && child.Element?.TagName == "legend")
+            {
+                FlushInlineRun();
+                pendingInline.Add(child);
+                FlushInlineRun();
+                continue;
+            }
+
             if (!IsBlockLevel(child))
             {
                 pendingInline.Add(child);
@@ -1607,20 +1615,10 @@ public static class LayoutEngine
             if (child.Element?.TagName == "fieldset" &&
                 FindFieldsetLegend(child) is { } fieldsetLegend)
             {
-                float ancestorClipTop = float.NegativeInfinity;
-                for (var ancestor = box; ancestor != null; ancestor = ancestor.Parent)
-                {
-                    if (ancestor.Element?.Style?.Overflow is
-                        OverflowValue.Hidden or OverflowValue.Auto or OverflowValue.Scroll)
-                    {
-                        ancestorClipTop = Math.Max(ancestorClipTop,
-                            ancestor.Y + ancestor.BorderTop);
-                    }
-                }
-
-                float legendClipDelta = ancestorClipTop - fieldsetLegend.BorderRect.Top;
-                if (legendClipDelta > 0.01f)
-                    OffsetBoxTree(child, 0f, legendClipDelta);
+                // The legend straddles the top border, so keep its upper half clear of earlier content.
+                float overhang = child.BorderRect.Top - fieldsetLegend.BorderRect.Top;
+                if (overhang > 0.01f)
+                    OffsetBoxTree(child, 0f, overhang);
             }
 
             prevMarginBottom = child.MarginBottom;

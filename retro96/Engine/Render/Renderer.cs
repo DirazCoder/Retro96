@@ -4158,7 +4158,7 @@ public class Renderer : IDisposable
         const float buttonWidth = 92f;
         float actualButtonWidth = Math.Min(buttonWidth, Math.Max(34f, rect.Width - 8f));
         var button = new RectangleF(
-            face.X + 2, face.Y + 2,
+            face.Right - actualButtonWidth - 2, face.Y + 2,
             actualButtonWidth, Math.Max(1f, face.Height - 4));
 
         using (var buttonBrush = CreateFillPaint(buttonFace))
@@ -4184,15 +4184,17 @@ public class Renderer : IDisposable
         var labelButtonRect = pressed
             ? new RectangleF(button.X + 1, button.Y + 1, Math.Max(0, button.Width - 1), Math.Max(0, button.Height - 1))
             : button;
-        g.DrawString("Choose File", font, brush, labelButtonRect, fmt);
+        g.DrawString("Browse...", font, brush, labelButtonRect, fmt);
 
         string chosen = box.Element?.GetAttr("data-file-name") ?? "";
-        string label = chosen.Length == 0 ? "No file chosen" : chosen;
         var labelRect = new RectangleF(
-            button.Right + 6, face.Y + 1,
-            Math.Max(0f, face.Right - button.Right - 9), face.Height - 2);
+            face.X + 4, face.Y + 1,
+            Math.Max(0f, button.Left - face.X - 8), face.Height - 2);
+        using (var well = CreateFillPaint(disabled ? buttonFace : Color.White))
+            g.FillRectangle(well, face.X + 1, face.Y + 1,
+                Math.Max(0f, button.Left - face.X - 4), Math.Max(0f, face.Height - 2));
 
-        string displayLabel = FitFileNameToWidth(g, label, font, Math.Max(0f, labelRect.Width));
+        string displayLabel = FitFileNameToWidth(g, chosen, font, Math.Max(0f, labelRect.Width));
         var labelFmt = new SkiaTextOptions(
             SKTextAlign.Left, verticalCenter: true, clip: false, ellipsis: false);
         var clip = g.Save();
@@ -4368,10 +4370,15 @@ public class Renderer : IDisposable
 
         bool isChecked = box.Element!.HasAttr("checked");
         var controlRect = new RectangleF(x, y, size, size);
-        PaintSunkenRect(g, controlRect, 2, face);
-
         if (isRadio)
         {
+            using (var shadow = CreateFillPaint(Color.FromArgb(0x80, 0x80, 0x80)))
+                g.FillEllipse(shadow, x, y, size, size);
+            using (var light = CreateFillPaint(Color.FromArgb(0xC0, 0xC0, 0xC0)))
+                g.FillEllipse(light, x + 1.5f, y + 1.5f, size - 1.5f, size - 1.5f);
+            using (var well = CreateFillPaint(face))
+                g.FillEllipse(well, x + 2f, y + 2f, size - 4f, size - 4f);
+
             if (isChecked)
                 using (var brush = CreateFillPaint(controlColor))
                     g.FillEllipse(brush,
@@ -4380,6 +4387,7 @@ public class Renderer : IDisposable
         }
         else
         {
+            PaintSunkenRect(g, controlRect, 2, face);
             if (isChecked)
             {
                 using var checkPen = CreateStrokePaint(controlColor, 2f, antialias: false);
@@ -4474,7 +4482,7 @@ public class Renderer : IDisposable
                     Color optionColor = optionStyle != null
                         ? EffectiveTextColor(optionStyle)
                         : Color.Black;
-                    using var brush = CreateFillPaint(disabled
+                    using var brush = CreateFillPaint(disabled || SelectRowModel.IsDisabled(opt)
                         ? Color.Gray : selected ? Color.White : optionColor);
                     g.DrawString(GlyphSubstitution.MapGlyphs(r.Label), font, brush,
                         optionFace.X + 3 + r.Indent, rowY + 1);

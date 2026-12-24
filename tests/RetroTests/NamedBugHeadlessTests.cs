@@ -1756,11 +1756,11 @@ public class BonusContractTests
         Check.That(InlineLayout.ControlNaturalSize(input, input.Style, out var width, out var height),
             "file input reports a natural size");
         Check.That(width >= 190f,
-            "file input reserves room for a Choose File button plus filename text", width.ToString());
+            "file input reserves room for a Browse button plus filename text", width.ToString());
         Check.That(height >= 22f,
             "file input keeps a normal form-control height", height.ToString());
         Check.That(string.IsNullOrEmpty(input.GetAttr("data-file-name")),
-            "an unselected file input starts with the No file chosen state");
+            "an unselected file input starts with an empty filename box");
         Check.Done();
     }
 
