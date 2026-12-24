@@ -4776,7 +4776,20 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         g.Restore(oldClip);
 
+        // Same navy focus border the textarea overlay draws.
+        if (!HasAuthoredFieldBorder(el))
+        {
+            using var focusPen = new Pen(Color.FromArgb(0, 0, 128), 1);
+            g.DrawRectangle(focusPen, face.X - scrollX, face.Y - scrollY,
+                face.Width - 1, face.Height - 1);
+        }
+
     }
+
+    private static bool HasAuthoredFieldBorder(DomElement el) =>
+        el.Style is { } style &&
+        (style.OwnBorderTopStyle || style.OwnBorderRightStyle ||
+         style.OwnBorderBottomStyle || style.OwnBorderLeftStyle);
 
     private bool IsFocusedFieldSuppressedByPageSelection()
     {
