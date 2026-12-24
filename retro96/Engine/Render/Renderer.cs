@@ -2010,10 +2010,14 @@ public class Renderer : IDisposable
 
         // Paint from the box's layout-resolved widths — they include HTML
         // border attributes the CSS style may know nothing about.
-        Color topColor = BorderColorFor(BorderColorOrBlack(style.BorderTopColor), isTableCell, localBackground);
-        Color rightColor = BorderColorFor(BorderColorOrBlack(style.BorderRightColor), isTableCell, localBackground);
-        Color bottomColor = BorderColorFor(BorderColorOrBlack(style.BorderBottomColor), isTableCell, localBackground);
-        Color leftColor = BorderColorFor(BorderColorOrBlack(style.BorderLeftColor), isTableCell, localBackground);
+        Color topColor = BorderColorFor(BorderColorOrBlack(style.BorderTopColor),
+            style.BorderTopStyle, style.OwnBorderTopStyle, isTableCell, localBackground);
+        Color rightColor = BorderColorFor(BorderColorOrBlack(style.BorderRightColor),
+            style.BorderRightStyle, style.OwnBorderRightStyle, isTableCell, localBackground);
+        Color bottomColor = BorderColorFor(BorderColorOrBlack(style.BorderBottomColor),
+            style.BorderBottomStyle, style.OwnBorderBottomStyle, isTableCell, localBackground);
+        Color leftColor = BorderColorFor(BorderColorOrBlack(style.BorderLeftColor),
+            style.BorderLeftStyle, style.OwnBorderLeftStyle, isTableCell, localBackground);
 
         if (box.BorderTop > 0f &&
             box.BorderTop.Equals(box.BorderRight) &&
@@ -2177,10 +2181,17 @@ public class Renderer : IDisposable
     }
 
     /// <summary>Table cell rules were grey (#808080), not text-black.
-    /// Keep that default and adapt any authored border that is too close to
-    /// its local background so CSS box edges remain visible.</summary>
-    private static Color BorderColorFor(Color cssColor, bool isTableCell, Color background)
+    /// Keep that default and adapt bevel and attribute borders that are too
+    /// close to their local background.</summary>
+    private static Color BorderColorFor(Color cssColor, BorderStyleValue borderStyle,
+        bool authoredStyle, bool isTableCell, Color background)
     {
+        // Flat CSS borders keep the authored colour, however faint. The
+        // contrast boost is for bevels and HTML attribute borders.
+        if (authoredStyle && borderStyle is BorderStyleValue.Solid or BorderStyleValue.Dashed
+                or BorderStyleValue.Dotted or BorderStyleValue.Double)
+            return cssColor;
+
         var color = isTableCell && cssColor == Color.Black
             ? Color.FromArgb(0x80, 0x80, 0x80)
             : cssColor;
