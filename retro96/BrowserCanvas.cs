@@ -6508,8 +6508,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 var down = js?.FireEvent(_focusedInput, "onkeydown", evt);
                 var press = js?.FireEvent(_focusedInput, "onkeypress", evt);
                 bool cancelled =
-                    (down is { Type: JsType.Boolean } && !down.ToBoolean()) ||
-                    (press is { Type: JsType.Boolean } && !press.ToBoolean());
+                    (down is JsValue { Type: JsType.Boolean } downB && !downB.ToBoolean()) ||
+                    (press is JsValue { Type: JsType.Boolean } pressB && !pressB.ToBoolean());
                 if (!cancelled)
                     FieldInsertText("\n");
                 e.Handled = true;
@@ -6524,8 +6524,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 var down = js?.FireEvent(_focusedInput, "onkeydown", evt);
                 var press = js?.FireEvent(_focusedInput, "onkeypress", evt);
                 bool cancelled =
-                    (down is { Type: JsType.Boolean } && !down.ToBoolean()) ||
-                    (press is { Type: JsType.Boolean } && !press.ToBoolean());
+                    (down is JsValue { Type: JsType.Boolean } downB && !downB.ToBoolean()) ||
+                    (press is JsValue { Type: JsType.Boolean } pressB && !pressB.ToBoolean());
 
                 // Era "form element pointer": the enclosing form may be a
                 // foster-parented one (the <form>-between-table-and-rows
@@ -9118,8 +9118,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 hoverJs?.FireEvent(element, "onmouseover",
                     CreatePagedMouseEvent(hoverJs, "onmouseover", hoverClientX, hoverClientY, 0, hoverFrame));
                 var status = hoverJs?.WindowObject?.Get("status");
-                if (status is { Type: JsType.String } && status.GetString().Length > 0)
-                    SetStatus(status.GetString());
+                if (status is JsValue { Type: JsType.String } statusS && statusS.GetString().Length > 0)
+                    SetStatus(statusS.GetString());
             }
             _lastHoveredElement = element;
             _lastHoveredFrame = hoverFrame;
@@ -11302,7 +11302,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (type == "file")
             {
                 var clickResult = js?.FireEvent(element, "onclick", mouseEvent);
-                if (clickResult is { Type: JsType.Boolean } && !clickResult.ToBoolean())
+                if (clickResult is JsValue { Type: JsType.Boolean } clickB && !clickB.ToBoolean())
                     return;
                 ChooseFileForInput(element, js);
                 return;
@@ -11342,7 +11342,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 // Browsers run the click handler first; returning false cancels the submit.
                 var clickResult = js?.FireEvent(element, "onclick", mouseEvent);
-                if (clickResult is { Type: JsType.Boolean } && !clickResult.ToBoolean())
+                if (clickResult is JsValue { Type: JsType.Boolean } clickB && !clickB.ToBoolean())
                     return;
 
                 var form = FindEnclosingForm(element);
@@ -11380,7 +11380,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (element.GetAttrOrDefault("type", "submit").Trim().ToLowerInvariant() == "submit")
             {
                 var clickResult = js?.FireEvent(element, "onclick", mouseEvent);
-                if (clickResult is { Type: JsType.Boolean } && !clickResult.ToBoolean())
+                if (clickResult is JsValue { Type: JsType.Boolean } clickB && !clickB.ToBoolean())
                     return;
 
                 var form = FindEnclosingForm(element);
@@ -11420,7 +11420,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // handler returning false cancels that navigation, which is the
             // classic JS pattern used by javascript-basic.html.
             var clickResult = js?.FireEvent(anchor, "onclick", mouseEvent);
-            if (clickResult is { Type: JsType.Boolean } && !clickResult.ToBoolean())
+            if (clickResult is JsValue { Type: JsType.Boolean } clickB && !clickB.ToBoolean())
                 return;
 
             string trimmedHref = href.TrimStart();
@@ -12566,7 +12566,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // returns Undefined when the form has no handler; that must NOT
             // cancel the default submit.
             var result = js?.FireEvent(form, "onsubmit");
-            if (result is { Type: JsType.Boolean } && !result.ToBoolean()) return;
+            if (result is JsValue { Type: JsType.Boolean } resultB && !resultB.ToBoolean()) return;
         }
 
         var req = Engine.Forms.FormSubmitter.BuildRequest(
@@ -12943,8 +12943,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         var statusJs = _lastHoveredFrame?.Interpreter ?? _jsInterpreter;
         var status = statusJs?.WindowObject?.Get("status");
-        if (status?.Type == JsType.String && status.GetString().Length > 0)
-            SetStatus(status.GetString());
+        if (status is JsValue { Type: JsType.String } statusS && statusS.GetString().Length > 0)
+            SetStatus(statusS.GetString());
     }
 
     private static float NextZoomStep(float current, int direction)
