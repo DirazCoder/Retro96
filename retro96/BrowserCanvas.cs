@@ -162,8 +162,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // follows the refresh rate of the display hosting this control rather than
     // being hard-coded to 60 Hz. WinForms timers are only a scheduling hint;
     // the GL surface's normal presentation remains responsible for VSync.
-    private readonly VsyncTicker _animationTimer;
+    private readonly Timer _animationTimer = new() { Interval = 16 };
     private double _animationFramePeriodMs = 1000.0 / 60.0;
+    private long _animationNextDueTicks;
     private int _animationRefreshRate = 60;
     private string _animationDisplayDevice = string.Empty;
     private bool _vsyncConfigured;
@@ -538,7 +539,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _vScroll.TabStop = false;
         _hScroll.TabStop = false;
 
-        _animationTimer = new VsyncTicker(this);
         _animationTimer.Tick += OnAnimationTick;
         _blinkTimer.Tick += OnBlinkTick;
         _jsTimer.Tick += OnJsTimerTick;
@@ -613,12 +613,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _animationRefreshRate = refresh;
         _animationFramePeriodMs = 1000.0 / refresh;
         int displayTickMs = Math.Max(1, (int)Math.Round(_animationFramePeriodMs));
+        _animationTimer.Interval = displayTickMs;
         // JS timers are still governed by each timer's own wall-clock due time;
         // this only increases the shell's polling resolution so status-bar
         // scrollers and other short-period legacy scripts are not quantized to
         // a fixed 50 ms tick. The script timer never runs more often than its
         // requested delay.
         _jsTimer.Interval = displayTickMs;
+        _animationNextDueTicks = 0;
     }
 
     protected override void Dispose(bool disposing)
@@ -12795,18 +12797,37 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void OnAnimationTick(object? sender, EventArgs e)
     {
-        // Cheapest checks first: this runs once per displayed frame.
-        bool animating = BrowserRuntime.MarqueeEnabled && _hasMarquee ||
-            BrowserRuntime.AnimatedImagesEnabled && _hasAnimatedImages ||
-            BrowserRuntime.BlinkEnabled && HasEnabledBlinkContent();
-        if (!animating)
+        bool needsMarquee = BrowserRuntime.MarqueeEnabled && _hasMarquee;
+        bool needsBlink = BrowserRuntime.BlinkEnabled && HasEnabledBlinkContent();
+        bool needsImages = BrowserRuntime.AnimatedImagesEnabled && _hasAnimatedImages;
+        if (!(needsMarquee || needsBlink || needsImages))
             return;
 
-        // The JS timer polls at the hosting monitor's refresh rate.
+        // Follow the refresh cadence of the monitor hosting the canvas for
+        // marquee, blink repaint work, and animated GIF sampling. The
+        // timer itself is not VSync; SKGLControl's presentation handles that.
+        // Stopwatch pacing compensates for the integer WinForms timer interval
+        // so 120/144/165 Hz displays do not accumulate long-term drift.
         string currentDisplay = string.Empty;
         try { currentDisplay = Screen.FromControl(this).DeviceName; } catch { }
         if (!string.Equals(currentDisplay, _animationDisplayDevice, StringComparison.Ordinal))
             UpdateAnimationRefreshRate();
+
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (_animationNextDueTicks != 0 && now < _animationNextDueTicks)
+            return;
+
+        double periodTicks = _animationFramePeriodMs * System.Diagnostics.Stopwatch.Frequency / 1000.0;
+        long stepTicks = Math.Max(1L, (long)Math.Round(periodTicks));
+        if (_animationNextDueTicks == 0)
+            _animationNextDueTicks = now + stepTicks;
+        else
+        {
+            _animationNextDueTicks += stepTicks;
+            // A blocked UI thread must not cause a burst of catch-up paints.
+            if (_animationNextDueTicks < now)
+                _animationNextDueTicks = now + stepTicks;
+        }
 
         Invalidate();
     }
@@ -13878,10 +13899,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             Update();
     }
 
-    /// <summary>
-    /// Coalesced: any number of requests in one message-loop turn collapse
-    /// into a single render.
-    /// </summary>
     /// <summary>Shifts an out-of-flow box and redraws only the tiles under its old
     /// and new positions. Declines if the scrollable size could change.</summary>
     public bool TryMoveWithoutReflow(DomElement element, LayoutBox box, float dx, float dy)
@@ -13919,6 +13936,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return true;
     }
 
+    /// <summary>
+    /// Coalesced: any number of requests in one message-loop turn collapse
+    /// into a single render.
+    /// </summary>
     public void RequestRerender()
     {
         InvalidateDisplayLists();
