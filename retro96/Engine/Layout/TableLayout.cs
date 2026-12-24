@@ -1373,7 +1373,8 @@ public static class TableLayout
 
     private static float MeasureCellMin(LayoutBox cell, float cellPadding, float horizontalBorderWidth)
     {
-        float v = Math.Max(1f, MeasureMin(cell)) + cellPadding + horizontalBorderWidth;
+        float v = Math.Max(1f, MeasureMin(cell, includeOwnWidth: IsCaption(cell)))
+            + cellPadding + horizontalBorderWidth;
         if (TableDbg == "1" && v > 200f)
         {
             Console.WriteLine($"[cellmin] cell <{cell.Element?.TagName} width={cell.Element?.GetAttr("width")}> = {v:0.#}");
@@ -1407,7 +1408,12 @@ public static class TableLayout
     private const float PrefWidthSlack = 2f;
 
     private static float MeasureCellPref(LayoutBox cell, float cellPadding, float horizontalBorderWidth) =>
-        Math.Max(1f, MeasurePref(cell)) + PrefWidthSlack + cellPadding + horizontalBorderWidth;
+        Math.Max(1f, MeasurePref(cell, includeOwnWidth: IsCaption(cell)))
+        + PrefWidthSlack + cellPadding + horizontalBorderWidth;
+
+    // A cell's authored width is applied by ResolveCellWidth; measuring it here
+    // too counts padding and border twice. Captions have no such second step.
+    private static bool IsCaption(LayoutBox box) => box.Element?.TagName == "caption";
 
     private static (float Top, float Right, float Bottom, float Left)
         ResolveCellBorderWidths(LayoutBox cell, float tableBorderWidth)
@@ -1447,10 +1453,12 @@ public static class TableLayout
         return Math.Min(Math.Max(minimum, Math.Max(0f, availableWidth)), preferred);
     }
 
-    private static float MeasureMin(LayoutBox box, bool includePercentageWidth = false)
+    private static float MeasureMin(LayoutBox box, bool includePercentageWidth = false,
+        bool includeOwnWidth = true)
     {
         float m = 0f;
-        m = Math.Max(m, MeasureSpecifiedOuterWidth(box, includePercentageWidth));
+        if (includeOwnWidth)
+            m = Math.Max(m, MeasureSpecifiedOuterWidth(box, includePercentageWidth));
 
         if (!string.IsNullOrEmpty(box.TextRun))
         {
@@ -1576,10 +1584,12 @@ public static class TableLayout
         return maxLine;
     }
 
-    private static float MeasurePref(LayoutBox box, bool includePercentageWidth = false)
+    private static float MeasurePref(LayoutBox box, bool includePercentageWidth = false,
+        bool includeOwnWidth = true)
     {
         float p = 0f;
-        p = Math.Max(p, MeasureSpecifiedOuterWidth(box, includePercentageWidth));
+        if (includeOwnWidth)
+            p = Math.Max(p, MeasureSpecifiedOuterWidth(box, includePercentageWidth));
 
         if (!string.IsNullOrEmpty(box.TextRun))
         {
