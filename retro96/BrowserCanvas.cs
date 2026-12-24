@@ -123,6 +123,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private readonly Dictionary<FrameView, SizeF> _frameDisplayListSizes = new();
     private readonly List<LayoutBox> _rootFixedBoxes = new();
     private bool _rootFixedBoxesCached;
+    private readonly Dictionary<LayoutBox, List<LayoutBox>> _overlayBoxes = new();
+    private readonly Timer _imageRepaintTimer = new() { Interval = 100 };
     private readonly Dictionary<FrameView, List<LayoutBox>> _frameFixedBoxes = new();
     private readonly List<LayoutBox> _rootDynamicEmbeds = new();
     private bool _rootDynamicEmbedsCached;
@@ -532,6 +534,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _blinkTimer.Tick += OnBlinkTick;
         _jsTimer.Tick += OnJsTimerTick;
         _resizeReflowTimer.Tick += OnResizeReflowTick;
+        _imageRepaintTimer.Tick += (_, _) =>
+        {
+            _imageRepaintTimer.Stop();
+            RequestRerender();
+        };
         _caretTimer.Tick += OnCaretTick;
         _fieldDragAutoScrollTimer.Tick += OnFieldDragAutoScrollTick;
         UpdateAnimationRefreshRate();
@@ -620,6 +627,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _blinkTimer.Dispose();
             _jsTimer.Dispose();
             _resizeReflowTimer.Dispose();
+            _imageRepaintTimer.Dispose();
             _caretTimer.Dispose();
             _fieldDragAutoScrollTimer.Dispose();
             _measureGfx?.Dispose();
@@ -725,8 +733,16 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootFixedBoxes.Clear();
         _rootFixedBoxesCached = false;
         _frameFixedBoxes.Clear();
+        _overlayBoxes.Clear();
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
+    }
+
+    private List<LayoutBox> GetOverlayBoxes(LayoutBox root)
+    {
+        if (!_overlayBoxes.TryGetValue(root, out var boxes))
+            _overlayBoxes[root] = boxes = Renderer.CollectOverlayBoxes(root);
+        return boxes;
     }
 
     private void InvalidateDisplayLists()
@@ -754,6 +770,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootFixedBoxes.Clear();
         _rootFixedBoxesCached = false;
         _frameFixedBoxes.Clear();
+        _overlayBoxes.Clear();
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
     }
@@ -868,11 +885,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         try
         {
+            // Each repaint re-records the whole page, so images that land
+            // close together share one.
             BeginInvoke(() =>
             {
-                if (IsDisposed) return;
-                InvalidateDisplayLists();
-                Invalidate();
+                if (!IsDisposed) _imageRepaintTimer.Start();
             });
         }
         catch (ObjectDisposedException) { }
@@ -2883,10 +2900,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
                 if (_rootBox != null)
                 {
-                    Renderer.PaintLegacyTableBorders(canvas, _rootBox);
+                    var overlays = GetOverlayBoxes(_rootBox);
+                    Renderer.PaintLegacyTableBorders(canvas, _rootBox, overlays);
                     Renderer.PaintNativeControlBorders(canvas, _rootBox, _pressedControl,
                         redrawAuthoredBorders: IsGestureZoomActive,
-                        focusedElement: _focusedInputFrame == null ? _focusedInput : null);
+                        focusedElement: _focusedInputFrame == null ? _focusedInput : null,
+                        overlayBoxes: overlays);
                 }
                 var rootContentViewport = new RectangleF(
                     scrollX, scrollY, logicalVw, logicalVh);
@@ -3042,10 +3061,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
                 if (view.RootBox != null)
                 {
-                    Renderer.PaintLegacyTableBorders(canvas, view.RootBox);
+                    var overlays = GetOverlayBoxes(view.RootBox);
+                    Renderer.PaintLegacyTableBorders(canvas, view.RootBox, overlays);
                     Renderer.PaintNativeControlBorders(canvas, view.RootBox, _pressedControl,
                         redrawAuthoredBorders: IsGestureZoomActive,
-                        focusedElement: _focusedInputFrame == view ? _focusedInput : null);
+                        focusedElement: _focusedInputFrame == view ? _focusedInput : null,
+                        overlayBoxes: overlays);
                 }
 
                 var frameContentViewport = new RectangleF(
