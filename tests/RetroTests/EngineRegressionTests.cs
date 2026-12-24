@@ -2839,6 +2839,86 @@ public class EngineRegressionTests
     }
 
     [Fact]
+    public void AnimatedGifSub20msFrameDelaysClampTo100ms()
+    {
+        // 90s strobing GIFs (christmas lights et al.) encoded per-frame
+        // delays of 0-1 centiseconds. A naive engine plays them at that
+        // literal rate (10 ms/frame → lightning-speed animation at the
+        // 60 Hz paint cadence); Netscape, IE5 and Chromium clamp them to
+        // 100 ms. GIF89a built byte-exactly here so no fixture file or
+        // external encoder is needed.
+        byte[] gif = BuildGif89a(new[] { 0, 1, 10, 40, 200 });
+
+        var decoded = ImageDecoder.Decode(gif, "image/gif");
+        try
+        {
+            Check.That(!decoded.IsBroken && decoded.Frames.Count == 5,
+                "five-frame GIF89a decodes with all frames",
+                $"frames={decoded.Frames.Count} broken={decoded.IsBroken}");
+            Check.That(decoded.IsAnimated, "multi-frame GIF is marked animated");
+            Check.That(decoded.DelaysMs.Count == 5 &&
+                       decoded.DelaysMs[0] == 100 && decoded.DelaysMs[1] == 100 &&
+                       decoded.DelaysMs[2] == 100 &&
+                       decoded.DelaysMs[3] == 400 && decoded.DelaysMs[4] == 2000,
+                "0/1-cs strobing delays clamp to 100 ms, ≥ 20 ms delays pass through",
+                string.Join(",", decoded.DelaysMs));
+        }
+        finally
+        {
+            foreach (var frame in decoded.Frames) frame.Dispose();
+        }
+
+        // The runtime sampler applies the same clamp (cached entries from
+        // before the decoder gained the rule must not strobe either).
+        Check.That(ImageDecoder.NormalizeFrameDelay(0) == 100 &&
+                   ImageDecoder.NormalizeFrameDelay(10) == 100 &&
+                   ImageDecoder.NormalizeFrameDelay(19) == 100 &&
+                   ImageDecoder.NormalizeFrameDelay(20) == 20 &&
+                   ImageDecoder.NormalizeFrameDelay(40) == 40,
+            "NormalizeFrameDelay: < 20 ms becomes 100 ms, everything else is untouched");
+        Check.Done();
+    }
+
+    /// <summary>Minimal multi-frame GIF89a with 4×4 frames of solid colour
+    /// and the given per-frame GCE delays in centiseconds. Hand-built so the
+    /// test owns the exact delay values on the wire (LZW stream replicated
+    /// from a real encoder's output for a 4×4 solid image).</summary>
+    private static byte[] BuildGif89a(int[] delaysCentiseconds)
+    {
+        using var ms = new MemoryStream();
+        using (var w = new BinaryWriter(ms))
+        {
+            w.Write("GIF89a"u8);
+            w.Write((ushort)4); w.Write((ushort)4);   // logical screen 4×4
+            w.Write((byte)0x80);                       // GCT flag, 2 entries
+            w.Write((byte)0); w.Write((byte)0);        // bg, aspect
+            w.Write(new byte[] { 255, 0, 0, 0, 0, 255 });  // red, blue
+
+            w.Write((byte)0x21); w.Write((byte)0xFF); w.Write((byte)11);
+            w.Write("NETSCAPE2.0"u8);
+            w.Write((byte)3); w.Write((byte)1); w.Write((ushort)0); w.Write((byte)0);
+
+            for (int i = 0; i < delaysCentiseconds.Length; i++)
+            {
+                w.Write((byte)0x21); w.Write((byte)0xF9); w.Write((byte)4);
+                w.Write((byte)0x08);                    // disposal 2 (restore bg)
+                w.Write((ushort)delaysCentiseconds[i]); // delay in 1/100 s
+                w.Write((byte)0);                       // no transparent index
+                w.Write((byte)0);
+                w.Write((byte)0x2C);
+                w.Write((ushort)0); w.Write((ushort)0); w.Write((ushort)4); w.Write((ushort)4);
+                w.Write((byte)0);                       // no LCT
+                w.Write((byte)8);                       // LZW min code size
+                w.Write((byte)10);                      // one data block
+                w.Write(new byte[] { 0x00, 0x01, 0x08, 0x1C, 0x48, 0xB0, 0x20, 0x80, 0x80, 0x80 });
+                w.Write((byte)0);                       // block terminator
+            }
+            w.Write((byte)0x3B);
+        }
+        return ms.ToArray();
+    }
+
+    [Fact]
     public void SvgImagesDecodeToTheirIntrinsicSize()
     {
         const string svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='120' viewBox='0 0 100 120'>" +
