@@ -2456,34 +2456,54 @@ public class Renderer : IDisposable
         FillBevelFrame(g, rect, w, brushLight, brushDark);
     }
 
-    internal static void PaintLegacyTableBorders(SKCanvas canvas, LayoutBox root)
+    /// <summary>The boxes the two overlay passes below can paint. Callers that
+    /// repaint every frame cache this instead of walking the tree each time.</summary>
+    internal static List<LayoutBox> CollectOverlayBoxes(LayoutBox root)
+    {
+        var layers = OverlayLayers(root);
+        return root.Descendants().Prepend(root)
+            .Where(box => (UsesLegacyTableFrame(box) ||
+                    box.Element is { TagName: "input" or "button" or "select" or "textarea" }) &&
+                !IsUnderLayer(box, layers))
+            .ToList();
+    }
+
+    private static bool IsOffScreen(SKCanvas canvas, LayoutBox box)
+    {
+        var rect = box.BorderRect;
+        // Padded so that a bevel on the viewport edge is never dropped.
+        return canvas.QuickReject(new SKRect(
+            rect.Left - 8, rect.Top - 8, rect.Right + 8, rect.Bottom + 8));
+    }
+
+    internal static void PaintLegacyTableBorders(SKCanvas canvas, LayoutBox root,
+        IReadOnlyList<LayoutBox>? overlayBoxes = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(root);
 
         using var context = new SkiaRenderContext(canvas);
-        var layers = OverlayLayers(root);
-        foreach (var box in root.Descendants().Prepend(root))
+        foreach (var box in overlayBoxes ?? CollectOverlayBoxes(root))
         {
-            if (UsesLegacyTableFrame(box) && !IsUnderLayer(box, layers))
+            if (UsesLegacyTableFrame(box) && !IsOffScreen(canvas, box))
                 PaintTableOuterBorder(context, box);
         }
     }
 
     internal static void PaintNativeControlBorders(
         SKCanvas canvas, LayoutBox root, DomElement? pressedElement = null,
-        bool redrawAuthoredBorders = false, DomElement? focusedElement = null)
+        bool redrawAuthoredBorders = false, DomElement? focusedElement = null,
+        IReadOnlyList<LayoutBox>? overlayBoxes = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(root);
 
         using var context = new SkiaRenderContext(canvas);
-        var layers = OverlayLayers(root);
-        foreach (var box in root.Descendants().Prepend(root))
+        foreach (var box in overlayBoxes ?? CollectOverlayBoxes(root))
         {
             var element = box.Element;
             if (element == null || !ReferenceEquals(element.LayoutBox, box) ||
-                IsUnderLayer(box, layers))
+                IsOffScreen(canvas, box))
                 continue;
 
             string type = element.TagName == "input"

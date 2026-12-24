@@ -1387,9 +1387,11 @@ public partial class Form1 : Form
     {
         try
         {
+            // The canvas batches repaints as images arrive; one more at the end.
             await PrefetchImagesAsync(document, url, ct,
-                reflowWhenLoaded: false, myGeneration);
+                reflowWhenLoaded: false, myGeneration, repaintWhenLoaded: false);
             if (myGeneration != _navGeneration) return;
+            _canvas.RequestRerender();
 
             bool mayHaveResized = BrowserRuntime.ImagesEnabled &&
                 document.ElementDescendants().Any(e => e.TagName == "img" &&
