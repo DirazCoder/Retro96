@@ -233,30 +233,44 @@ public static class TableLayout
 
                 float minDeficit = minC - minSum - interColumnSpacing;
                 if (minDeficit > 0.5f)
-                    DistributeColspanDeficit(minW, cell.Col, end, minDeficit);
+                    DistributeColspanDeficit(minW, hasAuthoredWidth, cell.Col, end, minDeficit);
 
                 float prefDeficit = prefC - prefSum - interColumnSpacing;
                 if (prefDeficit > 0.5f)
-                    DistributeColspanDeficit(prefW, cell.Col, end, prefDeficit);
+                    DistributeColspanDeficit(prefW, hasAuthoredWidth, cell.Col, end, prefDeficit);
             }
         }
 
         ApplyAutoColumnWidthHints(tableElem, minW, prefW, hasAuthoredWidth, percentBase);
 
-        static void DistributeColspanDeficit(float[] widths, int start, int end, float deficit)
+        static void DistributeColspanDeficit(
+            float[] widths, bool[] hasAuthoredWidth, int start, int end, float deficit)
         {
-            float sum = 0f;
+            // A spanning cell widens auto columns first, so authored ones don't
+            // change size with whatever their neighbours contain.
+            bool hasAutoColumn = false;
             for (int c = start; c < end; c++)
+                hasAutoColumn |= !hasAuthoredWidth[c];
+            bool Grows(int c) => !hasAutoColumn || !hasAuthoredWidth[c];
+
+            float sum = 0f;
+            int first = -1;
+            for (int c = start; c < end; c++)
+            {
+                if (!Grows(c)) continue;
+                if (first < 0) first = c;
                 sum += widths[c];
+            }
 
             if (sum <= 0.01f)
             {
-                widths[start] += deficit;
+                widths[first] += deficit;
                 return;
             }
 
             for (int c = start; c < end; c++)
-                widths[c] += deficit * (widths[c] / sum);
+                if (Grows(c))
+                    widths[c] += deficit * (widths[c] / sum);
         }
 
         for (int c = 0; c < colCount; c++)
