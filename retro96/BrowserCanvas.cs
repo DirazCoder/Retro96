@@ -4212,6 +4212,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     offsetY = resolvedFrameRect.Y - segment.Frame.Scroll.Y;
                 }
 
+                // Skip off-screen rows before the DOM walk below. Vertical only:
+                // a marquee can move a match sideways but never up or down.
+                var content = segment.Box.ContentRect;
+                if (content.Bottom + offsetY <= viewportRect.Top ||
+                    content.Top + offsetY >= viewportRect.Bottom)
+                    continue;
+
                 LayoutBox? segmentRoot = segment.Frame?.RootBox ?? _rootBox;
                 float animatedX = 0f;
                 if (segmentRoot != null &&
@@ -13309,6 +13316,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         bool changed = _findText.Length != 0 || _findMatches.Count != 0 || _findIndex != -1;
         _findText = string.Empty;
+        // Find may have scrolled a form control, which the cached tiles include.
+        bool scrolledControls = _findMatches.Any(m =>
+            m.SourceElement != null && IsSearchableControlElement(m.SourceElement));
         _findMatches.Clear();
         ClearFindAdvanceCache();
         _findIndex = -1;
@@ -13318,7 +13328,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _findFieldViewportUserOverrides.Clear();
         if (_focusedInput?.TagName == "input")
             _fieldScrollX = 0f;
-        InvalidateDisplayLists();
+        if (scrolledControls)
+            InvalidateDisplayLists();
         if (changed) RaiseFindChanged();
         Invalidate();
     }

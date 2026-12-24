@@ -800,6 +800,22 @@ public partial class Form1 : Form
 
     public async void NavigateTo(string rawUrl) => await NavigateAsync(rawUrl);
 
+    /// <summary>Supersedes whatever is still loading: its token is cancelled
+    /// and its generation goes stale.</summary>
+    private long BeginNavigation()
+    {
+        _loadCts?.Cancel();
+        _loadCts = new CancellationTokenSource();
+
+        // The superseded load skips its own cleanup, and about: or file:
+        // targets never touch these.
+        Cursor = Cursors.Default;
+        _btnStop.Enabled = false;
+        _isLoading = false;
+        _throbberBox.Invalidate();
+        return ++_navGeneration;
+    }
+
     public async Task NavigateAsync(string rawUrl, string? postData = null,
                                      bool replaceHistory = false)
     {
@@ -846,7 +862,8 @@ public partial class Form1 : Form
             _imageCache.HostOpenedLocalPage = false;
         }
 
-        long myGeneration = ++_navGeneration;
+        long myGeneration = BeginNavigation();
+        var ct = _loadCts!.Token;
         _canvas.ClearForNavigation();
         _midiPlayer.Stop();
         _midiUiSuppressed = false;
@@ -868,7 +885,8 @@ public partial class Form1 : Form
 
             if (_pluginManager != null)
             {
-                var decision = await _pluginManager.BeforeNavigateAsync(rawUrl, CancellationToken.None).ConfigureAwait(true);
+                var decision = await _pluginManager.BeforeNavigateAsync(rawUrl, ct).ConfigureAwait(true);
+                if (myGeneration != _navGeneration) return;
                 if (decision.Action == PluginBeforeNavigateAction.Cancel)
                 {
                     _statusLabel.Text = "Navigation cancelled by a plugin.";
@@ -891,7 +909,8 @@ public partial class Form1 : Form
 
             if (_pluginManager != null && !url.IsHttp && url.Scheme is not ("about" or "file" or "mailto" or "retro96" or "data" or "javascript"))
             {
-                var protocolResponse = await _pluginManager.HandleProtocolAsync(url.Scheme, rawUrl, postData == null ? "GET" : "POST", CancellationToken.None).ConfigureAwait(true);
+                var protocolResponse = await _pluginManager.HandleProtocolAsync(url.Scheme, rawUrl, postData == null ? "GET" : "POST", ct).ConfigureAwait(true);
+                if (myGeneration != _navGeneration) return;
                 if (protocolResponse != null)
                 {
                     await RenderPluginProtocolResponseAsync(rawUrl, protocolResponse, replaceHistory, myGeneration).ConfigureAwait(true);
@@ -1019,9 +1038,6 @@ public partial class Form1 : Form
             _metaRefreshTimer?.Dispose();
             _metaRefreshTimer = null;
 
-            _loadCts?.Cancel();
-            _loadCts = new CancellationTokenSource();
-            var ct = _loadCts.Token;
             _referrerUrl = BrowserRuntime.ReferrerEnabled ? _currentPageUrl : null;
             _httpClient.ReferrerOverride = BrowserRuntime.ReferrerEnabled ? _referrerUrl : null;
 
@@ -1030,6 +1046,7 @@ public partial class Form1 : Form
                 HttpResult result = postData != null
                     ? await _httpClient.PostAsync(url, postData, _cookieStore, ct)
                     : await _httpClient.GetAsync(url, _cookieStore, ct);
+                if (myGeneration != _navGeneration) return;
 
                 if (result is HttpSuccess unauthorized && unauthorized.StatusCode == 401)
                 {
@@ -1115,6 +1132,12 @@ public partial class Form1 : Form
                     _throbberBox.Invalidate();
                 });
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Stop pressed, or superseded, while a plugin was still deciding.
+            if (myGeneration == _navGeneration)
+                _statusLabel.Text = "Cancelled";
         }
         catch (UnsafeUrlException)
         {
@@ -3380,7 +3403,7 @@ public partial class Form1 : Form
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
 
-        long myGeneration = ++_navGeneration;
+        long myGeneration = BeginNavigation();
         _hostOpenedLocalDocument = true;
         _imageCache.HostOpenedLocalPage = true;
         DebugLog.Write($"OpenHtmlFile gen={myGeneration} file='{dialog.FileName}'");
