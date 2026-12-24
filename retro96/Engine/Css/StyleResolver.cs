@@ -1201,7 +1201,6 @@ public static class StyleResolver
             // Tables
             case "table":
                 style.Display = DisplayValue.Table;
-                style.MarginTop = style.MarginBottom = 4f;
                 break;
             case "tbody":
             case "thead":

@@ -1049,8 +1049,7 @@ public static class LayoutEngine
                 s.MarginTop = 8; s.MarginBottom = 8; break;
 
             case "table":
-                s.Display = DisplayValue.Table;
-                s.MarginTop = 4; s.MarginBottom = 4; break;
+                s.Display = DisplayValue.Table; break;
             case "tbody":
             case "thead":
             case "tfoot":
