@@ -93,28 +93,25 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private TopScrollbarAxis? _topScrollbarDragAxis;
     private float _topScrollbarGrabOffset;
 
-    // Display lists retain vector commands for invalidation and fallback; a
-    // bounded GPU raster is reused across frames and scroll transforms.
-    private sealed class RasterizedDisplayList : IDisposable
+    // Display lists retain vector commands for invalidation and fallback; GPU
+    // tiles rasterized from them are reused across frames and scroll transforms.
+    private const int TileSize = 512;
+    // Tiles kept beyond the visible ones, so that scrolling back is free.
+    private const int TileMargin = 2;
+
+    private sealed class RasterizedDisplayList(float zoom) : IDisposable
     {
-        public RasterizedDisplayList(SKImage image, float width, float height, float zoom)
+        public float Zoom { get; } = zoom;
+        public Dictionary<(int Column, int Row), SKImage> Tiles { get; } = new();
+
+        public void Dispose()
         {
-            Image = image;
-            Width = width;
-            Height = height;
-            Zoom = zoom;
+            foreach (var tile in Tiles.Values)
+                tile.Dispose();
+            Tiles.Clear();
         }
-
-        public SKImage Image { get; }
-        public float Width { get; }
-        public float Height { get; }
-        public float Zoom { get; }
-
-        public void Dispose() => Image.Dispose();
     }
 
-    private const int MaxRasterizedDisplayListDimension = 8192;
-    private const long MaxRasterizedDisplayListPixels = 16_777_216;
     private SKPicture? _rootDisplayList;
     private RasterizedDisplayList? _rootRasterizedDisplayList;
     private SizeF _rootDisplayListSize;
@@ -2549,7 +2546,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return recorder.EndRecording();
     }
 
-    /// <summary>For pages too big to cache at this zoom: rasterize only the
+    /// <summary>For when tiles can't be allocated: rasterize only the
     /// visible area offscreen, never straight to the GL framebuffer.</summary>
     private static void DrawPictureViaViewport(
         SKCanvas canvas, SKPicture picture, GRContext? gpuContext)
@@ -2597,44 +2594,58 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (rasterized == null || rasterized.Zoom != zoom)
         {
             rasterized?.Dispose();
-            rasterized = null;
+            rasterized = new RasterizedDisplayList(zoom);
+        }
+        if (!canvas.GetLocalClipBounds(out var visible))
+            return true;
 
-            double scaledWidth = Math.Ceiling(width * zoom);
-            double scaledHeight = Math.Ceiling(height * zoom);
-            if (scaledWidth < 1 || scaledHeight < 1 ||
-                scaledWidth > MaxRasterizedDisplayListDimension ||
-                scaledHeight > MaxRasterizedDisplayListDimension ||
-                scaledWidth * scaledHeight > MaxRasterizedDisplayListPixels)
-                return false;
+        int pixelWidth = (int)Math.Ceiling(width * zoom);
+        int pixelHeight = (int)Math.Ceiling(height * zoom);
+        int firstColumn = Math.Max(0, (int)(visible.Left * zoom) / TileSize);
+        int firstRow = Math.Max(0, (int)(visible.Top * zoom) / TileSize);
+        int lastColumn = (Math.Min(pixelWidth, (int)Math.Ceiling(visible.Right * zoom)) - 1) / TileSize;
+        int lastRow = (Math.Min(pixelHeight, (int)Math.Ceiling(visible.Bottom * zoom)) - 1) / TileSize;
 
-            int pixelWidth = (int)scaledWidth;
-            int pixelHeight = (int)scaledHeight;
-            var info = new SKImageInfo(pixelWidth, pixelHeight,
-                SKColorType.Bgra8888, SKAlphaType.Premul);
-            var surface = SKSurface.Create(gpuContext, true, info, 0);
-            if (surface == null)
-                return false;
-
-            using (surface)
-            {
-                var rasterCanvas = surface.Canvas;
-                rasterCanvas.Clear(SKColors.White);
-                rasterCanvas.Scale(pixelWidth / width, pixelHeight / height);
-                rasterCanvas.DrawPicture(picture);
-                rasterCanvas.Flush();
-                var image = surface.Snapshot();
-                if (image == null)
-                    return false;
-                rasterized = new RasterizedDisplayList(image, width, height, zoom);
-            }
+        foreach (var key in rasterized.Tiles.Keys.Where(k =>
+                     k.Column < firstColumn - TileMargin || k.Column > lastColumn + TileMargin ||
+                     k.Row < firstRow - TileMargin || k.Row > lastRow + TileMargin).ToList())
+        {
+            rasterized.Tiles.Remove(key, out var stale);
+            stale!.Dispose();
         }
 
-        // The cached image is already rasterized at this zoom. Linear sampling
-        // during fractional scroll blends adjacent high-contrast edges and can
-        // leave hairline fringes around legacy table-cell backgrounds.
-        canvas.DrawImage(rasterized.Image,
-            SKRect.Create(0f, 0f, rasterized.Width, rasterized.Height),
-            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+        for (int row = firstRow; row <= lastRow; row++)
+        for (int column = firstColumn; column <= lastColumn; column++)
+        {
+            int left = column * TileSize;
+            int top = row * TileSize;
+            if (!rasterized.Tiles.TryGetValue((column, row), out var tile))
+            {
+                var info = new SKImageInfo(
+                    Math.Min(TileSize, pixelWidth - left), Math.Min(TileSize, pixelHeight - top),
+                    SKColorType.Bgra8888, SKAlphaType.Premul);
+                using var surface = SKSurface.Create(gpuContext, true, info, 0);
+                if (surface == null)
+                    return false;
+
+                var tileCanvas = surface.Canvas;
+                tileCanvas.Clear(SKColors.White);
+                tileCanvas.Translate(-left, -top);
+                tileCanvas.Scale(zoom, zoom);
+                tileCanvas.DrawPicture(picture);
+                tileCanvas.Flush();
+                tile = surface.Snapshot();
+                if (tile == null)
+                    return false;
+                rasterized.Tiles[(column, row)] = tile;
+            }
+
+            // Nearest, not linear: blending during fractional scroll leaves
+            // hairline fringes around legacy table-cell backgrounds.
+            canvas.DrawImage(tile,
+                SKRect.Create(left / zoom, top / zoom, tile.Width / zoom, tile.Height / zoom),
+                new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+        }
         return true;
     }
 
