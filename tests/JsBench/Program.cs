@@ -1,0 +1,431 @@
+// JsBench — Release-mode performance harness for the Retro96 JavaScript
+// engine. Measures engine execution time and managed allocations for the
+// era's dominant script shapes:
+//
+//   arithmetic  integer-ish loops (|0 masks, adds, compares)
+//   calls       small function call throughput
+//   recursion   fib() tree recursion (call-depth pressure)
+//   closures    two live closures per loop iteration
+//   properties  object property get/set round-trips
+//   globals     bare global variable read/write
+//   arrays      indexed array reads + writes
+//   strings     bounded string building (s += 'x'; substring)
+//   dom         DOM-0 wrapper property get/set over document.images/links
+//
+// Every script returns a checksum; the harness carries an independent C#
+// twin of each loop and refuses to report numbers unless the engine result
+// matches the twin. Timing covers interpreter.ExecuteString only (parse is
+// outside the timer); each timed run gets a fresh scope/interpreter.
+//
+//   JsBench                          run all, current tier
+//   JsBench --tier bytecode          select tier (interpreter|bytecode|jit)
+//   JsBench --filter strings         substring filter
+//   JsBench --runs 7 --warmup 2       sample counts
+//   JsBench --json out.json          machine-readable results
+using System.Diagnostics;
+using System.Text.Json;
+using Retro96;
+using Retro96.Engine;
+using Retro96.Engine.Dom;
+using Retro96.Engine.Html;
+using Retro96.Engine.Js;
+using Retro96.Engine.Network;
+
+namespace JsBench;
+
+public static class Program
+{
+    public static int Main(string[] args)
+    {
+        string? filter = null;
+        string? jsonPath = null;
+        int runs = 5, warmup = 1;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--tier" when i + 1 < args.Length:
+                    if (!Enum.TryParse(args[++i], ignoreCase: true, out JsExecutionTier tier))
+                    { Console.Error.WriteLine($"unknown tier: {args[i]}"); return 2; }
+                    JsEngineOptions.ExecutionTier = tier;
+                    break;
+                case "--filter" when i + 1 < args.Length: filter = args[++i]; break;
+                case "--runs" when i + 1 < args.Length: runs = int.Parse(args[++i]); break;
+                case "--warmup" when i + 1 < args.Length: warmup = int.Parse(args[++i]); break;
+                case "--json" when i + 1 < args.Length: jsonPath = args[++i]; break;
+                default:
+                    Console.Error.WriteLine($"unknown argument: {args[i]}");
+                    Console.Error.WriteLine("usage: JsBench [--tier interpreter|bytecode|jit] [--filter s] [--runs n] [--warmup n] [--json path]");
+                    return 2;
+            }
+        }
+
+        Console.WriteLine($"JsBench — tier={JsEngineOptions.ExecutionTier} jit-threshold={JsEngineOptions.JitHotThreshold} " +
+                          $"runs={runs} warmup={warmup}");
+        Console.WriteLine();
+
+        var results = new List<(string Name, double MedianMs, double MinMs, double MaxMs, double AllocMb)>();
+        var benches = new List<Benchmark>
+        {
+            Benchmarks.Arithmetic(), Benchmarks.Calls(), Benchmarks.Recursion(), Benchmarks.Closures(),
+            Benchmarks.Properties(), Benchmarks.Globals(), Benchmarks.Arrays(), Benchmarks.Strings(),
+            Benchmarks.Dom(),
+        };
+
+        foreach (var bench in benches)
+        {
+            if (filter != null && !bench.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            var (ok, median, min, max, allocMb) = RunBenchmark(bench, runs, warmup);
+            if (!ok)
+            {
+                Console.WriteLine($"{bench.Name,-12} CHECKSUM MISMATCH — numbers not reported");
+                return 1;
+            }
+            results.Add((bench.Name, median, min, max, allocMb));
+            Console.WriteLine($"{bench.Name,-12} {median,9:F2} ms  (min {min,8:F2}  max {max,8:F2})  {allocMb,9:F2} MB");
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("All checksums verified against independent C# twins.");
+
+        if (jsonPath != null)
+        {
+            var payload = results.Select(r => new Dictionary<string, object>
+            {
+                ["name"] = r.Name,
+                ["medianMs"] = Math.Round(r.MedianMs, 3),
+                ["minMs"] = Math.Round(r.MinMs, 3),
+                ["maxMs"] = Math.Round(r.MaxMs, 3),
+                ["allocMb"] = Math.Round(r.AllocMb, 3),
+                ["tier"] = JsEngineOptions.ExecutionTier.ToString(),
+            });
+            File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+            Console.WriteLine($"json: {jsonPath}");
+        }
+        return 0;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+
+    private static (bool Ok, double Median, double Min, double Max, double AllocMb)
+        RunBenchmark(Benchmark bench, int runs, int warmup)
+    {
+        var setup = bench.MakeSetup;
+
+        for (int w = 0; w < warmup; w++)
+        {
+            using var warm = setup();
+            double got = warm.Interpreter.ExecuteString(bench.Script).ToNumber();
+            if (!bench.Verify(got)) return (false, 0, 0, 0, 0);
+        }
+
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GC.WaitForPendingFinalizers();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+
+        var samples = new List<double>();
+        for (int r = 0; r < runs; r++)
+        {
+            using var run = setup();
+            var sw = Stopwatch.StartNew();
+            double got = run.Interpreter.ExecuteString(bench.Script).ToNumber();
+            sw.Stop();
+            if (!bench.Verify(got)) return (false, 0, 0, 0, 0);
+            samples.Add(sw.Elapsed.TotalMilliseconds);
+        }
+
+        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocStart;
+        double allocMb = allocDelta / (1024.0 * 1024.0) / runs;
+        samples.Sort();
+        double median = samples.Count % 2 == 1
+            ? samples[samples.Count / 2]
+            : (samples[samples.Count / 2 - 1] + samples[samples.Count / 2]) / 2;
+        return (true, median, samples[0], samples[^1], allocMb);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+
+    private sealed class BenchInstance : IDisposable
+    {
+        public JsScope Scope = null!;
+        public JsInterpreter Interpreter = null!;
+
+        public void Dispose()
+        {
+            // Drop engine references deterministically between runs so the
+            // allocation meter never charges one benchmark's garbage to
+            // another. The DOM setup shares nothing with the pure setup.
+            Scope = null!;
+            Interpreter = null!;
+        }
+    }
+
+    private sealed class Benchmark
+    {
+        public string Name = "";
+        public string Script = "";
+        public Func<double, bool> Verify = _ => false;
+        public Func<BenchInstance> MakeSetup = () => throw new InvalidOperationException();
+    }
+
+    private static Benchmark Pure(string name, string script, double expected) => new()
+    {
+        Name = name,
+        Script = script,
+        Verify = got => Math.Abs(got - expected) < 1e-6 && !double.IsNaN(got),
+        MakeSetup = () =>
+        {
+            var scope = new JsScope();
+            JsRuntime.PopulateGlobalScope(scope);
+            var instance = new BenchInstance
+            {
+                Scope = scope,
+                Interpreter = new JsInterpreter(scope, null, _ => { }, _ => { },
+                    timeLimitMs: 300_000, heapLimitBytes: 1_000_000_000, maxCallDepth: 2000),
+            };
+            instance.Interpreter.RegisterRuntimeBuiltins();
+            return instance;
+        },
+    };
+
+    private static string IntToJs(int n) => n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private static class Benchmarks
+    {
+        // ── arithmetic: |0 loops ──────────────────────────────────────────
+        public const int ArithN = 200_000;
+
+        public static Benchmark Arithmetic()
+        {
+            int n = ArithN;
+            double s = 0;
+            for (int i = 0; i < n; i++)
+            {
+                s = Math.Truncate(s + i * 3.0 - 1.0);
+                if (s > 1_000_000) s -= 1_000_000;
+            }
+            return Pure("arithmetic", $@"
+var s = 0;
+for (var i = 0; i < {IntToJs(n)}; i++) {{
+  s = (s + i * 3 - 1) | 0;
+  if (s > 1000000) s = s - 1000000;
+}}
+s;", s);
+        }
+
+        // ── calls: small function throughput ────────────────────────────
+        public const int CallsN = 200_000;
+
+        public static Benchmark Calls()
+        {
+            int n = CallsN;
+            double t = 0;
+            for (int i = 0; i < n; i++) t = t + i + 1;
+            return Pure("calls", $@"
+function add3(a, b, c) {{ return a + b + c; }}
+var t = 0;
+for (var i = 0; i < {IntToJs(n)}; i++) t = add3(t, i, 1);
+t;", t);
+        }
+
+        // ── recursion: fib tree ──────────────────────────────────────────
+        public static Benchmark Recursion()
+        {
+            const int fibN = 19, reps = 8;
+            double fib(int k) => k < 2 ? k : fib(k - 1) + fib(k - 2);
+            double expected = fib(fibN) * reps;
+            return Pure("recursion", $@"
+function fib(n) {{ return n < 2 ? n : fib(n - 1) + fib(n - 2); }}
+var r = 0;
+for (var k = 0; k < {IntToJs(reps)}; k++) r += fib({IntToJs(fibN)});
+r;", expected);
+        }
+
+        // ── closures: two live closures per iteration ────────────────────
+        public const int ClosureN = 150_000;
+
+        public static Benchmark Closures()
+        {
+            int n = ClosureN;
+            double s = 0;
+            for (int i = 0; i < n; i++) s += (2.0 * (i + 1)) + (500_000 - (i + 1));
+            return Pure("closures", $@"
+function mk(start) {{
+  var x = start;
+  return function(d) {{ x = x + d; return x; }};
+}}
+var c1 = mk(0), c2 = mk(500000);
+var s = 0;
+for (var i = 0; i < {IntToJs(n)}; i++) s += c1(2) + c2(-1);
+s;", s);
+        }
+
+        // ── properties: object get/set round-trips ──────────────────────
+        public const int PropN = 150_000;
+
+        public static Benchmark Properties()
+        {
+            int n = PropN;
+            double a = 1, b = 2, c = 3, s = 0;
+            for (int i = 0; i < n; i++)
+            {
+                a = b + i; b = a - 1; c = b + a; s += c;
+            }
+            return Pure("properties", $@"
+function Pt() {{ this.a = 1; this.b = 2; this.c = 3; }}
+var o = new Pt();
+var s = 0;
+for (var i = 0; i < {IntToJs(n)}; i++) {{
+  o.a = o.b + i;
+  o.b = o.a - 1;
+  o.c = o.b + o.a;
+  s += o.c;
+}}
+s;", s);
+        }
+
+        // ── globals: bare global read/write ──────────────────────────────
+        public const int GlobalN = 200_000;
+
+        public static Benchmark Globals()
+        {
+            int n = GlobalN;
+            double gv = 1, t = 0;
+            for (int i = 0; i < n; i++) { gv = gv + i; t = t + gv; }
+            return Pure("globals", $@"
+var gv = 1;
+var t = 0;
+for (var i = 0; i < {IntToJs(n)}; i++) {{ gv = gv + i; t = t + gv; }}
+t;", t);
+        }
+
+        // ── arrays: indexed reads + writes ───────────────────────────────
+        // NOTE: sized so the tree-walker finishes in a few seconds; the
+        // per-element cost is dominated by the string-keyed property map
+        // (parse + format of every index), which Phase 3 targets.
+        public const int ArrayN = 20_000;
+
+        public static Benchmark Arrays()
+        {
+            const int size = 256;
+            int n = ArrayN;
+            var arr = new double[size];
+            for (int i = 0; i < size; i++) arr[i] = i;
+            double s = 0;
+            for (int k = 0; k < n; k++)
+                for (int i = 0; i < size; i++)
+                {
+                    s += arr[i];
+                    arr[i] = arr[i] + 1;
+                }
+            return Pure("arrays", $@"
+var n = {IntToJs(size)};
+var arr = new Array(n);
+for (var i = 0; i < n; i++) arr[i] = i;
+var s = 0;
+for (var k = 0; k < {IntToJs(ArrayN)}; k++)
+  for (var i = 0; i < n; i++) {{
+    s += arr[i];
+    arr[i] = arr[i] + 1;
+  }}
+s;", s);
+        }
+
+        // ── strings: bounded building ────────────────────────────────────
+        public const int StringN = 60_000;
+
+        public static Benchmark Strings()
+        {
+            int n = StringN;
+            string s = "";
+            double csum = 0;
+            for (int i = 0; i < n; i++)
+            {
+                s += "x";
+                if (s.Length > 48) s = s.Substring(1);
+                csum += s.Length;
+            }
+            return Pure("strings", $@"
+var s = '';
+var csum = 0;
+for (var i = 0; i < {IntToJs(n)}; i++) {{
+  s += 'x';
+  if (s.length > 48) s = s.substring(1);
+  csum += s.length;
+}}
+csum;", csum);
+        }
+
+        // ── dom: DOM-0 wrapper loops (live bindings) ─────────────────────
+        public const int DomN = 1_500;
+        public const int DomImages = 20;
+        public const int DomLinks = 12;
+
+        public static Benchmark Dom() => new()
+        {
+            Name = "dom",
+            Script = $@"
+var imgs = document.images;
+var links = document.links;
+var s = 0;
+for (var k = 0; k < {IntToJs(DomN)}; k++) {{
+  for (var i = 0; i < imgs.length; i++) {{
+    var w = imgs[i].width;
+    imgs[i].width = w;
+    s += imgs[i].width;
+  }}
+  for (var i = 0; i < links.length; i++) {{
+    s += links[i].href.length;
+  }}
+  document.title = 'tick' + (k % 10);
+}}
+s;",
+            Verify = got => Math.Abs(got - ExpectedDom()) < 1e-6 && !double.IsNaN(got),
+            MakeSetup = MakeDomSetup,
+        };
+
+        private static double _domExpected = double.NaN;
+        private static double ExpectedDom()
+        {
+            if (!double.IsNaN(_domExpected)) return _domExpected;
+            double widthSum = 0;
+            for (int i = 0; i < DomImages; i++) widthSum += 32 + (i % 8);
+            double hrefSum = 0;
+            for (int i = 0; i < DomLinks; i++) hrefSum += DomHref(i).Length;
+            _domExpected = DomN * (widthSum + hrefSum);
+            return _domExpected;
+        }
+
+        private static string DomHref(int i) => $"http://bench.test/page{i}/index.html";
+
+        private static BenchInstance MakeDomSetup()
+        {
+            var html = new System.Text.StringBuilder();
+            html.Append("<html><head><title>bench</title></head><body>");
+            for (int i = 0; i < DomImages; i++)
+                html.Append($"<img src=\"http://bench.test/img{i}.gif\" width=\"{32 + (i % 8)}\" height=\"8\" name=\"im{i}\">");
+            for (int i = 0; i < DomLinks; i++)
+                html.Append($"<a href=\"{DomHref(i)}\">link {i}</a> ");
+            html.Append("<form name=\"f\"><input type=\"text\" name=\"q\" value=\"\"></form>");
+            html.Append("</body></html>");
+
+            var scope = new JsScope();
+            JsRuntime.PopulateGlobalScope(scope);
+            var canvas = new BrowserCanvas();
+            var interpreter = new JsInterpreter(scope, null, _ => { }, _ => { },
+                timeLimitMs: 300_000, heapLimitBytes: 1_000_000_000, maxCallDepth: 2000);
+            interpreter.RegisterRuntimeBuiltins();
+            var state = new DocumentBindingsState { Interpreter = interpreter, Canvas = canvas };
+            interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, state);
+
+            var document = HtmlParser.Parse(html.ToString(),
+                ParsedUrl.Parse("http://bench.test/"), new CookieStore());
+            state.Document = document;
+            DomBindings.RegisterAll(scope, document, new NavigationHistory(), canvas, state);
+            interpreter.RegisterRuntimeBuiltins();
+
+            return new BenchInstance { Scope = scope, Interpreter = interpreter };
+        }
+    }
+}
