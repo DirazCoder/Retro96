@@ -7972,6 +7972,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
 
+        bool scriptOwnsDrag = DispatchMouseButtonEvent("onmousedown", e.Location);
+        if (!ReferenceEquals(currentDocument, _document) || _rootBox == null)
+            return;
+
         if (e.Button == MouseButtons.Left &&
             TryGetTextareaHorizontalScrollbarPoint(x, y, out var horizontalTextarea,
                 out var horizontalScrollbarBox, out var horizontalScrollbarFrame,
@@ -8280,7 +8284,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _pendingSelectionAnchor = frameTextAnchor;
                 _pendingSelectionAnchorOffset = frameTextOffset;
                 _pendingSelectionFrame = frameView;
-                _selecting = true;
+                _selecting = !scriptOwnsDrag;
                 Capture = true;
                 Invalidate();
                 return;
@@ -8423,7 +8427,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _pendingSelectionAnchor = anchor;
         _pendingSelectionAnchorOffset = anchorOffset;
         _pendingSelectionFrame = null;
-        _selecting = anchor != null;
+        _selecting = anchor != null && !scriptOwnsDrag;
         if (_selecting) Capture = true;
         Invalidate();
     }
@@ -9180,6 +9184,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             Capture = false;
             return;
         }
+
+        if (e.Button == MouseButtons.Left)
+            DispatchMouseButtonEvent("onmouseup", e.Location);
 
         if (_pressedJavaAppletElement != null)
         {
@@ -10657,6 +10664,35 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             mouseEvent.Set("pageY", JsValue.From(clientY + (int)Math.Round(scroll.Y)));
         }
         return mouseEvent;
+    }
+
+    // Fires at whatever the pointer is over. Returns true when the page has
+    // claimed the drag, because an active text selection swallows mouse moves.
+    private bool DispatchMouseButtonEvent(string name, System.Drawing.Point client)
+    {
+        var frame = _lastHoveredFrame;
+        var interpreter = frame?.Interpreter ?? _jsInterpreter;
+        var target = _lastHoveredElement ?? (frame?.Document ?? _document)?
+            .ElementDescendants().FirstOrDefault(element => element.TagName == "body");
+        if (interpreter == null || target == null)
+            return false;
+
+        float logicalX = client.X / EffectiveZoom;
+        float logicalY = client.Y / EffectiveZoom;
+        int clientX = (int)Math.Round(logicalX);
+        int clientY = (int)Math.Round(logicalY);
+        if (frame != null)
+            TryGetFrameRelativeClientPoint(frame, logicalX, logicalY, out clientX, out clientY);
+
+        var result = interpreter.FireEvent(target, name,
+            CreatePagedMouseEvent(interpreter, name, clientX, clientY, 1, frame));
+        if (result.Type == JsType.Boolean && !result.GetBool())
+            return true;
+
+        for (var node = target; node != null && node.TagName != "body"; node = node.Parent as DomElement)
+            if (node.HasAttr("onmousedown"))
+                return true;
+        return false;
     }
 
     private void DispatchLeftClick(System.Drawing.Point clientPoint)

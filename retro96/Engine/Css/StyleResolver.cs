@@ -1446,7 +1446,7 @@ public static class StyleResolver
                     // Colours live on the document (Renderer + link colours) and
                     // on the body style, where children INHERIT the text colour.
                     var bg = ParseHtmlColor(elem.GetAttr("bgcolor"));
-                    if (bg is { } b) style.BackgroundColor = b;
+                    if (bg is { } b && !style.OwnBackground) style.BackgroundColor = b;
                     var txt = ParseHtmlColor(elem.GetAttr("text"));
                     if (txt is { } t) style.Color = t;
                     if (elem.HasAttr("background"))
@@ -1522,7 +1522,8 @@ public static class StyleResolver
                     ApplyAlignAttr(elem, style);
                     ApplyVAlignAttr(elem, style);
                     var bg = ParseHtmlColor(elem.GetAttr("bgcolor"));
-                    if (bg is { } c) style.BackgroundColor = c;
+                    if (style.OwnBackground) { }
+                    else if (bg is { } c) style.BackgroundColor = c;
                     else if (style.BackgroundColor == Color.Transparent)
                     {
                         // Netscape cell > row > table precedence.  A row
@@ -1545,7 +1546,7 @@ public static class StyleResolver
             case "table":
                 {
                     var bg = ParseHtmlColor(elem.GetAttr("bgcolor"));
-                    if (bg is { } c) style.BackgroundColor = c;
+                    if (bg is { } c && !style.OwnBackground) style.BackgroundColor = c;
                     ApplyBorderColorAttr(elem, style);
                     break;
                 }

@@ -797,7 +797,7 @@ public class Renderer : IDisposable
 
     private static Color ResolveElementBackgroundColor(DomElement element)
     {
-        string? colorAttribute = element.GetAttr("bgcolor");
+        string? colorAttribute = element.Style?.OwnBackground == true ? null : element.GetAttr("bgcolor");
         if (!string.IsNullOrEmpty(colorAttribute))
         {
             Color parsed = ParseHtmlColor(colorAttribute);
@@ -1635,7 +1635,7 @@ public class Renderer : IDisposable
         var rect = box.ContentRect;
         if (rect.Width <= 0f || rect.Height <= 0f) return;
 
-        string? bg = elem.GetAttr("bgcolor");
+        string? bg = elem.Style?.OwnBackground == true ? null : elem.GetAttr("bgcolor");
         if (!string.IsNullOrEmpty(bg))
         {
             Color c = ParseHtmlColor(bg);
@@ -1821,9 +1821,9 @@ public class Renderer : IDisposable
             return;
         if (rect.Width <= 0 || rect.Height <= 0) return;
 
-        // Solid colour — bgcolor attribute beats CSS
+        // Solid colour — CSS beats the bgcolor attribute
         Color bg = style.BackgroundColor;
-        string? bgAttr = box.Element.GetAttr("bgcolor");
+        string? bgAttr = style.OwnBackground ? null : box.Element.GetAttr("bgcolor");
         if (!string.IsNullOrEmpty(bgAttr))
         {
             Color parsed = ParseHtmlColor(bgAttr);
@@ -4001,7 +4001,7 @@ public class Renderer : IDisposable
         {
             if (node is not DomElement elem) continue;
 
-            string? attr = elem.GetAttr("bgcolor");
+            string? attr = elem.Style?.OwnBackground == true ? null : elem.GetAttr("bgcolor");
             if (!string.IsNullOrWhiteSpace(attr))
             {
                 Color parsed = ParseHtmlColor(attr);
