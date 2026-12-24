@@ -9060,7 +9060,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 ? (int)Math.Round(frameHit.ViewY)
                 : (int)Math.Round(e.Y / EffectiveZoom);
             moveInterpreter.FireEvent(moveTarget, "onmousemove",
-                moveInterpreter.CreateMouseEvent("onmousemove", clientX, clientY, 0));
+                CreatePagedMouseEvent(moveInterpreter, "onmousemove", clientX, clientY, 0, hoverFrame));
         }
 
         var hoverAnchor = element != null && element.TagName == "a"
@@ -9084,11 +9084,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 var oldFrame = _lastHoveredFrame;
                 var oldJs = oldFrame?.Interpreter ?? _jsInterpreter;
-                int oldClientX = e.X, oldClientY = e.Y;
+                int oldClientX = (int)Math.Round(e.X / EffectiveZoom);
+                int oldClientY = (int)Math.Round(e.Y / EffectiveZoom);
                 if (oldFrame != null)
-                    TryGetFrameRelativeClientPoint(oldFrame, mx, my, out oldClientX, out oldClientY);
+                    TryGetFrameRelativeClientPoint(oldFrame, e.X / EffectiveZoom, e.Y / EffectiveZoom,
+                        out oldClientX, out oldClientY);
                 oldJs?.FireEvent(_lastHoveredElement, "onmouseout",
-                    oldJs.CreateMouseEvent("onmouseout", oldClientX, oldClientY, 0));
+                    CreatePagedMouseEvent(oldJs, "onmouseout", oldClientX, oldClientY, 0, oldFrame));
                 bool hoverRelayout = !skipHoverRelayout &&
                     !IsZoomInteractionStabilizing &&
                     _selAnchor == null && _selFocus == null && !_selectAllPage;
@@ -9102,14 +9104,15 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (element != null)
             {
                 var hoverJs = hoverFrame?.Interpreter ?? _jsInterpreter;
-                int hoverClientX = e.X, hoverClientY = e.Y;
+                int hoverClientX = (int)Math.Round(e.X / EffectiveZoom);
+                int hoverClientY = (int)Math.Round(e.Y / EffectiveZoom);
                 if (hoverFrame != null)
                 {
                     hoverClientX = (int)Math.Round(frameHit.ViewX);
                     hoverClientY = (int)Math.Round(frameHit.ViewY);
                 }
                 hoverJs?.FireEvent(element, "onmouseover",
-                    hoverJs.CreateMouseEvent("onmouseover", hoverClientX, hoverClientY, 0));
+                    CreatePagedMouseEvent(hoverJs, "onmouseover", hoverClientX, hoverClientY, 0, hoverFrame));
                 var status = hoverJs?.WindowObject?.Get("status");
                 if (status is { Type: JsType.String } && status.GetString().Length > 0)
                     SetStatus(status.GetString());
@@ -10641,6 +10644,21 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         menu.Show(this, clientPoint);
     }
 
+    // pageX/pageY are Netscape's document coordinates, so they include scroll.
+    // Left unset for IE, whose scripts add body.scrollLeft/Top themselves.
+    private JsObject CreatePagedMouseEvent(JsInterpreter interpreter, string name,
+        int clientX, int clientY, int button, FrameView? frame)
+    {
+        var mouseEvent = interpreter.CreateMouseEvent(name, clientX, clientY, button);
+        if (BrowserRuntime.SupportsNetscapeLegacy)
+        {
+            var scroll = frame?.Scroll ?? new PointF(PaintScrollX, PaintScrollY);
+            mouseEvent.Set("pageX", JsValue.From(clientX + (int)Math.Round(scroll.X)));
+            mouseEvent.Set("pageY", JsValue.From(clientY + (int)Math.Round(scroll.Y)));
+        }
+        return mouseEvent;
+    }
+
     private void DispatchLeftClick(System.Drawing.Point clientPoint)
     {
         if (_rootBox == null || _document == null) return;
@@ -10656,8 +10674,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // viewport coordinates produced by frame hit-testing; LocalX/LocalY
             // include the frame document's scroll offset and therefore must NOT be
             // used for the event's client coordinates.
-            var frameEvent = frameJs?.CreateMouseEvent("onclick",
-                (int)Math.Round(hit.ViewX), (int)Math.Round(hit.ViewY), 1);
+            var frameEvent = frameJs == null ? null : CreatePagedMouseEvent(frameJs, "onclick",
+                (int)Math.Round(hit.ViewX), (int)Math.Round(hit.ViewY), 1, hit.View);
             HandleClickInView(hit.View, hit.Box, hit.LocalX, hit.LocalY, frameEvent);
             return;
         }
@@ -10665,7 +10683,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var element = HitTestElement(_rootBox, x, y);
         if (element != null)
         {
-            var mouseEvent = _jsInterpreter?.CreateMouseEvent("onclick", clientPoint.X, clientPoint.Y, 1);
+            var mouseEvent = _jsInterpreter == null ? null : CreatePagedMouseEvent(_jsInterpreter, "onclick",
+                (int)Math.Round(clientPoint.X / EffectiveZoom),
+                (int)Math.Round(clientPoint.Y / EffectiveZoom), 1, frame: null);
             HandleElementClick(element, _document, _jsInterpreter, x, y,
                 isFrame: false, mouseEvent: mouseEvent);
         }
