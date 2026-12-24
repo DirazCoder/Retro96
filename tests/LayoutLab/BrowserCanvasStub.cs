@@ -46,6 +46,8 @@ public class BrowserCanvas
     public object EndInvoke(IAsyncResult result) => null!;
     public Size GetViewportSize() => new(800, 600);
     public Size GetLayoutViewportSize() => new(800, 600);
+    public bool TryMoveWithoutReflow(Retro96.Engine.Dom.DomElement element,
+        Retro96.Engine.Layout.LayoutBox box, float dx, float dy) => false;
     public void SubmitForm(DomElement? form, object? clickCoords, bool dispatchSubmitEvent = true) { }
     public void UpdateDocumentTitle(string title) { }
     public void RequestRerender() { Log.Rerenders++; }

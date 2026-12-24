@@ -187,8 +187,8 @@ public sealed class DocumentBindingsState
         return true;
     }
 
-    /// <summary>Moves an already-placed absolute box without a reflow. Only
-    /// inside a clipping ancestor, so the document extent can't change.</summary>
+    /// <summary>Moves an already-placed absolute box without a reflow, when the
+    /// move can't change its text wrapping or the document's scroll size.</summary>
     public bool TryMovePositioned(
         DomElement element, string property, float value,
         IReadOnlyDictionary<string, string> currentDeclarations)
@@ -197,7 +197,9 @@ public sealed class DocumentBindingsState
             element.Style is not { Position: PositionValue.Absolute, Right: null, Bottom: null } style ||
             element.LayoutBox is not { IsAbsolutelyPositioned: true } box ||
             // auto width depends on "left" unless the text can't wrap
-            style.Width == null && style.WhiteSpace != WhiteSpaceValue.Nowrap ||
+            style.Width == null && style.WhiteSpace != WhiteSpaceValue.Nowrap &&
+                !element.Children.All(child =>
+                    child is DomText text && !text.Data.Any(char.IsWhiteSpace)) ||
             !InlinePixelDeclarationMatchesStyle(element, property, currentDeclarations))
             return false;
 
@@ -211,16 +213,17 @@ public sealed class DocumentBindingsState
             if (parentStyle.Overflow is OverflowValue.Scroll or OverflowValue.Auto) return false;
             clipped |= parentStyle.Overflow == OverflowValue.Hidden;
         }
-        if (!clipped) return false;
-
         float delta = value - old.Value;
-        if (property == "left") style.Left = value; else style.Top = value;
-        if (delta != 0f)
+        float dx = property == "left" ? delta : 0f;
+        float dy = property == "top" ? delta : 0f;
+        if (delta != 0f && Canvas?.TryMoveWithoutReflow(element, box, dx, dy) != true)
         {
-            Retro96.Engine.Layout.LayoutEngine.OffsetBoxTree(
-                box, property == "left" ? delta : 0f, property == "top" ? delta : 0f);
+            // Inside a clipping box the scroll size is safe even if the canvas declines.
+            if (!clipped) return false;
+            Retro96.Engine.Layout.LayoutEngine.OffsetBoxTree(box, dx, dy);
             Canvas?.RequestRerender();
         }
+        if (property == "left") style.Left = value; else style.Top = value;
         return true;
     }
 
