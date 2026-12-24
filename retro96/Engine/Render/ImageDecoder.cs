@@ -205,7 +205,7 @@ public static class ImageDecoder
                 break;
             frames.Add(new Bitmap(image));
             int dur = codec.FrameInfo[i].Duration;
-            delays.Add(dur > 0 ? dur : 100);
+            delays.Add(NormalizeFrameDelay(dur));
         }
 
         if (frames.Count == 0)
@@ -213,6 +213,18 @@ public static class ImageDecoder
 
         return new DecodedImage(frames, delays, frames.Count > 1);
     }
+
+    /// <summary>
+    /// Era frame-delay normalization shared by every animated format:
+    /// a GIF GCE delay of 0 or 1 centisecond (≤ 20 ms — the christmas-lights
+    /// strobe idiom of the 90s) plays at its literal rate in a naive engine,
+    /// producing "lightning speed" animation. Netscape, IE5 and Chromium all
+    /// clamp those to 100 ms; Firefox historically used 10 ms. We follow the
+    /// dominant browser behaviour (100 ms) so era strobing GIFs animate at
+    /// the speed users remember. Longer delays pass through unchanged.
+    /// </summary>
+    internal static int NormalizeFrameDelay(int durationMs) =>
+        durationMs < 20 ? 100 : durationMs;
 
     private static readonly Regex _widthRegex =
         new(@"#define\s+\w+_width\s+(\d+)", RegexOptions.Compiled);

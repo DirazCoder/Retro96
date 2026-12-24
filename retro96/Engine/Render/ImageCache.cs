@@ -181,10 +181,14 @@ public class ImageCache : IDisposable
         int guard = 0;
         while (guard++ < 1000)
         {
+            // Same era clamp as the decoder: a strobing christmas-lights GIF
+            // with 0/1-cs frame delays must not spin at the paint rate.
+            // Normalizing here (as well as at decode) covers cached entries
+            // produced before the decoder gained the rule.
             int frameDelayMs = state.FrameIndex < decoded.DelaysMs.Count
                 ? decoded.DelaysMs[state.FrameIndex]
                 : 100;
-            if (frameDelayMs <= 0) frameDelayMs = 100;
+            frameDelayMs = ImageDecoder.NormalizeFrameDelay(frameDelayMs);
             double delayMs = frameDelayMs * 100d / BrowserRuntime.AnimatedGifSpeedPercent;
 
             var elapsed = (now - state.FrameStartedAt).TotalMilliseconds;
