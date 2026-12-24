@@ -660,15 +660,25 @@ public class Renderer : IDisposable
                 float.IsFinite(scrollX) ? Math.Max(0f, scrollX) : 0f,
                 float.IsFinite(scrollY) ? Math.Max(0f, scrollY) : 0f);
             using var g = new SkiaRenderContext(canvas, gpuContext);
-            if (fixedBoxes != null)
+            // Layout floors the CSS viewport to whole pixels but painting does
+            // not, so at fractional zoom bottom/right anchored boxes fall short.
+            float slackX = _viewportWidth - rootBox.ViewportWidth;
+            float slackY = _viewportHeight - rootBox.ViewportHeight;
+            if (slackX is not (> 0f and < 1f)) slackX = 0f;
+            if (slackY is not (> 0f and < 1f)) slackY = 0f;
+
+            foreach (var box in fixedBoxes ?? TopLevelFixedBoxes(rootBox))
             {
-                foreach (var box in fixedBoxes)
-                    PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement);
-            }
-            else
-            {
-                foreach (var box in TopLevelFixedBoxes(rootBox))
-                    PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement);
+                var style = box.Element?.Style;
+                bool anchoredRight = (style?.Right ?? style?.RightPercent) != null &&
+                    (style?.Left ?? style?.LeftPercent) == null;
+                bool anchoredBottom = (style?.Bottom ?? style?.BottomPercent) != null &&
+                    (style?.Top ?? style?.TopPercent) == null;
+
+                int boxState = canvas.Save();
+                canvas.Translate(anchoredRight ? slackX : 0f, anchoredBottom ? slackY : 0f);
+                PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement);
+                canvas.RestoreToCount(boxState);
             }
         }
         finally
