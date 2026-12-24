@@ -618,7 +618,15 @@ public static class CssParser
                 if (current == quote)
                     quote = '\0';
             }
-            else if (current is '\'' or '"')
+            // Quotes are only legitimate inside [attr="…"] / :lang("…") —
+            // a quote at TOP LEVEL (as in the selector ".b'") is already a
+            // parse error. Entering quote state there swallowed the rest
+            // of the stylesheet: every rule after the bad one died.
+            // Record it as invalid instead; CssSelector.ParseSelector
+            // drops that one selector and later rules keep working
+            // (era recovery: a bad rule never poisons the sheet).
+            else if (current is ('\'' or '"') &&
+                     (bracketDepth > 0 || parenthesisDepth > 0))
                 quote = current;
             else if (current == '[')
                 bracketDepth++;
@@ -693,21 +701,50 @@ public static class CssParser
         int index = negate || tokens[0].Equals("only", StringComparison.OrdinalIgnoreCase)
             ? 1 : 0;
         bool hasMediaType = index < tokens.Count && !tokens[index].StartsWith('(');
-        string type = hasMediaType ? tokens[index++].ToLowerInvariant() : "all";
+        // Era recovery: a media NAME stops at the first character that
+        // cannot be part of one ("screen%" → "screen", "screen 49327409
+        // invalid" → the junk after "screen" is not a feature either).
+        // HTML 4.01 style/link media attributes were routinely written
+        // as free text ("all or nothing"), and IE5/NS4.7 matched by the
+        // leading valid media name only — a strict token compare made
+        // every such sheet dead. Media FEATURES (the parenthesised part)
+        // still parse strictly; the truncation only repairs the type.
+        string type = hasMediaType ? TruncateMediaName(tokens[index++]) : "all";
         bool applies = type is "all" || type.Equals(mediaType, StringComparison.OrdinalIgnoreCase);
 
         while (applies && index < tokens.Count)
         {
-            if (!tokens[index].Equals("and", StringComparison.OrdinalIgnoreCase) ||
-                ++index >= tokens.Count ||
-                !TryEvaluateMediaFeature(tokens[index++], viewportWidth, viewportHeight))
+            // Era recovery part 2: anything after the media name that is not
+            // a strict "and (feature)" chain ("all or nothing", "screen
+            // 49327409 invalid") is IGNORED — IE5/NS4.7 decided the sheet
+            // on the leading media name alone. Real CSS2 feature expressions
+            // still evaluate strictly.
+            if (tokens[index].Equals("and", StringComparison.OrdinalIgnoreCase) &&
+                index + 1 < tokens.Count)
             {
-                applies = false;
-                break;
+                if (!TryEvaluateMediaFeature(tokens[index + 1], viewportWidth, viewportHeight))
+                {
+                    applies = false;
+                    break;
+                }
+                index += 2;
+                continue;
             }
+            index++;
         }
 
         return negate ? !applies : applies;
+    }
+
+    /// <summary>Longest leading run of media-name characters
+    /// ([a-zA-Z0-9-]), lowercased — "screen%" → "screen".</summary>
+    private static string TruncateMediaName(string raw)
+    {
+        int length = 0;
+        while (length < raw.Length &&
+               (char.IsAsciiLetterOrDigit(raw[length]) || raw[length] == '-'))
+            length++;
+        return raw[..length].ToLowerInvariant();
     }
 
     private static bool TryEvaluateMediaFeature(

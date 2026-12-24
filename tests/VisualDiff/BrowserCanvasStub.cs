@@ -34,6 +34,7 @@ public class BrowserCanvas
     public void OpenNewWindow(string url) { Log.Navigations.Add("[window] " + url); NewWindowRequested?.Invoke(url); }
     public void ScrollTo(int x, int y) { }
     public void ScrollBy(int dx, int dy) { }
+    public void ScrollElementIntoView(Retro96.Engine.Dom.DomElement element, bool alignTop) { }
     public void ClearPageSelection() { }
     public string? GetDomSelectionText() => null;
     public bool IsHandleCreated { get; } = true;
