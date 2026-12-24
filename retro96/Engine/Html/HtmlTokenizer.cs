@@ -230,7 +230,9 @@ public static class HtmlTokenizer
         if (sb.Length > 0)
         {
             string rawText = sb.ToString();
-            if (rawTextTag != null && isRcdata)
+            // Trailing markup text (a tagless innerHTML string) still needs
+            // decoding; only raw-text elements keep their entities.
+            if (rawTextTag == null || isRcdata)
                 rawText = HtmlEntities.Decode(rawText);
             yield return new TextToken(rawText);
         }

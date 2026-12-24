@@ -460,7 +460,14 @@ public static class InlineLayout
                             "reset" => el.GetAttr("value") ?? "Reset",
                             _ => el.GetAttr("value") ?? "Button"
                         };
-                        width = Math.Max(60f, MeasureTextWidth(label, style) + 24f);
+                        float labelWidth = MeasureTextWidth(label, style);
+                        if (HasCssPadding(style))
+                        {
+                            width = labelWidth;
+                            height = font.GetHeight(_measureG);
+                        }
+                        else
+                            width = Math.Max(60f, labelWidth + 24f);
                     }
                     else if (type is "text" or "password")
                     {
@@ -499,9 +506,17 @@ public static class InlineLayout
                         string label = el.GetAttr("value") ?? "Button";
                         contentWidth = MeasureTextWidth(label, style);
                     }
-                    width = Math.Max(60f, contentWidth + 24f);
-                    if (contentHeight > 0f)
-                        height = Math.Max(height, contentHeight + 10f);
+                    if (HasCssPadding(style))
+                    {
+                        width = contentWidth;
+                        height = Math.Max(font.GetHeight(_measureG), contentHeight);
+                    }
+                    else
+                    {
+                        width = Math.Max(60f, contentWidth + 24f);
+                        if (contentHeight > 0f)
+                            height = Math.Max(height, contentHeight + 10f);
+                    }
                     return true;
                 }
 
@@ -540,6 +555,12 @@ public static class InlineLayout
 
         return false;
     }
+
+    // Layout adds CSS padding around the natural size, so the built-in
+    // button spacing must only apply when the page gave none.
+    private static bool HasCssPadding(ComputedStyle style) =>
+        style.PaddingLeft > 0f || style.PaddingRight > 0f ||
+        style.PaddingTop > 0f || style.PaddingBottom > 0f;
 
     private static float MeasureButtonContentWidth(
         DomElement button, ComputedStyle fallbackStyle, out float maxInnerHeight)
