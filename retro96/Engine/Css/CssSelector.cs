@@ -86,7 +86,8 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
                     quote = '\0';
                 continue;
             }
-            if (current is '\'' or '"')
+            if (current is ('\'' or '"') &&
+                (bracketDepth > 0 || parenthesisDepth > 0))
             {
                 quote = current;
                 continue;

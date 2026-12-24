@@ -88,6 +88,30 @@ public static class HtmlTokenizer
                     continue;
                 }
 
+                // STYLE content is CDATA in the HTML 4.01 DTD, and CDATA
+                // ends at the first ETAGO ("</") followed by a name start
+                // character — not only at the matching end tag.  A stray
+                // "</hello>" inside <style> used to be swallowed as literal
+                // text, which took the rest of the sheet with it (the exact
+                // name test never matched, so nothing ever closed the
+                // element).  Close the STYLE at ANY "</" + letter and let
+                // the main loop parse the stray end tag as markup.
+                // SCRIPT/XMP/LISTING/TEXTAREA keep the strict exact-name
+                // rule: their content legitimately embeds "</b>"-like text.
+                if (rawTextTag == "style" &&
+                    html[pos] == '<' && pos + 1 < html.Length && html[pos + 1] == '/' &&
+                    pos + 2 < html.Length && char.IsLetter(html[pos + 2]))
+                {
+                    string rawText = sb.ToString();
+                    if (rawText.Length > 0)
+                        yield return new TextToken(rawText);
+                    sb.Clear();
+                    yield return new EndTag(rawTextTag);
+                    rawTextTag = null;
+                    isRcdata = false;
+                    continue;   // pos stays on '<' — stray end tag parses as markup
+                }
+
                 sb.Append(html[pos]);
                 pos++;
                 continue;

@@ -11641,13 +11641,17 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!s.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
             return false;
 
-        // Keep the URI opaque; only reject control characters that cannot be
-        // part of a valid mailto URI. The host owns the actual launch.
+        // Keep the URI opaque; reject control characters and quotes.  The
+        // mail client's registered handler substitutes the URL into its
+        // command template — a raw quote from a hostile page must never
+        // reach it (ShellExecute argument injection).
         foreach (char c in s)
-            if (c < ' ' || c == '\x7F')
+            if (c < ' ' || c == '\x7F' || c == '"')
                 return false;
+        if (s.Contains('\'') || s.Length > 2000)
+            return false;
 
-        absolute = "mailto:" + s[7..];
+        absolute = "mailto:" + s[7..].Replace(" ", "%20");
         return true;
     }
 
