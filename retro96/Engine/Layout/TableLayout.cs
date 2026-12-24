@@ -510,7 +510,8 @@ public static class TableLayout
             var row = rows[r];
             if (row.RowBox != null)
             {
-                row.RowBox.X = tableBox.X;
+                // Inside the frame, or a row background paints over the table border.
+                row.RowBox.X = tableBox.X + tableFrameLeft;
                 row.RowBox.Y = y;
                 row.RowBox.Width = tableBox.Width;
                 row.RowBox.Height = rowH[r];
