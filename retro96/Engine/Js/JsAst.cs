@@ -58,7 +58,15 @@ public record FunctionExpr(Identifier? Id, IReadOnlyList<Identifier> Params, Blo
 public record ArrayExpr(IReadOnlyList<Expr?> Elements) : Expr;
 public record PropertyExpr(Expr Key, Expr Value) : Node;
 public record ObjectExpr(IReadOnlyList<PropertyExpr> Properties) : Expr;
-public record Identifier(string Name) : Expr;
+public record Identifier(string Name) : Expr
+{
+    /// <summary>Where this name was last found in a local scope.</summary>
+    internal int Slot;
+
+    // The cached slot must not change equality or hashing.
+    public virtual bool Equals(Identifier? other) => other is not null && Name == other.Name;
+    public override int GetHashCode() => Name.GetHashCode();
+}
 public record NumberLiteral(double Value) : Expr;
 public record StringLiteral(string Value) : Expr;
 public record BoolLiteral(bool Value) : Expr;

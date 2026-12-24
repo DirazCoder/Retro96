@@ -16,10 +16,9 @@ namespace Retro96.Engine.Js;
 /// from declared bindings whose value is undefined when evaluating identifiers.
 ///
 /// Storage: most scopes hold a handful of names (params, this, arguments),
-/// so lookups use a linear array scan with reference-equality first (AST
-/// identifier strings are reused per parse, so hot names hit the same
-/// instance) and only spill to a dictionary past SmallCapacity entries.
-/// This keeps per-call scope setup out of the allocator.
+/// so lookups use a linear array scan and only build a name index past
+/// SmallCapacity entries. Values always live in the arrays, which lets an
+/// identifier remember its slot and skip the search next time.
 ///
 /// TryGetOwn/Put/Define/Delete are virtual so object environments (the
 /// with statement, §12.10) can delegate to their object's property chain.
@@ -46,8 +45,7 @@ public class JsScope
     private string[] _names = System.Array.Empty<string>();
     private JsValue[] _values = System.Array.Empty<JsValue>();
     private int _count;
-    private bool _spilled;
-    private Dictionary<string, JsValue>? _overflow;
+    private Dictionary<string, int>? _index;
     /// <summary>Names declared via Define (var/function/params) — these
     /// carry DontDelete (§10.5.3/§11.4.1); implicit globals created by bare
     /// assignment do not and can be deleted.</summary>
@@ -60,25 +58,48 @@ public class JsScope
 
     private int IndexOf(string name)
     {
+        if (_index != null)
+            return _index.TryGetValue(name, out int found) ? found : -1;
         var names = _names;
         for (int i = 0; i < _count; i++)
-            if (ReferenceEquals(names[i], name) || string.Equals(names[i], name))
+            if (string.Equals(names[i], name))
                 return i;
         return -1;
+    }
+
+    private void BuildIndex()
+    {
+        _index = new Dictionary<string, int>(_count, StringComparer.Ordinal);
+        for (int i = 0; i < _count; i++)
+            _index[_names[i]] = i;
     }
 
     /// <summary>Own-binding lookup — virtual so object scopes (with) can
     /// delegate to their object's property chain (§10.2.3, §12.10).</summary>
     protected virtual bool TryGetOwn(string name, out JsValue value)
     {
-        if (!_spilled)
+        int idx = IndexOf(name);
+        if (idx >= 0) { value = _values[idx]; return true; }
+        value = null!;
+        return false;
+    }
+
+    /// <summary>Reads a local through the slot an identifier cached. The name
+    /// is checked every time, so a stale slot (eval, delete, another scope) only
+    /// costs a fresh search. The root scope is excluded because the window
+    /// object takes precedence there.</summary>
+    internal bool TryGetSlot(string name, ref int slot, out JsValue value)
+    {
+        value = null!;
+        if (Parent == null) return false;
+        if ((uint)slot >= (uint)_count || !string.Equals(_names[slot], name))
         {
-            int idx = IndexOf(name);
-            if (idx >= 0) { value = _values[idx]; return true; }
-            value = null!;
-            return false;
+            int found = IndexOf(name);
+            if (found < 0) return false;
+            slot = found;
         }
-        return _overflow!.TryGetValue(name, out value!);
+        value = _values[slot];
+        return true;
     }
 
     internal bool HasOwn(string name) => TryGetOwn(name, out _);
@@ -93,48 +114,33 @@ public class JsScope
 
     private void PutLocal(string name, JsValue value)
     {
-        if (!_spilled)
+        int idx = IndexOf(name);
+        if (idx >= 0) { _values[idx] = value; return; }
+        if (_count == _names.Length)
         {
-            int idx = IndexOf(name);
-            if (idx >= 0) { _values[idx] = value; return; }
-            if (_count < SmallCapacity)
-            {
-                if (_names.Length == 0)
-                {
-                    _names = new string[SmallCapacity];
-                    _values = new JsValue[SmallCapacity];
-                }
-                _names[_count] = name;
-                _values[_count] = value;
-                _count++;
-                return;
-            }
-            // spill the inline entries into a dictionary, once
-            _overflow = new Dictionary<string, JsValue>(StringComparer.Ordinal);
-            for (int i = 0; i < _count; i++)
-                _overflow[_names[i]] = _values[i];
-            _spilled = true;
+            int capacity = Math.Max(SmallCapacity, _count * 2);
+            System.Array.Resize(ref _names, capacity);
+            System.Array.Resize(ref _values, capacity);
         }
-        _overflow![name] = value;
+        _names[_count] = name;
+        _values[_count] = value;
+        _count++;
+        if (_index != null) _index[name] = _count - 1;
+        else if (_count > SmallCapacity) BuildIndex();
     }
 
     private bool RemoveOwn(string name)
     {
-        if (!_spilled)
-        {
-            int idx = IndexOf(name);
-            if (idx < 0) return false;
-            for (int i = idx; i < _count - 1; i++)
-            {
-                _names[i] = _names[i + 1];
-                _values[i] = _values[i + 1];
-            }
-            _count--;
-            _names[_count] = null!;
-            _values[_count] = null!;
-            return true;
-        }
-        return _overflow!.Remove(name);
+        int idx = IndexOf(name);
+        if (idx < 0) return false;
+        System.Array.Copy(_names, idx + 1, _names, idx, _count - idx - 1);
+        System.Array.Copy(_values, idx + 1, _values, idx, _count - idx - 1);
+        _count--;
+        _names[_count] = null!;
+        _values[_count] = null!;
+        // Later slots moved down.
+        if (_index != null) BuildIndex();
+        return true;
     }
 
     /// <summary>
@@ -161,6 +167,24 @@ public class JsScope
             scope = scope.Parent;
         }
         return JsValue.Undefined;
+    }
+
+    /// <summary>One walk for "is it declared, and what is it": the same
+    /// precedence as <see cref="Get"/>.</summary>
+    public bool TryGet(string name, out JsValue value)
+    {
+        for (var scope = this; scope != null; scope = scope.Parent)
+        {
+            if (scope.Parent == null && scope.GlobalFallback != null && scope.GlobalFallback.Has(name))
+            {
+                value = scope.GlobalFallback.Get(name);
+                return true;
+            }
+            if (scope.TryGetOwn(name, out value))
+                return true;
+        }
+        value = JsValue.Undefined;
+        return false;
     }
 
     /// <summary>
@@ -325,16 +349,8 @@ public class JsScope
     /// <summary>Own variable names of this scope (introspection).</summary>
     public IEnumerable<string> OwnKeys()
     {
-        if (!_spilled)
-        {
-            for (int i = 0; i < _count; i++)
-                yield return _names[i];
-        }
-        else
-        {
-            foreach (var k in _overflow!.Keys)
-                yield return k;
-        }
+        for (int i = 0; i < _count; i++)
+            yield return _names[i];
     }
 
     /// <summary>Delete from this scope only. Declared bindings (var,
