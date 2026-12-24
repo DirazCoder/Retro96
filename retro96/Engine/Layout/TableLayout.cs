@@ -1637,6 +1637,15 @@ public static class TableLayout
 
             float childWidth = MeasurePref(child);
 
+            // The child is measured without its edge spaces. Hand them back as
+            // pending spaces, or "a</a> | <a>b" sizes the cell too narrow.
+            var edgeStyle = child.Element?.Style;
+            float edgeSpace = edgeStyle != null
+                ? InlineLayout.MeasureTextWidth(" ", edgeStyle)
+                : 16f * 0.55f;
+            if (runHasContent && StartsEdgeWhitespace(child))
+                pendingSpace = Math.Max(pendingSpace, edgeSpace);
+
             if (pendingSpace > 0f && runHasContent)
                 run += pendingSpace;
             pendingSpace = 0f;
@@ -1657,6 +1666,8 @@ public static class TableLayout
 
             run += childWidth;
             runHasContent = childWidth > 0.01f || child.Height > 0.01f;
+            if (runHasContent && EndsEdgeWhitespace(child))
+                pendingSpace = edgeSpace;
         }
 
         if (box.Element?.TagName is "ul" or "ol" or "menu" or "dir")
