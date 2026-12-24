@@ -4713,8 +4713,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (paintLiveFieldText)
         {
             using (var background = new SolidBrush(fieldBackground))
-                g.FillRectangle(background, face.X + 2 - scrollX, face.Y - scrollY,
-                    Math.Max(1, face.Width - 4), face.Height);
+                g.FillRectangle(background, face.X + 2 - scrollX, face.Y + 2 - scrollY,
+                    Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
 
             float visibleLeft = face.X + 2 - scrollX;
             float visibleRight = face.Right - 2 - scrollX;
@@ -4889,7 +4889,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     style.BackgroundColor != Color.Transparent ? style.BackgroundColor : Color.White;
                 Color foregroundColor = style != null && style.OwnColor ? style.Color : Color.Black;
                 using (var background = new SolidBrush(backgroundColor))
-                    g.FillRectangle(background, face);
+                    g.FillRectangle(background, face.X + 2, face.Y + 2,
+                        Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
                 using (var foreground = new SolidBrush(foregroundColor))
                     Engine.Render.TextareaOverlay.DrawLines(g, text, geo.Font, geo.Lines,
                         foreground, textX, textY, geo.TextWidth, lineHeight, scrollLine,
@@ -4966,7 +4967,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (paintLiveFieldText)
             {
                 using var background = new SolidBrush(backgroundColor);
-                g.FillRectangle(background, face);
+                g.FillRectangle(background, face.X + 2, face.Y + 2,
+                        Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
 
                 float visibleLeft = face.X + 2;
                 float visibleRight = face.Right - 2;
@@ -5163,8 +5165,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             : Color.FromArgb(0xE0, 0xE0, 0xE0);
         Color fieldForeground = style != null && style.OwnColor ? style.Color : Color.Black;
         using (var background = new SolidBrush(fieldBackground))
-            g.FillRectangle(background, face.X + 1 - scrollX, face.Y + 1 - scrollY,
-                Math.Max(1, face.Width - 2), Math.Max(1, face.Height - 2));
+            g.FillRectangle(background, face.X + 2 - scrollX, face.Y + 2 - scrollY,
+                Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
         using (var foreground = new SolidBrush(fieldForeground))
             Engine.Render.TextareaOverlay.DrawLines(g, text, font, lines, foreground,
                 textX, textY, geo.TextWidth, lineHeight, scrollLine, visibleLines + 1);
