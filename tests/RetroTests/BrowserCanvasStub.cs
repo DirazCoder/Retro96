@@ -50,6 +50,7 @@ public class BrowserCanvas
         PageScrollY = y;
     }
     public Size GetViewportSize() => new(800, 600);
+    public Size GetLayoutViewportSize() => new(800, 600);
     public void SubmitForm(DomElement? form, object? clickCoords, bool dispatchSubmitEvent = true)
     {
         Log.FormSubmitDispatchFlags.Add(dispatchSubmitEvent);
