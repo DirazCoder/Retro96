@@ -4776,7 +4776,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         g.Restore(oldClip);
 
-        // Same navy focus border the textarea overlay draws.
+        // Same focus ring the textarea overlay draws.
         if (!HasAuthoredFieldBorder(el))
         {
             DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
