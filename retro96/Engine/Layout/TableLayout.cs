@@ -150,6 +150,7 @@ public static class TableLayout
 
         var minW = new float[colCount];
         var prefW = new float[colCount];
+        var hasAuthoredWidth = new bool[colCount];
 
         float spacing0 = cellSpacingX * (colCount + 1);
         float chrome0 = tableFrameWidth;
@@ -186,6 +187,7 @@ public static class TableLayout
 
                 if (col < colCount)
                 {
+                    hasAuthoredWidth[col] |= expl.HasValue;
                     minW[col] = Math.Max(minW[col], minC);
                     prefW[col] = Math.Max(prefW[col], prefC);
                 }
@@ -239,7 +241,7 @@ public static class TableLayout
             }
         }
 
-        ApplyAutoColumnWidthHints(tableElem, minW, prefW, percentBase);
+        ApplyAutoColumnWidthHints(tableElem, minW, prefW, hasAuthoredWidth, percentBase);
 
         static void DistributeColspanDeficit(float[] widths, int start, int end, float deficit)
         {
@@ -317,10 +319,15 @@ public static class TableLayout
         {
             colW = (float[])prefW.Clone();
             float surplus = innerW - prefW.Sum();
-            float totalP = prefW.Sum();
+            // Authored widths hold while any auto column can take the slack;
+            // otherwise their size would follow the other columns' content.
+            bool hasAutoColumn = hasAuthoredWidth.Contains(false);
+            bool Grows(int c) => !hasAutoColumn || !hasAuthoredWidth[c];
+            float totalP = prefW.Where((_, c) => Grows(c)).Sum();
             if (surplus > 0f && totalP > 0f)
                 for (int c = 0; c < colCount; c++)
-                    colW[c] += surplus * (prefW[c] / totalP);
+                    if (Grows(c))
+                        colW[c] += surplus * (prefW[c] / totalP);
         }
         else
         {
@@ -725,7 +732,8 @@ public static class TableLayout
     }
 
     private static void ApplyAutoColumnWidthHints(
-        DomElement tableElem, float[] minWidths, float[] preferredWidths, float available)
+        DomElement tableElem, float[] minWidths, float[] preferredWidths,
+        bool[] hasAuthoredWidth, float available)
     {
         int column = 0;
 
@@ -748,8 +756,11 @@ public static class TableLayout
             {
                 float perCol = width.Value / span;
                 for (int i = 0; i < span && column + i < preferredWidths.Length; i++)
+                {
                     preferredWidths[column + i] =
                         Math.Max(preferredWidths[column + i], perCol);
+                    hasAuthoredWidth[column + i] = true;
+                }
             }
             column += span;
         }
