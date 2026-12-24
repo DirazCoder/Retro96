@@ -399,8 +399,27 @@ public class JsInterpreter
 
             JsValue result = JsValue.Undefined;
             foreach (var stmt in program.Body)
+            {
                 result = ExecuteStatement(stmt);
-            return result;
+                if (_flow != Flow.None) break;
+            }
+            if (_flow == Flow.None) return result;
+
+            if (PropagateTopLevelExceptions)
+            {
+                // Left pending so the statement around an eval() acts on it.
+                if (_evalDepth > 0) return result;
+                var (flow, label) = (_flow, _flowLabel);
+                var returned = TakeReturnValue();
+                throw flow switch
+                {
+                    Flow.Break => new JsBreakException(label),
+                    Flow.Continue => new JsContinueException(label),
+                    _ => (Exception)new JsReturnException(returned),
+                };
+            }
+            TakeReturnValue();
+            return JsValue.Undefined;
         }
         catch (JsTimeoutException)
         {
@@ -914,8 +933,13 @@ public class JsInterpreter
                 Hoist(program.Body, scope);
                 JsValue last = JsValue.Undefined;
                 foreach (var stmt in program.Body)
+                {
                     last = ExecuteStatement(stmt);
-                return last;
+                    if (_flow != Flow.None) break;
+                }
+                // An inline handler is a function body: its `return false`
+                // is what cancels the default action.
+                return _flow == Flow.None ? last : TakeReturnValue();
             }
             finally
             {
@@ -929,15 +953,6 @@ public class JsInterpreter
                 }
                 CompleteExecution(isOutermost);
             }
-        }
-        catch (JsReturnException retEx)
-        {
-            // An inline handler IS a function body — `onclick="…; return
-            // false"` throws JsReturnException, and its value is the
-            // handler's return.  Swallowing it (the old generic catch)
-            // lost the false, so "return false" links/buttons never
-            // cancelled their default action.
-            return retEx.Value;
         }
         catch (Exception ex)
         {
@@ -1273,6 +1288,31 @@ public class JsInterpreter
     // Statements
     // ─────────────────────────────────────────────────────────────────────
 
+    private enum Flow { None, Break, Continue, Return }
+
+    // A pending break, continue or return. Every statement sequence stops while
+    // one is set; exceptions are too slow for something this routine.
+    private Flow _flow;
+    private string? _flowLabel;
+    private JsValue _flowValue = JsValue.Undefined;
+
+    private JsValue SetFlow(Flow flow, string? label = null)
+    {
+        _flow = flow;
+        _flowLabel = label;
+        return JsValue.Undefined;
+    }
+
+    /// <summary>Clears any pending flow at a function or program boundary and
+    /// returns the value a return statement left, or undefined.</summary>
+    private JsValue TakeReturnValue()
+    {
+        var value = _flow == Flow.Return ? _flowValue : JsValue.Undefined;
+        _flow = Flow.None;
+        _flowValue = JsValue.Undefined;
+        return value;
+    }
+
     private JsValue ExecuteStatement(Stmt stmt, IReadOnlyList<string>? labels = null)
     {
         CheckTimeout();
@@ -1288,8 +1328,8 @@ public class JsInterpreter
             ForStatement forStmt => ExecuteFor(forStmt, labels),
             ForInStatement forInStmt => ExecuteForIn(forInStmt, labels),
             ReturnStatement ret => ExecuteReturn(ret),
-            BreakStatement br => throw new JsBreakException(br.Label),
-            ContinueStatement co => throw new JsContinueException(co.Label),
+            BreakStatement br => SetFlow(Flow.Break, br.Label),
+            ContinueStatement co => SetFlow(Flow.Continue, co.Label),
             SwitchStatement sw => ExecuteSwitch(sw),
             ThrowStatement th => ExecuteThrow(th),
             TryStatement tr => ExecuteTry(tr),
@@ -1310,18 +1350,15 @@ public class JsInterpreter
 
     private JsValue ExecuteLabeled(LabeledStatement lab, IReadOnlyList<string>? outerLabels)
     {
-        var labels = ConcatLabel(outerLabels, lab.Label);
-        try
+        var result = ExecuteStatement(lab.Body, ConcatLabel(outerLabels, lab.Label));
+        // §12.12: break with this label exits the labeled statement; a
+        // different label's break belongs to an enclosing statement
+        if (_flow == Flow.Break && _flowLabel == lab.Label)
         {
-            return ExecuteStatement(lab.Body, labels);
+            _flow = Flow.None;
+            return JsValue.Undefined;
         }
-        catch (JsBreakException bex)
-        {
-            // §12.12: break with this label exits the labeled statement;
-            // a different label's break belongs to an enclosing statement
-            if (bex.Label == lab.Label) return JsValue.Undefined;
-            throw;
-        }
+        return result;
     }
 
     private JsValue ExecuteBlock(BlockStatement block)
@@ -1329,7 +1366,10 @@ public class JsInterpreter
         // Blocks do NOT open scopes in JS 1.1 — var stays function-scoped
         JsValue result = JsValue.Undefined;
         foreach (var stmt in block.Body)
+        {
             result = ExecuteStatement(stmt);
+            if (_flow != Flow.None) break;
+        }
         return result;
     }
 
@@ -1414,52 +1454,45 @@ public class JsInterpreter
     private bool LoopCatches(IReadOnlyList<string>? labels, string? label) =>
         label == null || (labels != null && labels.Contains(label));
 
+    /// <summary>Consumes a break or continue aimed at this loop. True when the
+    /// loop has to stop.</summary>
+    private bool ExitsLoop(IReadOnlyList<string>? labels)
+    {
+        switch (_flow)
+        {
+            case Flow.None:
+                return false;
+            case Flow.Continue when LoopCatches(labels, _flowLabel):
+                _flow = Flow.None;
+                return false;
+            case Flow.Break when LoopCatches(labels, _flowLabel):
+                _flow = Flow.None;
+                return true;
+            default:
+                return true;
+        }
+    }
+
     private JsValue ExecuteWhile(WhileStatement whileStmt, IReadOnlyList<string>? labels)
     {
         while (ExecuteExpression(whileStmt.Test).ToBoolean())
         {
             CheckTimeout();
-            try
-            {
-                ExecuteStatement(whileStmt.Body);
-            }
-            catch (JsBreakException bex)
-            {
-                if (LoopCatches(labels, bex.Label)) break;
-                throw;
-            }
-            catch (JsContinueException cex)
-            {
-                if (LoopCatches(labels, cex.Label)) continue;
-                throw;
-            }
+            ExecuteStatement(whileStmt.Body);
+            if (ExitsLoop(labels)) break;
         }
         return JsValue.Undefined;
     }
 
     private JsValue ExecuteDoWhile(DoWhileStatement doWhile, IReadOnlyList<string>? labels)
     {
-        while (true)
+        do
         {
             CheckTimeout();
-            try
-            {
-                ExecuteStatement(doWhile.Body);
-            }
-            catch (JsBreakException bex)
-            {
-                if (LoopCatches(labels, bex.Label)) break;
-                throw;
-            }
-            catch (JsContinueException cex)
-            {
-                if (LoopCatches(labels, cex.Label)) { /* fall to test */ }
-                else throw;
-            }
-
-            if (!ExecuteExpression(doWhile.Test).ToBoolean())
-                break;
+            ExecuteStatement(doWhile.Body);
+            if (ExitsLoop(labels)) break;
         }
+        while (ExecuteExpression(doWhile.Test).ToBoolean());
         return JsValue.Undefined;
     }
 
@@ -1479,25 +1512,8 @@ public class JsInterpreter
             if (forStmt.Test != null && !ExecuteExpression(forStmt.Test).ToBoolean())
                 break;
 
-            try
-            {
-                ExecuteStatement(forStmt.Body);
-            }
-            catch (JsBreakException bex)
-            {
-                if (LoopCatches(labels, bex.Label)) break;
-                throw;
-            }
-            catch (JsContinueException cex)
-            {
-                if (LoopCatches(labels, cex.Label))
-                {
-                    if (forStmt.Update != null)
-                        ExecuteExpression(forStmt.Update);
-                    continue;
-                }
-                throw;
-            }
+            ExecuteStatement(forStmt.Body);
+            if (ExitsLoop(labels)) break;
 
             if (forStmt.Update != null)
                 ExecuteExpression(forStmt.Update);
@@ -1592,22 +1608,13 @@ public class JsInterpreter
                 SetProperty(target, propName, JsValue.From(key));
             }
 
-            try
-            {
-                // era completion semantics: the loop's value is the last
-                // body statement's value (eval("for (p in o) delete p") → true)
-                completion = ExecuteStatement(forInStmt.Body);
-            }
-            catch (JsBreakException bex)
-            {
-                if (LoopCatches(labels, bex.Label)) break;
-                throw;
-            }
-            catch (JsContinueException cex)
-            {
-                if (LoopCatches(labels, cex.Label)) continue;
-                throw;
-            }
+            // era completion semantics: the loop's value is the last
+            // body statement's value (eval("for (p in o) delete p") → true)
+            var bodyValue = ExecuteStatement(forInStmt.Body);
+            if (_flow == Flow.None)
+                completion = bodyValue;
+            else if (ExitsLoop(labels))
+                break;
         }
         return completion;
     }
@@ -1617,7 +1624,8 @@ public class JsInterpreter
         JsValue value = ret.Argument != null
             ? ExecuteExpression(ret.Argument)
             : JsValue.Undefined;
-        throw new JsReturnException(value);
+        _flowValue = value;
+        return SetFlow(Flow.Return);
     }
 
     private JsValue ExecuteSwitch(SwitchStatement sw)
@@ -1650,15 +1658,11 @@ public class JsInterpreter
         {
             foreach (var stmt in sw.Cases[i].Consequent)
             {
-                try
-                {
-                    ExecuteStatement(stmt);
-                }
-                catch (JsBreakException bex)
-                {
-                    if (bex.Label == null) return JsValue.Undefined;
-                    throw;
-                }
+                ExecuteStatement(stmt);
+                if (_flow == Flow.None) continue;
+                if (_flow == Flow.Break && _flowLabel == null)
+                    _flow = Flow.None;
+                return JsValue.Undefined;
             }
         }
         return JsValue.Undefined;
@@ -1675,52 +1679,63 @@ public class JsInterpreter
         // exception after the finalizer runs. The old code swallowed the
         // exception whenever a finalizer existed — `try { throw x } finally
         // {}` silently continued as if nothing had been thrown.
-        Exception? pending = null;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? pending = null;
         try
         {
-            ExecuteStatement(tr.Block);
-        }
-        catch (JsThrownException thrown)
-        {
-            if (tr.Handler != null)
-                RunCatchHandler(tr.Handler, thrown.Value);
-            else
-                pending = thrown;
-        }
-        catch (JsInterpreterException ex)
-        {
-            // Runtime errors are catchable, period-style
-            if (tr.Handler != null)
+            try
             {
-                string errorName = ex switch
-                {
-                    JsTypeErrorException => "TypeError",
-                    JsReferenceErrorException => "ReferenceError",
-                    JsRangeErrorException => "RangeError",
-                    JsUriErrorException => "URIError",
-                    JsSyntaxErrorException => "SyntaxError",
-                    _ => "Error"
-                };
-                JsValue constructor = _currentScope.Get(errorName);
-                JsObject? prototype = constructor.Type == JsType.Function &&
-                    constructor.GetObjectOrFunction().Get("prototype") is { Type: JsType.Object } prototypeValue
-                        ? prototypeValue.GetObject()
-                        : null;
-                var err = new JsObject { Class = "Error", Prototype = prototype };
-                err.Set("name", JsValue.From(errorName));
-                err.Set("message", JsValue.From(ex.Message));
-                RunCatchHandler(tr.Handler, JsValue.FromObject(err));
+                ExecuteStatement(tr.Block);
             }
-            else
-                pending = ex;
+            catch (JsThrownException thrown)
+            {
+                if (tr.Handler != null)
+                    RunCatchHandler(tr.Handler, thrown.Value);
+                else
+                    pending = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(thrown);
+            }
+            catch (JsInterpreterException ex)
+            {
+                // Runtime errors are catchable, period-style
+                if (tr.Handler != null)
+                {
+                    string errorName = ex switch
+                    {
+                        JsTypeErrorException => "TypeError",
+                        JsReferenceErrorException => "ReferenceError",
+                        JsRangeErrorException => "RangeError",
+                        JsUriErrorException => "URIError",
+                        JsSyntaxErrorException => "SyntaxError",
+                        _ => "Error"
+                    };
+                    JsValue constructor = _currentScope.Get(errorName);
+                    JsObject? prototype = constructor.Type == JsType.Function &&
+                        constructor.GetObjectOrFunction().Get("prototype") is { Type: JsType.Object } prototypeValue
+                            ? prototypeValue.GetObject()
+                            : null;
+                    var err = new JsObject { Class = "Error", Prototype = prototype };
+                    err.Set("name", JsValue.From(errorName));
+                    err.Set("message", JsValue.From(ex.Message));
+                    RunCatchHandler(tr.Handler, JsValue.FromObject(err));
+                }
+                else
+                    pending = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+            }
         }
-        finally
+        catch (Exception ex)
         {
-            if (tr.Finalizer != null)
-                ExecuteStatement(tr.Finalizer);
+            pending = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
         }
-        if (pending != null)
-            throw pending;
+
+        if (tr.Finalizer != null)
+        {
+            var (flow, label, value) = (_flow, _flowLabel, _flowValue);
+            _flow = Flow.None;
+            ExecuteStatement(tr.Finalizer);
+            if (_flow != Flow.None)
+                return JsValue.Undefined;
+            (_flow, _flowLabel, _flowValue) = (flow, label, value);
+        }
+        pending?.Throw();
         return JsValue.Undefined;
     }
 
@@ -1848,7 +1863,7 @@ public class JsInterpreter
             FunctionExpr f => ExecuteFunctionExpr(f),
             ArrayExpr arr => ExecuteArray(arr),
             ObjectExpr o => ExecuteObject(o),
-            Identifier id => ReadIdentifierWithDebug(id.Name),
+            Identifier id => ReadIdentifier(id),
             NumberLiteral num => JsValue.From(num.Value),
             StringLiteral str => JsValue.From(str.Value),
             BoolLiteral b => JsValue.From(b.Value),
@@ -2144,11 +2159,20 @@ public class JsInterpreter
         return GetProperty(objVal, GetMemberPropertyName(member));
     }
 
+    private JsValue ReadIdentifier(Identifier id)
+    {
+        if (_currentScope.TryGetSlot(id.Name, ref id.Slot, out var local))
+        {
+            DebugVariableRead(id.Name, local);
+            return local;
+        }
+        return ReadIdentifierWithDebug(id.Name);
+    }
+
     private JsValue ReadIdentifierWithDebug(string name)
     {
-        if (!_currentScope.Has(name))
+        if (!_currentScope.TryGet(name, out var value))
             throw new JsReferenceErrorException($"{name} is not defined");   // era message text
-        var value = _currentScope.Get(name);
         DebugVariableRead(name, value);
         return value;
     }
@@ -2401,12 +2425,11 @@ public class JsInterpreter
             try
             {
                 foreach (var stmt in body.Body.Body)
+                {
                     ExecuteStatement(stmt);
-                return JsValue.Undefined;
-            }
-            catch (JsReturnException ret)
-            {
-                return ret.Value;
+                    if (_flow != Flow.None) break;
+                }
+                return TakeReturnValue();
             }
             finally
             {
