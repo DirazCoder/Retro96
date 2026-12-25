@@ -644,6 +644,12 @@ public static class InlineLayout
         bool Atomic, float MarginL, float MarginR, bool IsHardLineBreak = false, bool IsBreakOpportunity = false,
         bool BreakBefore = false);
 
+    private static (float Top, float Bottom) VerticalControlMargins(MeasuredItem item) =>
+        item.Atomic && item.Box.Element is
+            { TagName: "input" or "button" or "select" or "textarea", Style: { } style }
+            ? (style.MarginTop, style.MarginBottom)
+            : (0f, 0f);
+
     private static VAlignMode GetVAlignMode(LayoutBox box)
     {
         var style = box.StyleOverride ?? box.Element?.Style;
@@ -1452,6 +1458,14 @@ public static class InlineLayout
         for (int idx = 0; idx < visibleCount; idx++)
         {
             var it = items[idx];
+            // A form control takes up its vertical margins on the line too.
+            var (marginTop, marginBottom) = VerticalControlMargins(it);
+            if (marginTop != 0f || marginBottom != 0f)
+                items[idx] = it = it with
+                {
+                    H = it.H + marginTop + marginBottom,
+                    Asc = it.Asc + marginTop
+                };
             maxAscent = Math.Max(maxAscent, it.Asc);
             maxDescent = Math.Max(maxDescent, it.H - it.Asc);
             minLeadingTop = Math.Min(minLeadingTop, it.LeadingTop);
@@ -1587,7 +1601,7 @@ public static class InlineLayout
             bool isFirstLetterFragment = box.StyleOverride is { } firstLetterStyle &&
                 ReferenceEquals(box.Element?.Style?.FirstLetterStyle, firstLetterStyle);
             box.Y = it.Atomic || isFirstLetterFragment
-                ? contentY
+                ? contentY + VerticalControlMargins(it).Top
                 : contentY - box.BorderTop - box.PaddingTop;
 
             x += it.MarginL + it.W + it.MarginR;

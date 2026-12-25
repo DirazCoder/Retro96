@@ -2851,6 +2851,85 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     canvas.RestoreToCount(layerState);
             }
         }
+
+        RepaintLayersAbove(canvas, renderer, boxes, document, hoveredElement,
+            blinkVisible, focusedElement, gpuContext);
+    }
+
+    /// <summary>Animated subtrees are drawn over the cached page, so anything
+    /// stacked higher has to be drawn again on top of them. Fixed boxes are
+    /// skipped because they already paint after this pass.</summary>
+    private void RepaintLayersAbove(SKCanvas canvas, Renderer renderer,
+                                    IEnumerable<LayoutBox> animated,
+                                    DomDocument document, DomElement? hoveredElement,
+                                    bool blinkVisible, DomElement? focusedElement,
+                                    GRContext? gpuContext)
+    {
+        List<LayoutBox>? layers = null;
+        foreach (var box in animated)
+        {
+            if (layers == null)
+            {
+                var root = box;
+                while (root.Parent != null) root = root.Parent;
+                layers = Renderer.OverlayLayers(root)
+                    .Where(layer => layer.Element?.Style?.Position != PositionValue.Fixed)
+                    .OrderBy(StackLevel)
+                    .ToList();
+            }
+
+            int level = StackLevel(box);
+            bool boxInLayer = layers.Any(layer => Contains(layer, box));
+            var area = box.BorderRect;
+            foreach (var layer in layers)
+            {
+                if (Contains(layer, box) || Contains(box, layer)) continue;
+                // An outer layer paints its nested layers itself.
+                if (layers.Any(outer => outer != layer && Contains(outer, layer))) continue;
+                int layerLevel = StackLevel(layer);
+                if (layerLevel < level || (layerLevel == level && boxInLayer)) continue;
+
+                var rect = layer.BorderRect;
+                if (rect.Right <= area.Left || rect.Left >= area.Right ||
+                    rect.Bottom <= area.Top || rect.Top >= area.Bottom)
+                    continue;
+
+                int state = canvas.Save();
+                try
+                {
+                    canvas.ClipRect(SKRect.Create(area.Left, area.Top,
+                        area.Right - area.Left, area.Bottom - area.Top));
+                    renderer.RenderAnimatedBoxToCanvas(canvas, layer, document, _fontCache!,
+                        _imageCache!, hoveredElement, blinkVisible, focusedElement, gpuContext);
+                }
+                catch (Exception ex)
+                {
+                    Retro96.DebugLog.WriteException("RepaintLayersAbove", ex);
+                }
+                finally
+                {
+                    canvas.RestoreToCount(state);
+                }
+            }
+        }
+
+        static bool Contains(LayoutBox outer, LayoutBox inner)
+        {
+            for (LayoutBox? node = inner; node != null; node = node.Parent)
+                if (ReferenceEquals(node, outer)) return true;
+            return false;
+        }
+
+        // z-index of the outermost positioned ancestor, which decides the order.
+        static int StackLevel(LayoutBox box)
+        {
+            int level = 0;
+            for (LayoutBox? node = box; node != null; node = node.Parent)
+                if (node.Element?.Style is { } style && style.Position != PositionValue.Static &&
+                    style.ZIndex != 0 && ReferenceEquals(node.Element.LayoutBox, node))
+                    level = style.ZIndex;
+            return level;
+        }
     }
 
     private void PaintAnimatedImages(SKCanvas canvas, Renderer renderer,
