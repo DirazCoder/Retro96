@@ -1759,6 +1759,24 @@ public static class DomBindings
             }
         }
 
+        private DomElement? FindNamedElement(string name)
+        {
+            var index = _doc.IdIndex();
+            var byId = index.ById.GetValueOrDefault(name) ?? Enumerable.Empty<DomElement>();
+            var byName = index.ByName.GetValueOrDefault(name) ?? Enumerable.Empty<DomElement>();
+            var matches = byId.Concat(byName).OrderBy(e => index.Order.GetValueOrDefault(e, int.MaxValue));
+
+            var applet = matches.FirstOrDefault(Retro96.Engine.Java.JavaAppletHost.IsJavaElement);
+            if (applet != null) return applet;
+            if (BrowserRuntime.SupportsInternetExplorerLegacy) return matches.FirstOrDefault();
+
+            // Netscape exposes only forms and images, by exact-case name.
+            bool Named(DomElement e, string tag) =>
+                e.TagName == tag && string.Equals(e.GetAttr("name"), name, StringComparison.Ordinal);
+            return matches.FirstOrDefault(e => Named(e, "form"))
+                ?? matches.FirstOrDefault(e => Named(e, "img"));
+        }
+
         public override JsValue Get(string name)
         {
             switch (name)
@@ -1825,35 +1843,10 @@ public static class DomBindings
                     // images and applets directly on the document object;
                     // without this every clock/validator script of the era
                     // read its form fields as undefined.
-                    if (_state != null)
-                    {
-                        var applet = _doc.ElementDescendants()
-                            .FirstOrDefault(e => Retro96.Engine.Java.JavaAppletHost.IsJavaElement(e) &&
-                                (string.Equals(e.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
-                                 string.Equals(e.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase)));
-                        if (applet != null)
-                            return JsValue.FromObject(WrapElement(applet, _state));
-
-                        if (BrowserRuntime.SupportsInternetExplorerLegacy)
-                        {
-                            foreach (var element in _doc.ElementDescendants())
-                            {
-                                if (string.Equals(element.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase) ||
-                                    string.Equals(element.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase))
-                                    return JsValue.FromObject(WrapElement(element, _state));
-                            }
-                        }
-
-                        foreach (var form in _doc.Forms)
-                            if (string.Equals(form.GetAttr("name"), name,
-                                StringComparison.Ordinal))
-                                return JsValue.FromObject(WrapElement(form, _state));
-
-                        foreach (var img in _doc.Images)
-                            if (string.Equals(img.GetAttr("name"), name,
-                                StringComparison.Ordinal))
-                                return JsValue.FromObject(WrapElement(img, _state));
-                    }
+                    // Every document.createElement / getElementById read lands
+                    // here first, so this must not walk the tree.
+                    if (_state != null && FindNamedElement(name) is { } named)
+                        return JsValue.FromObject(WrapElement(named, _state));
                     return base.Get(name);
             }
         }
