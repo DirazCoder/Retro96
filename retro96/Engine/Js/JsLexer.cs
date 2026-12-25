@@ -146,8 +146,12 @@ public class JsLexer
 
     private static bool IsWhitespace(char c)
     {
-        // ES3 §7.2: <TAB>, <VT>, <FF>, <SP>, <NBSP>, plus Unicode category Zs
-        if (c is '\t' or '\v' or '\f' or ' ' or '\u00A0')
+        // ES3 §7.2: <TAB>, <VT>, <FF>, <SP>, <NBSP>, plus Unicode category Zs.
+        // Unicode BOM characters are whitespace too: U+FEFF (ZERO WIDTH
+        // NO-BREAK SPACE, category Cf) and U+FFFE (noncharacter) are accepted
+        // as source whitespace by SpiderMonkey (regress-368516) and a leading
+        // U+FEFF byte-order mark must not be a syntax error.
+        if (c is '\t' or '\v' or '\f' or ' ' or '\u00A0' or '\uFEFF' or '\uFFFE')
             return true;
         if (c > 0x7F && CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.SpaceSeparator)
             return true;
@@ -509,7 +513,7 @@ public class JsLexer
         // ES3 §7.8.3: SourceCharacter immediately following a NumericLiteral
         // must not be an IdentifierStart or DecimalDigit.
         if (_pos < _source.Length && (IsIdentifierStart(_source[_pos]) || IsDigit(_source[_pos])))
-            throw new JsLexerException("Identifier starts immediately after numeric literal");
+            throw new JsLexerException("identifier starts immediately after numeric literal");
 
         // ES3 Annex B.1.1: OctalIntegerLiteral (0[0-7]+)
         if (startsWithZero && !sawDot && !sawExp && text.Length > 1)
@@ -703,14 +707,14 @@ public class JsLexer
             {
                 for (int j = 0; j < flagsSb.Length; j++)
                     if (flagsSb[j] == f)
-                        throw new JsLexerException($"Invalid regular expression flag '{f}'");
+                        throw new JsLexerException($"invalid regular expression flag {f}");
                 flagsSb.Append(f);
                 _pos++;
                 _column++;
             }
             else
             {
-                throw new JsLexerException($"Invalid regular expression flag '{f}'");
+                throw new JsLexerException($"invalid regular expression flag {f}");
             }
         }
 
