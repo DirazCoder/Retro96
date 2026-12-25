@@ -3048,14 +3048,20 @@ public class JsInterpreter
         {
             case JsType.String:
                 if (name == "length")
-                    return JsValue.From(target.GetString().Length);
+                    // rope-aware: a cons payload's length is a stored field,
+                    // so s.length in a building loop never flattens the rope
+                    return JsValue.From(JsValue.StringLength(target));
                 // String char indexing (ES3): 'abc'[1] → 'b'.  Out-of-range
                 // and non-integer keys fall through to the prototype → undefined.
                 if (int.TryParse(name, out int charIdx) && charIdx >= 0)
                 {
+                    // fast reject by rope length before the flattening read
+                    if (charIdx >= JsValue.StringLength(target))
+                        return StringPrototype != null
+                            ? StringPrototype.Get(name)
+                            : JsValue.Undefined;
                     string s = target.GetString();
-                    if (charIdx < s.Length)
-                        return JsValue.From(s[charIdx].ToString());
+                    return JsValue.FromChar(s[charIdx]);
                 }
                 return StringPrototype != null
                     ? StringPrototype.Get(name)
@@ -3174,13 +3180,25 @@ public class JsInterpreter
         // ('s += s' x 100000) used to kill the host with a hard OOM
         if (l.Type == JsType.String || r.Type == JsType.String)
         {
-            string ls = l.ToJsString(), rs = r.ToJsString();
+            // Both sides' string forms in source order (a rope operand
+            // stays a rope — its length is a stored field, so the overflow
+            // check never flattens it).
+            object lp = l.Type == JsType.String ? l.RawStringPayload() : (object)l.ToJsString();
+            object rp = r.Type == JsType.String ? r.RawStringPayload() : (object)r.ToJsString();
+            long total = (long)JsValue.PayloadStringLength(lp) + JsValue.PayloadStringLength(rp);
             // 2^26 chars (128 MB of UTF-16) is far past any era script's
             // needs and stays under the host OOM point, so the throw is
             // always a catchable RangeError (regress-3649-n)
-            if ((long)ls.Length + rs.Length > (1L << 26))
+            if (total > (1L << 26))
                 throw new JsRangeErrorException("string length overflow");
-            return JsValue.From(ls + rs);
+            if (total > JsConsString.RopeThreshold)
+            {
+                // V8-style rope: O(1) concat — no character is copied until
+                // the result is materialized (GetString/charAt/indexOf/
+                // regex/DOM).
+                return JsValue.From(new JsConsString(lp, rp, (int)total));
+            }
+            return JsValue.From(JsValue.PayloadString(lp) + JsValue.PayloadString(rp));
         }
         return JsValue.From(l.ToNumber() + r.ToNumber());
     }

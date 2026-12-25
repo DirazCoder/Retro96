@@ -62,6 +62,52 @@ public readonly struct JsValue : IEquatable<JsValue>
     public static JsValue From(double v)   => new(JsType.Number, v, null);
     public static JsValue From(int v)      => new(JsType.Number, v, null);
     public static JsValue From(string v)   => new(JsType.String, 0, v ?? "");
+    /// <summary>String value backed by a rope — the payload is flattened
+    /// lazily by GetString/ToJsString (see JsConsString).</summary>
+    public static JsValue From(JsConsString v) => new(JsType.String, 0, v);
+
+    /// <summary>The 128 single-character ASCII strings, pre-built as
+    /// JsValues so charAt(i) and single-character indexing never allocate
+    /// (charAt on an ASCII source is the era's most common string
+    /// operation after +).</summary>
+    private static readonly JsValue[] AsciiChars = BuildAsciiChars();
+    private static JsValue[] BuildAsciiChars()
+    {
+        var a = new JsValue[128];
+        for (int i = 0; i < 128; i++)
+            a[i] = new JsValue(JsType.String, 0, ((char)i).ToString());
+        return a;
+    }
+
+    /// <summary>Single-character string value: cached for ASCII, allocated
+    /// only for the non-ASCII tail.</summary>
+    public static JsValue FromChar(char c) =>
+        c < 128 ? AsciiChars[c] : new JsValue(JsType.String, 0, c.ToString());
+
+    /// <summary>Character length of a String-typed payload without
+    /// flattening a rope (cons nodes store it in O(1)).</summary>
+    internal static int PayloadStringLength(object? payload) => payload switch
+    {
+        string s => s.Length,
+        JsConsString cons => cons.Length,
+        _ => 0,
+    };
+
+    /// <summary>String value length without flattening a rope (0 for
+    /// non-Strings).</summary>
+    public static int StringLength(in JsValue v) =>
+        v.Type == JsType.String ? PayloadStringLength(v._payload) : 0;
+
+    /// <summary>The raw String payload object (string or JsConsString) —
+    /// for building rope nodes without a flattening round-trip.</summary>
+    internal object RawStringPayload() => _payload!;
+
+    internal static string PayloadString(object? payload) => payload switch
+    {
+        string s => s,
+        JsConsString cons => cons.Flatten(),
+        _ => "",
+    };
     public static JsValue FromObject(JsObject o)    => new(JsType.Object, 0, o ?? throw new ArgumentNullException(nameof(o)));
     public static JsValue FromFunction(JsFunction f) => new(JsType.Function, 0, f ?? throw new ArgumentNullException(nameof(f)));
 
@@ -70,7 +116,7 @@ public readonly struct JsValue : IEquatable<JsValue>
         : throw new InvalidOperationException("JsValue is not a Number");
 
     public string GetString() =>
-        Type == JsType.String ? (string)_payload!
+        Type == JsType.String ? PayloadString(_payload)
         : throw new InvalidOperationException("JsValue is not a String");
 
     public bool GetBool() =>
@@ -106,6 +152,9 @@ public readonly struct JsValue : IEquatable<JsValue>
         JsType.Undefined or JsType.Null => (int)Type,
         JsType.Boolean => HashCode.Combine(Type, _numberValue != 0.0),
         JsType.Number  => HashCode.Combine(Type, _numberValue),
+        // a rope and its flat form hash identically (equal strings must
+        // hash equal wherever a JsValue is boxed into a dictionary)
+        JsType.String  => HashCode.Combine(Type, PayloadString(_payload).GetHashCode()),
         _ => HashCode.Combine(Type, _payload)
     };
 
@@ -117,7 +166,7 @@ public readonly struct JsValue : IEquatable<JsValue>
         JsType.Null      => 0.0,
         JsType.Boolean   => _numberValue != 0.0 ? 1.0 : 0.0,
         JsType.Number    => _numberValue,
-        JsType.String    => StringToNumber((string)_payload!),
+        JsType.String    => StringToNumber(PayloadString(_payload)),
         JsType.Object or JsType.Function => ToPrimitive().ToNumber(),
         _ => double.NaN
     };
@@ -128,7 +177,7 @@ public readonly struct JsValue : IEquatable<JsValue>
         JsType.Null      => "null",
         JsType.Boolean   => _numberValue != 0.0 ? "true" : "false",
         JsType.Number    => NumberToString(_numberValue),
-        JsType.String    => (string)_payload!,
+        JsType.String    => PayloadString(_payload),
         JsType.Object or JsType.Function => ToPrimitive(preferString: true).ToJsString(),
         _ => "undefined"
     };
@@ -138,7 +187,7 @@ public readonly struct JsValue : IEquatable<JsValue>
         JsType.Undefined or JsType.Null => false,
         JsType.Boolean  => _numberValue != 0.0,
         JsType.Number   => !(_numberValue == 0.0 || double.IsNaN(_numberValue)),
-        JsType.String   => !string.IsNullOrEmpty((string?)_payload),
+        JsType.String   => PayloadStringLength(_payload) != 0,   // rope-aware, no flatten
         JsType.Object or JsType.Function => true,
         _ => false
     };
@@ -221,7 +270,7 @@ public readonly struct JsValue : IEquatable<JsValue>
             JsType.Undefined or JsType.Null => true,
             JsType.Boolean  => (_numberValue != 0.0) == (other._numberValue != 0.0),
             JsType.Number   => NumberEquals(_numberValue, other._numberValue),
-            JsType.String   => string.Equals((string?)_payload, (string?)other._payload, StringComparison.Ordinal),
+            JsType.String   => string.Equals(PayloadString(_payload), PayloadString(other._payload), StringComparison.Ordinal),
             JsType.Object   => ReferenceEquals(_payload, other._payload),
             JsType.Function => ReferenceEquals(_payload, other._payload),
             _ => false
