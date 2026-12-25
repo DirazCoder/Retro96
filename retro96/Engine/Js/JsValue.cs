@@ -441,6 +441,216 @@ public class JsObject
     public JsObject? Prototype { get; set; }
     internal Func<JsObject, bool, JsValue>? PrimitiveConverter { get; set; }
 
+    // ── fast element storage (array objects) ─────────────────────────────
+    // Array-class objects keep dense indices 0..cap-1 in struct slots
+    // instead of the string-keyed dictionary — the era's hottest
+    // property pattern (image/form loops touch arr[i] millions of
+    // times). Indices beyond the dense window live in the dictionary
+    // (sparse fallback); the dictionary remains the source of truth for
+    // "length" and non-index properties. Enabled lazily per object on
+    // the first indexed write; reads consult both stores.
+    internal JsValue[]? FastElements;
+    internal bool[]? FastElementPresent;
+    /// <summary>Cached array length in sync with the dictionary's
+    /// "length" property when this object uses element storage (-1 =
+    /// not cached; read the property).</summary>
+    internal int FastLength = -1;
+
+    internal const int DenseWindowLimit = 4096;   // sparse beyond this
+
+    /// <summary>Canonical array-index name (digits, no leading zero,
+    /// &lt; uint.MaxValue). Fast manual parse — no TryFormat allocations.</summary>
+    internal static bool IsElementIndex(string name, out uint index)
+    {
+        int len = name.Length;
+        if (len == 0 || len > 10) { index = 0; return false; }
+        char c0 = name[0];
+        if (c0 < '0' || c0 > '9') { index = 0; return false; }
+        if (len > 1 && c0 == '0') { index = 0; return false; }   // canonical only
+        uint v = 0;
+        for (int i = 0; i < len; i++)
+        {
+            uint d = (uint)(name[i] - '0');
+            if (d > 9) { index = 0; return false; }
+            // reject anything that would overflow uint (the 10-digit
+            // "5000000000" class of names is a plain property, not an
+            // array index — silent wrap-around corrupted lengths)
+            if (v > (uint.MaxValue - d) / 10) { index = 0; return false; }
+            v = v * 10 + d;
+        }
+        if (v >= uint.MaxValue) { index = 0; return false; }
+        index = v;
+        return true;
+    }
+
+    /// <summary>Cached canonical index strings for the dense window.</summary>
+    private static readonly string[] IndexStrings = BuildIndexStrings();
+    private static string[] BuildIndexStrings()
+    {
+        var a = new string[1024];
+        for (int i = 0; i < a.Length; i++)
+            a[i] = i.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return a;
+    }
+
+    internal static string IndexString(uint index) =>
+        index < (uint)IndexStrings.Length ? IndexStrings[index]
+            : index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+    private void EnsureFastElements(uint forIndex)
+    {
+        if (FastElements != null) return;
+        double length = ReadArrayLength();
+        // dense capacity is bounded by the dense window regardless of the
+        // array's logical length (length can be near uint.MaxValue)
+        int cap = (int)Math.Min(length, DenseWindowLimit);
+        cap = Math.Max(cap, 8);
+        if (forIndex < (uint)cap) cap = Math.Max(cap, (int)forIndex + 1);
+        FastElements = new JsValue[cap];
+        FastElementPresent = new bool[cap];
+        FastLength = length >= 0 && length <= 1_000_000_000 ? (int)length : -1;
+        // migrate existing dictionary index keys inside the dense window
+        List<uint>? migrate = null;
+        foreach (var k in Properties.Keys)
+        {
+            if (IsElementIndex(k, out uint idx) && idx < (uint)FastElements.Length)
+                (migrate ??= new List<uint>()).Add(idx);
+        }
+        if (migrate != null)
+        {
+            foreach (uint idx in migrate)
+            {
+                if (Properties.TryGetValue(IndexString(idx), out var v))
+                {
+                    FastElements[idx] = v;
+                    FastElementPresent[idx] = true;
+                    Properties.Remove(IndexString(idx));
+                }
+            }
+        }
+    }
+
+    private double ReadArrayLength()
+    {
+        if (FastLength >= 0) return FastLength;
+        // full uint length range — sparse arrays near uint.MaxValue are
+        // legal (their indices stay in the sparse dictionary store)
+        if (Properties.TryGetValue("length", out var l) && l.Type == JsType.Number)
+        {
+            double d = l.GetNumber();
+            if (d >= 0 && d <= uint.MaxValue && d == Math.Truncate(d)) return d;
+        }
+        return 0;
+    }
+
+    /// <summary>Write through the fast element path (array objects):
+    /// dense slot inside the window, dictionary slot beyond it.</summary>
+    internal void SetElement(uint index, JsValue value)
+    {
+        var fe = FastElements;
+        if (fe is null)
+        {
+            if (index >= DenseWindowLimit)
+            {
+                Properties[IndexString(index)] = value;   // sparse fallback
+                BumpLengthFor(index);
+                return;
+            }
+            EnsureFastElements(index);
+            fe = FastElements!;
+        }
+        if (index < (uint)fe.Length)
+        {
+            fe[index] = value;
+            FastElementPresent![index] = true;
+        }
+        else if (index < DenseWindowLimit && index < (uint)(fe.Length * 2 + 8))
+        {
+            int newCap = Math.Max((int)index + 1, fe.Length * 2);
+            Array.Resize(ref FastElements, newCap);
+            Array.Resize(ref FastElementPresent, newCap);
+            FastElements[index] = value;
+            FastElementPresent[index] = true;
+        }
+        else if (index < DenseWindowLimit)
+        {
+            // index beyond the growth policy but still dense-worthy
+            Array.Resize(ref FastElements, (int)index + 1);
+            Array.Resize(ref FastElementPresent, (int)index + 1);
+            FastElements[index] = value;
+            FastElementPresent[index] = true;
+        }
+        else
+        {
+            Properties[IndexString(index)] = value;   // sparse fallback
+        }
+        BumpLengthFor(index);
+    }
+
+    private void BumpLengthFor(uint index)
+    {
+        double length = FastLength >= 0 ? FastLength : ReadArrayLength();
+        if (index >= length)
+        {
+            uint newLen = index + 1;
+            Properties["length"] = JsValue.From((double)newLen);
+            FastLength = newLen <= 1_000_000_000 ? (int)newLen : -1;
+        }
+    }
+
+    /// <summary>True when this object owns a value at a numeric index
+    /// through EITHER storage.</summary>
+    internal bool TryGetElement(uint index, out JsValue value)
+    {
+        var fe = FastElements;
+        if (fe != null && index < (uint)fe.Length && FastElementPresent![index])
+        {
+            value = fe[index];
+            return true;
+        }
+        // sparse dictionary fallback (or the index was never migrated)
+        if (Properties.TryGetValue(IndexString(index), out value))
+            return true;
+        value = JsValue.Undefined;
+        return false;
+    }
+
+    /// <summary>Element read for the VM's numeric fast path: dense slot,
+    /// sparse dictionary entry, then the prototype chain.</summary>
+    internal JsValue GetElementOrDefault(uint index)
+    {
+        if (TryGetElement(index, out var v)) return v;
+        if (Prototype != null) return Prototype.Get(IndexString(index));
+        return JsValue.Undefined;
+    }
+
+    /// <summary>Ascending present element indices &lt; len across both
+    /// stores (array algorithms enumerate EXISTING elements so
+    /// billion-length holey arrays never materialize).</summary>
+    internal List<long> OwnElementIndices(long len)
+    {
+        var indices = new List<long>();
+        var fe = FastElements;
+        if (fe != null)
+        {
+            int limit = (int)Math.Min((uint)fe.Length, len);
+            for (int i = 0; i < limit; i++)
+                if (FastElementPresent![i]) indices.Add(i);
+        }
+        foreach (var k in Properties.Keys)
+        {
+            if (IsElementIndex(k, out uint idx) && idx < (uint)len)
+            {
+                if (fe == null || idx >= (uint)fe.Length)
+                    indices.Add(idx);
+                else if (!FastElementPresent![idx])
+                    indices.Add(idx);   // sparse copy stored in the dictionary
+            }
+        }
+        indices.Sort();
+        return indices;
+    }
+
     /// <summary>Unconditional write used by the engine for its own bookkeeping.</summary>
     internal void SetWritable(string name, JsValue value) => Properties[name] = value;
 
@@ -483,6 +693,18 @@ public class JsObject
 
     public virtual JsValue Get(string name)
     {
+        if (Class == "Array" && IsElementIndex(name, out uint idx))
+        {
+            var fe = FastElements;
+            if (fe != null && idx < (uint)fe.Length && FastElementPresent![idx])
+                return fe[idx];
+            // sparse dictionary entry or a hole → dictionary, then prototype
+            if (Properties.TryGetValue(name, out var dense))
+                return dense;
+            if (Prototype != null)
+                return Prototype.Get(name);
+            return JsValue.Undefined;
+        }
         if (Properties.TryGetValue(name, out var value))
             return value;
         if (Prototype != null)
@@ -506,26 +728,37 @@ public class JsObject
                     throw new JsRangeErrorException("invalid array length");
 
                 uint length = (uint)newLength;
-                if (Properties.TryGetValue("length", out var currentLength) &&
-                    currentLength.Type == JsType.Number &&
-                    length < currentLength.GetNumber())
+                double current = FastLength >= 0 ? FastLength : 0;
+                if (FastLength < 0 &&
+                    Properties.TryGetValue("length", out var currentLength) &&
+                    currentLength.Type == JsType.Number)
+                    current = currentLength.GetNumber();
+                if (length < current)
                 {
+                    // shrink: remove elements at or beyond the new length
+                    var fe = FastElements;
+                    if (fe != null)
+                    {
+                        int limit = (int)Math.Min((uint)fe.Length, length);
+                        for (int i = limit; i < fe.Length; i++)
+                        {
+                            FastElementPresent![i] = false;
+                            FastElements[i] = JsValue.Undefined;
+                        }
+                    }
                     foreach (string key in Properties.Keys.ToArray())
                         if (IsArrayIndex(key) && uint.Parse(key, CultureInfo.InvariantCulture) >= length)
                             Properties.Remove(key);
                 }
                 Properties[name] = JsValue.From((double)length);
+                FastLength = length <= 1_000_000_000 ? (int)length : -1;
                 return;
             }
 
-            if (IsArrayIndex(name))
+            if (IsElementIndex(name, out uint elemIndex))
             {
-                uint index = uint.Parse(name, CultureInfo.InvariantCulture);
-                if (index < uint.MaxValue &&
-                    (!Properties.TryGetValue("length", out var currentLength) ||
-                     currentLength.Type != JsType.Number ||
-                     index >= currentLength.GetNumber()))
-                    Properties["length"] = JsValue.From((double)index + 1);
+                SetElement(elemIndex, value);
+                return;
             }
         }
         Properties[name] = value;
@@ -538,6 +771,17 @@ public class JsObject
 
     public bool Has(string name)
     {
+        if (Class == "Array" && IsElementIndex(name, out uint idx))
+        {
+            var fe = FastElements;
+            if (fe != null && idx < (uint)fe.Length && FastElementPresent![idx])
+                return true;
+            if (Properties.ContainsKey(name))
+                return true;
+            if (Prototype != null)
+                return Prototype.Has(name);
+            return false;
+        }
         if (Properties.ContainsKey(name))
             return true;
         if (Prototype != null)
@@ -545,12 +789,33 @@ public class JsObject
         return false;
     }
 
-    public bool HasOwn(string name) => Properties.ContainsKey(name);
+    public bool HasOwn(string name)
+    {
+        if (Class == "Array" && IsElementIndex(name, out uint idx))
+        {
+            var fe = FastElements;
+            if (fe != null && idx < (uint)fe.Length && FastElementPresent![idx])
+                return true;
+            return Properties.ContainsKey(name);
+        }
+        return Properties.ContainsKey(name);
+    }
 
     /// <summary>Delete honouring the DontDelete attribute (§8.6.2.5).</summary>
     public virtual bool Delete(string name)
     {
         if (HasAttr(name, PropAttr.DontDelete)) return false;
+        if (Class == "Array" && IsElementIndex(name, out uint idx))
+        {
+            var fe = FastElements;
+            if (fe != null && idx < (uint)fe.Length && FastElementPresent![idx])
+            {
+                FastElementPresent[idx] = false;
+                FastElements[idx] = JsValue.Undefined;
+                return true;
+            }
+            return Properties.Remove(name);
+        }
         return Properties.Remove(name);
     }
 
@@ -561,6 +826,31 @@ public class JsObject
     /// </summary>
     public IEnumerable<string> OwnEnumerableKeys()
     {
+        if (Class == "Array" && FastElements != null)
+        {
+            // ascending present element indices, then non-index keys
+            var names = new List<string>();
+            var fe = FastElements;
+            for (int i = 0; i < fe.Length; i++)
+                if (FastElementPresent![i]) names.Add(IndexString((uint)i));
+            foreach (var k in Properties.Keys)
+            {
+                if (k == "length") continue;
+                if (IsElementIndex(k, out uint idx))
+                {
+                    // sparse dictionary entries beyond the dense window
+                    if (idx < (uint)fe.Length) continue;   // superseded by the dense scan
+                    names.Add(k);
+                }
+                else if (Attrs == null || !HasAttr(k, PropAttr.DontEnum))
+                {
+                    names.Add(k);
+                }
+            }
+            if (Attrs != null)
+                return names.Where(k => !HasAttr(k, PropAttr.DontEnum) || !IsElementIndex(k, out _)).ToArray();
+            return names.ToArray();
+        }
         if (Attrs == null) return Properties.Keys.ToArray();
         return Properties.Keys.Where(k => !HasAttr(k, PropAttr.DontEnum)).ToArray();
     }

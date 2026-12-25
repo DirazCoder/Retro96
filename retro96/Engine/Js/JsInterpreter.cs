@@ -3376,13 +3376,21 @@ public class JsInterpreter
         // §15.4.4.11: only elements that EXIST are sorted — holes stay
         // holes, undefined values go to the end, and a billion-length
         // holey array never materializes (Sort used to OOM on Array(1<<30))
-        var slots = new List<long>();
-        foreach (var k in arr.Properties.Keys)
+        List<long> slots;
+        if (arr.Class == "Array")
         {
-            if (k.Length == 0 || k[0] < '0' || k[0] > '9') continue;
-            if (k.Length > 1 && k[0] == '0') continue;   // non-canonical index
-            if (!long.TryParse(k, out long idx) || idx < 0 || idx >= len) continue;
-            slots.Add(idx);
+            slots = arr.OwnElementIndices(len);
+        }
+        else
+        {
+            slots = new List<long>();
+            foreach (var k in arr.Properties.Keys)
+            {
+                if (k.Length == 0 || k[0] < '0' || k[0] > '9') continue;
+                if (k.Length > 1 && k[0] == '0') continue;   // non-canonical index
+                if (!long.TryParse(k, out long idx) || idx < 0 || idx >= len) continue;
+                slots.Add(idx);
+            }
         }
         if (slots.Count <= 1) return self;
         slots.Sort();
@@ -3424,7 +3432,7 @@ public class JsInterpreter
         foreach (var slot in slots)
         {
             if (slot < defined.Count || slot >= len - undefs) continue;
-            arr.Properties.Remove(slot.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            arr.Delete(slot.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         return self;
     }

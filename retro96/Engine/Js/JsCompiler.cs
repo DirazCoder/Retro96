@@ -1154,6 +1154,13 @@ internal static class JsCompiler
                 case UnaryExpr u2 when u2.Operator == "!" && u2.Argument is BoolLiteral b2:
                     return b2.Value ? JsValue.False : JsValue.True;
 
+                case BinaryExpr bin when bin.Operator is not
+                    ("+" or "-" or "*" or "/" or "%" or "<<" or ">>" or ">>>"
+                    or "&" or "|" or "^" or "<" or ">" or "<=" or ">=" or "===" or "!=="):
+                    // comma and other operators never fold (BinOpOf's
+                    // default mapping must not reach the fold logic)
+                    return null;
+
                 case BinaryExpr bin:
                 {
                     var op = BinOpOf(bin.Operator);

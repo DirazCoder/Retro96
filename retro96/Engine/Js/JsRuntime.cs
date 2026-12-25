@@ -467,7 +467,15 @@ public static class JsRuntime
     /// elements so billion-length holey arrays never materialize.</summary>
     private static List<long> OwnIndexKeys(JsObject arr, long len)
     {
-        var indices = new List<long>();
+        // element-aware: arrays enumerate their dense + sparse storage
+        List<long> indices;
+        if (arr.Class == "Array")
+        {
+            indices = arr.OwnElementIndices(len);
+            indices.Sort();
+            return indices;
+        }
+        indices = new List<long>();
         foreach (var k in arr.Properties.Keys)
         {
             if (k.Length == 0 || k[0] < '0' || k[0] > '9') continue;
@@ -739,7 +747,7 @@ public static class JsRuntime
             if (length == 0) return JsValue.Undefined;
             length--;
             var last = arr.Get(length.ToString());
-            arr.Properties.Remove(length.ToString());
+            arr.Delete(length.ToString());
             arr.Set("length", JsValue.From(length));
             return last;
         }));
@@ -763,7 +771,7 @@ public static class JsRuntime
                     arr.Get((idx + 1).ToString(System.Globalization.CultureInfo.InvariantCulture)));
             foreach (var idx in existing)
                 if (!final.Contains(idx))
-                    arr.Properties.Remove(idx.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    arr.Delete(idx.ToString(System.Globalization.CultureInfo.InvariantCulture));
             arr.Set("length", JsValue.From(length - 1));
             return first;
         }));
@@ -782,7 +790,7 @@ public static class JsRuntime
                 long idx = moveUp[m];
                 arr.Set((idx + args.Length).ToString(System.Globalization.CultureInfo.InvariantCulture),
                     arr.Get(idx.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                arr.Properties.Remove(idx.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                arr.Delete(idx.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
             for (int i = 0; i < args.Length; i++)
                 arr.Set(((long)i).ToString(System.Globalization.CultureInfo.InvariantCulture), args[i]);
@@ -820,8 +828,8 @@ public static class JsRuntime
                 string b = partner.ToString(System.Globalization.CultureInfo.InvariantCulture);
                 var lv = left ? arr.Get(a) : JsValue.Undefined;
                 var rv = right ? arr.Get(b) : JsValue.Undefined;
-                if (right) arr.Set(a, rv); else arr.Properties.Remove(a);
-                if (left) arr.Set(b, lv); else arr.Properties.Remove(b);
+                if (right) arr.Set(a, rv); else arr.Delete(a);
+                if (left) arr.Set(b, lv); else arr.Delete(b);
             }
             return self;
         }));
@@ -963,7 +971,7 @@ public static class JsRuntime
             foreach (var k in OwnIndexKeys(arr, length))
             {
                 if (k < start) continue;
-                arr.Properties.Remove(k.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                arr.Delete(k.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
 
             var removed = NewArray(scope);

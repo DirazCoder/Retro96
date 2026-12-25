@@ -418,6 +418,26 @@ internal sealed class JsVm
                     break;
                 }
 
+                // ── numeric element fast path (base JsObject arrays) ──
+                // The exact-type check keeps subclass virtual Get/Set
+                // (DOM wrappers) authoritative.
+                static bool TryFastIndex(JsValue key, JsValue target, out uint index, out JsObject plain)
+                {
+                    index = 0;
+                    plain = null!;
+                    if (key.Type != JsType.Number || target.Type is not (JsType.Object or JsType.Function))
+                        return false;
+                    var o = target.GetObjectOrFunction();
+                    if (o.GetType() != typeof(JsObject) || o.Class != "Array")
+                        return false;
+                    double d = key.GetNumber();
+                    if (d < 0 || d >= uint.MaxValue || d != (uint)d)
+                        return false;
+                    index = (uint)d;
+                    plain = o;
+                    return true;
+                }
+
                 // ── properties ──
                 case JsOp.GetProp:
                 {
@@ -430,14 +450,20 @@ internal sealed class JsVm
                 {
                     var key = stack[--f.Sp];
                     var target = stack[--f.Sp];
-                    stack[f.Sp++] = JsInterpreter.GetProperty(target, key.ToJsString());
+                    if (TryFastIndex(key, target, out uint idx, out var plain))
+                        stack[f.Sp++] = plain.GetElementOrDefault(idx);
+                    else
+                        stack[f.Sp++] = JsInterpreter.GetProperty(target, key.ToJsString());
                     break;
                 }
                 case JsOp.GetPropDynKeep:
                 {
                     var key = stack[--f.Sp];
                     var target = stack[f.Sp - 1];
-                    stack[f.Sp++] = JsInterpreter.GetProperty(target, key.ToJsString());
+                    if (TryFastIndex(key, target, out uint idxK, out var plainK))
+                        stack[f.Sp++] = plainK.GetElementOrDefault(idxK);
+                    else
+                        stack[f.Sp++] = JsInterpreter.GetProperty(target, key.ToJsString());
                     break;
                 }
                 case JsOp.SetProp:
@@ -457,7 +483,10 @@ internal sealed class JsVm
                     var value = stack[--f.Sp];
                     var key = stack[--f.Sp];
                     var target = stack[--f.Sp];
-                    JsInterpreter.SetProperty(target, key.ToJsString(), value);
+                    if (TryFastIndex(key, target, out uint idxS, out var plainS))
+                        plainS.SetElement(idxS, value);
+                    else
+                        JsInterpreter.SetProperty(target, key.ToJsString(), value);
                     stack[f.Sp++] = value;
                     break;
                 }
@@ -472,7 +501,10 @@ internal sealed class JsVm
                 {
                     var key = stack[--f.Sp];
                     var target = stack[--f.Sp];
-                    stack[f.Sp++] = DeleteMember(target, key.ToJsString());
+                    if (TryFastIndex(key, target, out uint idxD, out var plainD))
+                        stack[f.Sp++] = JsValue.From(plainD.Delete(JsObject.IndexString(idxD)));
+                    else
+                        stack[f.Sp++] = DeleteMember(target, key.ToJsString());
                     break;
                 }
                 case JsOp.NavMemberIfString:
@@ -675,7 +707,10 @@ internal sealed class JsVm
                     int i = code[pc] | (code[pc + 1] << 8);
                     var arr = stack[f.Sp - 2].GetObjectOrFunction();
                     var value = stack[f.Sp - 1];
-                    arr.Set(i.ToString(System.Globalization.CultureInfo.InvariantCulture), value);
+                    if (arr is JsObject plain && plain.Class == "Array")
+                        plain.SetElement((uint)i, value);   // fresh literal: dense slot
+                    else
+                        arr.Set(i.ToString(System.Globalization.CultureInfo.InvariantCulture), value);
                     f.Sp--;
                     break;
                 }
@@ -763,6 +798,14 @@ internal sealed class JsVm
                     {
                         var key = stack[--f.Sp];
                         obj = stack[--f.Sp];
+                        if (TryFastIndex(key, obj, out uint idxU, out var plainU))
+                        {
+                            var oldU = plainU.GetElementOrDefault(idxU);
+                            var newU = JsValue.From(oldU.ToNumber() + delta);
+                            plainU.SetElement(idxU, newU);
+                            stack[f.Sp++] = prefix ? newU : oldU;
+                            break;
+                        }
                         name = key.ToJsString();
                     }
                     else
