@@ -546,7 +546,7 @@ internal sealed class JsVm
                 {
                     int k = code[pc] | (code[pc + 1] << 8);
                     var site = (JsNameSite)consts[k]!;
-                    f.ObjCells[site.RefIndex] = ResolveAssignmentSink(interp.CurrentScope, site.Name);
+                    JsJit.PrepAssignSite(interp, f, site);
                     break;
                 }
                 case JsOp.StorePrepared:
@@ -554,13 +554,7 @@ internal sealed class JsVm
                     int k = code[pc] | (code[pc + 1] << 8);
                     var site = (JsNameSite)consts[k]!;
                     var value = stack[--f.Sp];
-                    var sink = (JsAssignRef)f.ObjCells[site.RefIndex]!;
-                    sink.Target!.Put(sink.Name, value);
-                    if (sink.SyncGlobalFallback)
-                        sink.Target.GlobalFallback?.Set(sink.Name, value);
-                    JsInterpreter.SyncArgumentsFromParam(interp.CurrentScope, site.Name, value);
-                    interp.DebugVariableWrite(site.Name, value);
-                    stack[f.Sp++] = value;
+                    stack[f.Sp++] = JsJit.StorePreparedSite(interp, f, site, value);
                     break;
                 }
                 case JsOp.StName:
