@@ -1029,7 +1029,8 @@ internal static class JsJit
 
     /// <summary>Per-frame specialization state: the owned sites (seed and
     /// spill values) cached in a reserved frame ObjCell so re-entering the
-    /// guard after a deopt costs name resolutions, not allocations.</summary>
+    /// guard after a deopt costs name resolutions, not allocations. One
+    /// cell PER REGION — see EnsureRegionState.</summary>
     internal sealed class RegionState
     {
         public required JsNameSite[] ProbeSites;
@@ -1073,6 +1074,26 @@ internal static class JsJit
         return value.GetNumber();
     }
 
+    /// <summary>Guard probe for one PIN candidate: the value behind the
+    /// name when it is an exact plain JsObject (DOM wrappers and
+    /// JsFunctions keep their virtual Get/Set authoritative — never
+    /// pinned), null otherwise (probe failure is sticky, exactly like a
+    /// numeric probe failure: the frame runs the template from then on).
+    /// An unresolved name also returns null — the template's LdName then
+    /// raises the ReferenceError at the right point in the order.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    internal static JsObject? ProbePinSite(JsInterpreter interp, JsNameSite site)
+    {
+        var scope = interp.CurrentScope;
+        if (!scope.TryGetSlot(site.Name, ref site.Slot, out var value) &&
+            !scope.TryGet(site.Name, out value))
+            return null;
+        if (value.Type is not (JsType.Object or JsType.Function)) return null;
+        var obj = value.GetObjectOrFunction();
+        if (obj.GetType() != typeof(JsObject)) return null;
+        return obj;
+    }
+
     /// <summary>Spill the owned variables back into their bindings through
     /// the shipped store path (scope.Set + global-object sync + arguments
     /// sync + debug write) — the exact StName semantics.</summary>
@@ -1084,12 +1105,16 @@ internal static class JsJit
     }
 
     /// <summary>Get-or-create the per-frame region state in the frame's
-    /// reserved ObjCell. Sites array identity pins the cache: a frame only
-    /// ever runs one specialization of a given region, so the cached state
-    /// is reused across deopt re-entries and OSR transfers.</summary>
+    /// reserved ObjCell — ONE CELL PER REGION (base + region index). The
+    /// objCells array grows on demand: the region count is only known
+    /// after JIT compilation, long after the frame was sized, and pooled
+    /// frames are cleared whole in NewFrame so a reused frame never sees
+    /// a previous call's sticky deopt.</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static RegionState EnsureRegionState(JsVm.Frame f, int cell, JsNameSite[] sites, bool[] stores)
     {
+        if (f.ObjCells.Length <= cell)
+            Array.Resize(ref f.ObjCells, cell + 8);
         if (f.ObjCells[cell] is RegionState st && ReferenceEquals(st.ProbeSites, sites)) return st;
         st = new RegionState { ProbeSites = sites, Stores = stores, Values = new double[sites.Length] };
         f.ObjCells[cell] = st;
@@ -1098,7 +1123,7 @@ internal static class JsJit
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static bool IsRegionDeopted(JsVm.Frame f, int cell) =>
-        f.ObjCells[cell] is RegionState { Deopted: true };
+        f.ObjCells.Length > cell && f.ObjCells[cell] is RegionState { Deopted: true };
 
 
     /// <summary>ToInt32 for the unboxed path — the same §9.5 math as
@@ -1116,6 +1141,40 @@ internal static class JsJit
     // ── region analysis ──────────────────────────────────────────────────
 
     internal const int KTagged = 0, KNum = 1, KBool = 2;
+    /// <summary>Stack kinds ≥ KPinBase encode "the pinned object #i":
+    /// KPinBase + pinIndex. A pinned value never occupies an unboxed
+    /// double/int slot — the object lives in the region's pinObj local and
+    /// materializes (FromObject) only where a frame-stack slot is needed.</summary>
+    internal const int KPinBase = 4;
+
+    /// <summary>One loop-invariant OBJECT receiver pinned for a region's
+    /// lifetime: the guard verifies the name resolves to an exact plain
+    /// JsObject (never a DOM wrapper or JsFunction — their virtual
+    /// Get/Set stay authoritative) and, by role, that it is a dense Array
+    /// or a ReadOnly-free plain object; the hoisted dictionary / fast
+    /// element references then serve every property access in the loop
+    /// without per-access identity checks. PINs never store to their name
+    /// inside the region, so the scope binding — and the object — cannot
+    /// change between the guard and the back-edge.</summary>
+    internal sealed class RegionPin
+    {
+        public required string Name;
+        /// <summary>Representative site for the guard probe (any LdName or
+        /// GetIndexName obj-site of this name).</summary>
+        public required JsNameSite ProbeSite;
+        /// <summary>Element receivers: cache FastElements/present/length
+        /// and require Class=="Array" with a live dense window.</summary>
+        public bool NeedsElement;
+        /// <summary>LICM element writes: additionally require the cached
+        /// FastLength and no ReadOnly attributes (an in-window write below
+        /// the cached length can never bump length or resize storage).</summary>
+        public bool NeedsElementWrite;
+        /// <summary>Named receivers: cache the Properties dictionary.</summary>
+        public bool NeedsNamedDict;
+        /// <summary>Named writes: require no ReadOnly attributes (checked
+        /// once — no call inside a region can add attributes mid-loop).</summary>
+        public bool NeedsNamedWrite;
+    }
 
     /// <summary>Compile-time plan for one specialized loop region: the pc
     /// span, the owned sites (all-or-nothing), the per-pc abstract stack
@@ -1142,6 +1201,24 @@ internal static class JsJit
         public required int[] Pcs;
         public required Dictionary<int, int[]> EntryKinds;
         public required HashSet<int> DeoptPcs;
+        /// <summary>Loop-invariant pinned object receivers (indexed by
+        /// KPinBase+i in the abstract kinds).</summary>
+        public required RegionPin[] Pins;
+        public int PinIndexOf(string name)
+        {
+            for (int i = 0; i < Pins.Length; i++)
+                if (Pins[i].Name == name) return i;
+            return -1;
+        }
+        /// <summary>SetPropCells (objCell, keyCell) → the LdName+SpillValue
+        /// pair that filled each cell (the compiler's fused store pattern
+        /// always spills from an adjacent identifier load).</summary>
+        public required Dictionary<int, (string Name, int SpillPc)> CellSpills;
+        /// <summary>Per-SetPropCells-pc alias resolution: obj name and key
+        /// name when the cell still provably holds that name's value (no
+        /// re-spill, no store to the name, no join target between the spill
+        /// and the use); KeyName null when the key must be read boxed.</summary>
+        public required Dictionary<int, (string ObjName, string? KeyName)> SpcAliases;
         public int MaxDepth;
 
         private Dictionary<string, int>? _nameIdx;
@@ -1165,19 +1242,38 @@ internal static class JsJit
             if (head < h.End && h.Start < backedge + 1 + JsBytecode.OperandSize(JsOp.LoopBackedge))
                 return null;
 
-        // Owned variables, keyed by NAME: the compiler emits a distinct
-        // JsNameSite object per occurrence, but a variable's loads and stores
-        // must share one unboxed local. Collection maps each name op's site
-        // to the name's index; store shapes mark the name as stored.
-        // PrepAssign sites are collected separately: the guard resolves
-        // their sinks once per entry (see RegionPlan.PrepConsts).
+        // Names, keyed by NAME: the compiler emits a distinct JsNameSite
+        // object per occurrence, but a variable's loads and stores must
+        // share one unboxed local (or one pin). Collection maps each name
+        // op's site to the name's index; store shapes mark the name as
+        // stored. PrepAssign sites are collected separately: the guard
+        // resolves their sinks once per entry (see RegionPlan.PrepConsts).
+        //
+        // PIN candidates: a name that is loaded but NEVER stored inside
+        // the region is loop-invariant — if the region only uses it as an
+        // object receiver, the guard can pin it (verify once that the
+        // value is an exact plain JsObject, hoist its dictionary and fast
+        // element arrays) instead of failing the numeric probe and
+        // refusing the whole region — the pre-pin behaviour for every
+        // loop over `o.a` / `arr[i]`. Index-source names (GetIndexName
+        // idx sites, SetPropCells key cells) stay OWNED: the LICM paths
+        // want them as unboxed doubles.
         var nameIndex = new Dictionary<string, int>();
         var names = new List<string>();
         var probeSites = new List<JsNameSite>();
         var storeFlags = new List<bool>();
         var prepConsts = new List<int>();
         var prepSeen = new HashSet<JsNameSite>();
+        var keyRole = new HashSet<string>();                        // index-source names: always owned
+        var cellSpill = new Dictionary<int, (string Name, int SpillPc)>();
+        var storePcs = new Dictionary<string, List<int>>();
+        var ginSites = new List<(int Pc, string Obj, string Idx)>();
+        var spcSites = new List<(int Pc, int ObjCell, int KeyCell, string? ObjName, int ObjSpillPc, string? KeyName, int KeySpillPc)>();
+        var spdynPcs = new List<int>();
+        var setPropSites = new List<(int Pc, int NameK)>();
         int pc = head;
+        string? lastLoaded = null;
+        int lastLoadedPc = -1;
         while (pc <= backedge)
         {
             var op = (JsOp)buf[pc];
@@ -1187,6 +1283,49 @@ internal static class JsJit
                 var prepSite = (JsNameSite)code.Constants[U16At(buf, opnd)]!;
                 if (prepSeen.Add(prepSite))
                     prepConsts.Add(U16At(buf, opnd));
+            }
+            // LdName→SpillValue adjacency: the compiler's fused store
+            // pattern is always `LdName obj; SpillValue cell` back to back
+            // (JsCompiler CompileAssign) — record the cell provenance.
+            if (op == JsOp.LdName)
+            {
+                lastLoaded = ((JsNameSite)code.Constants[U16At(buf, opnd)]!).Name;
+                lastLoadedPc = pc;
+            }
+            else if (op == JsOp.SpillValue)
+            {
+                if (lastLoaded != null && pc == lastLoadedPc + 3)
+                    cellSpill[U16At(buf, opnd)] = (lastLoaded, lastLoadedPc);
+                lastLoaded = null;
+            }
+            else
+            {
+                lastLoaded = null;
+            }
+            switch (op)
+            {
+                case JsOp.GetIndexName:
+                {
+                    var objSite = (JsNameSite)code.Constants[U16At(buf, opnd)]!;
+                    var idxSite = (JsNameSite)code.Constants[U16At(buf, opnd + 2)]!;
+                    ginSites.Add((pc, objSite.Name, idxSite.Name));
+                    keyRole.Add(idxSite.Name);
+                    RegisterName(objSite);
+                    RegisterName(idxSite);
+                    break;
+                }
+                case JsOp.SetPropCells:
+                {
+                    int objCell = U16At(buf, opnd), keyCell = U16At(buf, opnd + 2);
+                    spcSites.Add((pc, objCell, keyCell,
+                        cellSpill.TryGetValue(objCell, out var os) ? os.Name : null,
+                        cellSpill.TryGetValue(objCell, out var os2) ? os2.SpillPc : -1,
+                        cellSpill.TryGetValue(keyCell, out var ks) ? ks.Name : null,
+                        cellSpill.TryGetValue(keyCell, out var ks2) ? ks2.SpillPc : -1));
+                    break;
+                }
+                case JsOp.SetPropDyn: spdynPcs.Add(pc); break;
+                case JsOp.SetProp: setPropSites.Add((pc, U16At(buf, opnd))); break;
             }
             JsNameSite? site = op switch
             {
@@ -1210,196 +1349,352 @@ internal static class JsJit
                 {
                     storeFlags[at] = true;
                 }
+                if (stores && op is not JsOp.PrepAssign)
+                {
+                    if (!storePcs.TryGetValue(site.Name, out var lst))
+                        storePcs[site.Name] = lst = new List<int>();
+                    lst.Add(pc);
+                }
             }
             pc = opnd + JsBytecode.OperandSize(op);
         }
         if (names.Count == 0 || names.Count > 16) return null;
 
+        void RegisterName(JsNameSite s)
+        {
+            if (nameIndex.ContainsKey(s.Name)) return;
+            nameIndex[s.Name] = names.Count;
+            names.Add(s.Name);
+            probeSites.Add(s);
+            storeFlags.Add(false);
+        }
+
+        // provisional classification: never-stored non-key names are pin
+        // candidates; demotion to OWNED happens after the abstract run has
+        // seen their uses (arithmetic operand = bad use; no receiver use).
+        // Site-based element receivers (GetIndexName obj sites,
+        // SetPropCells obj cells) count as receiver uses even though the
+        // abstract run does not track them as stack kinds — without this
+        // an `arr[i] = v` loop demotes its array and dies on the numeric
+        // probe (the exact shape the pins exist to serve).
+        var siteElemRecv = new HashSet<string>();
+        foreach (var (_, goName, _) in ginSites) siteElemRecv.Add(goName);
+        foreach (var spc0 in spcSites)
+            if (spc0.ObjName != null) siteElemRecv.Add(spc0.ObjName);
+        // (diagnostics switch: RETRO96_JIT_PIN=0 disables pinning — the
+        // pre-pin behaviour where object-typed candidates refuse the
+        // region — for A/B perf isolation)
+        var provPin = new List<string>();
+        if (Environment.GetEnvironmentVariable("RETRO96_JIT_PIN") != "0")
+        {
+            for (int i = 0; i < names.Count; i++)
+            {
+                if (storeFlags[i] || keyRole.Contains(names[i])) continue;
+                provPin.Add(names[i]);
+            }
+        }
+
         // abstract interpretation: (sp, kinds[]) from the head, joins at
         // branch targets; only the canonical back-edge may jump backward.
-        var entry = new Dictionary<int, int[]>();
-        var work = new Stack<(int Pc, int Sp, int[] Kinds)>();
-        int[] HeadState() => Array.Empty<int>();
-        work.Push((head, 0, HeadState()));
-        var deopt = new HashSet<int>();
-        int maxDepth = 0;
-
-        while (work.Count > 0)
+        // Runs up to twice: once provisionally (to observe pin uses), and
+        // again after demoting bad pins — demotion changes LdName kinds.
+        RunResult Run(Dictionary<string, int> pinOf)
         {
-            var (pc0, sp0, kinds0) = work.Pop();
-            int p = pc0, sp = sp0;
-            int[] kinds = kinds0;
-            while (true)
+            var entry = new Dictionary<int, int[]>();
+            var work = new Stack<(int Pc, int Sp, int[] Kinds)>();
+            work.Push((head, 0, Array.Empty<int>()));
+            var deopt = new HashSet<int>();
+            var bad = new HashSet<int>();
+            var useNamed = new HashSet<int>();
+            var useNamedWrite = new HashSet<int>();
+            var useElem = new HashSet<int>();
+            var useElemWrite = new HashSet<int>();
+            int maxDepth = 0;
+
+            while (work.Count > 0)
             {
-                var op = (JsOp)buf[p];
-                int opnd = p + 1;
-                int size = JsBytecode.OperandSize(op);
+                var (pc0, sp0, kinds0) = work.Pop();
+                int p = pc0, sp = sp0;
+                int[] kinds = kinds0;
+                while (true)
+                {
+                    var op = (JsOp)buf[p];
+                    int opnd = p + 1;
+                    int size = JsBytecode.OperandSize(op);
 
-                // merge at join points
-                if (entry.TryGetValue(p, out var recorded))
-                {
-                    if (recorded.Length != sp) return null;
-                    var merged = new int[sp];
-                    for (int i = 0; i < sp; i++)
-                        merged[i] = recorded[i] == kinds[i] ? kinds[i] : KTagged;
-                    if (merged.SequenceEqual(recorded)) break;   // already processed
-                    entry[p] = merged;
-                    kinds = merged;
-                    // fall through and re-process with the merged state
-                }
-                else
-                {
-                    entry[p] = kinds;
-                }
-
-                // INVARIANT: kinds.Length == sp after every effect — the
-                // recorded entry states ARE the arrays (a stale tail entry
-                // would inflate the emitter's join realign to a bogus depth).
-                int[] Pop(int n)
-                {
-                    sp -= n;
-                    var res = new int[sp];
-                    Array.Copy(kinds, res, sp);
-                    kinds = res;
-                    return res;
-                }
-                void Push(int kind)
-                {
-                    var res = new int[sp + 1];
-                    Array.Copy(kinds, res, sp);
-                    res[sp] = kind;
-                    sp++;
-                    kinds = res;
-                }
-                int Top() => sp > 0 ? kinds[sp - 1] : KTagged;
-
-                switch (op)
-                {
-                    case JsOp.LdcI32: Pop(0); Push(KNum); break;
-                    case JsOp.Ldc or JsOp.LdUndef or JsOp.LdNull or JsOp.LdTrue or JsOp.LdFalse:
-                        Pop(0); Push(KTagged); break;
-                    case JsOp.LdName: Pop(0); Push(KNum); break;   // owned ⇒ Number by the guard
-                    case JsOp.PrepAssign: break;
-                    case JsOp.StorePrepared:
+                    // merge at join points
+                    if (entry.TryGetValue(p, out var recorded))
                     {
-                        int t = Top(); Pop(1); Push(t); break;        // result = the stored value
+                        if (recorded.Length != sp) return RunResult.Fail;
+                        var merged = new int[sp];
+                        for (int i = 0; i < sp; i++)
+                            merged[i] = recorded[i] == kinds[i] ? kinds[i] : KTagged;
+                        if (merged.SequenceEqual(recorded)) break;   // already processed
+                        entry[p] = merged;
+                        kinds = merged;
+                        // fall through and re-process with the merged state
                     }
-                    case JsOp.StName or JsOp.StNameNoSync: Pop(1); break;
-                    case JsOp.UpdateName: Pop(0); Push(KNum); break;
-                    case JsOp.Binary or JsOp.Compound:
+                    else
                     {
-                        var sub = (JsBinOp)buf[opnd];
-                        bool numeric = sub is JsBinOp.Add or JsBinOp.Sub or JsBinOp.Mul or JsBinOp.Div or JsBinOp.Mod
-                            or JsBinOp.BitAnd or JsBinOp.BitOr or JsBinOp.BitXor or JsBinOp.Shl or JsBinOp.Shr or JsBinOp.UShr;
-                        bool cmp = sub is JsBinOp.Eq or JsBinOp.Ne or JsBinOp.Seq or JsBinOp.Sne
-                            or JsBinOp.Lt or JsBinOp.Gt or JsBinOp.Le or JsBinOp.Ge;
-                        int a = sp >= 2 ? kinds[sp - 2] : KTagged, b = sp >= 2 ? kinds[sp - 1] : KTagged;
-                        Pop(2);
-                        if (a == KNum && b == KNum && (numeric || cmp))
-                            Push(cmp ? KBool : KNum);
-                        else
+                        entry[p] = kinds;
+                    }
+
+                    // INVARIANT: kinds.Length == sp after every effect — the
+                    // recorded entry states ARE the arrays (a stale tail entry
+                    // would inflate the emitter's join realign to a bogus depth).
+                    int[] Pop(int n)
+                    {
+                        sp -= n;
+                        var res = new int[sp];
+                        Array.Copy(kinds, res, sp);
+                        kinds = res;
+                        return res;
+                    }
+                    void Push(int kind)
+                    {
+                        var res = new int[sp + 1];
+                        Array.Copy(kinds, res, sp);
+                        res[sp] = kind;
+                        sp++;
+                        kinds = res;
+                    }
+                    int Top() => sp > 0 ? kinds[sp - 1] : KTagged;
+                    int At(int d) => sp > d ? kinds[sp - 1 - d] : KTagged;
+                    void BadIfPin(int kind)
+                    {
+                        if (kind >= KPinBase) bad.Add(kind - KPinBase);
+                    }
+
+                    switch (op)
+                    {
+                        case JsOp.LdcI32: Pop(0); Push(KNum); break;
+                        case JsOp.Ldc or JsOp.LdUndef or JsOp.LdNull or JsOp.LdTrue or JsOp.LdFalse:
+                            Pop(0); Push(KTagged); break;
+                        case JsOp.LdName:
                         {
-                            deopt.Add(p);
-                            Push(KTagged);
+                            // owned ⇒ Number by the guard; pin ⇒ KPin (the
+                            // object lives in the region's pin local)
+                            var s = (JsNameSite)code.Constants[U16At(buf, opnd)]!;
+                            Push(pinOf.TryGetValue(s.Name, out int pi) ? KPinBase + pi : KNum);
+                            break;
                         }
-                        break;
-                    }
-                    case JsOp.AddI32:
-                    {
-                        int t = Top(); Pop(1);
-                        if (t == KNum) Push(KNum); else { deopt.Add(p); Push(KTagged); }
-                        break;
-                    }
-                    case JsOp.Unary:
-                    {
-                        var sub = (JsBinOp)buf[opnd];
-                        int t = Top(); Pop(1);
-                        if (sub == JsBinOp.Not) Push(KBool);
-                        else if (t == KNum) Push(KNum);
-                        else { deopt.Add(p); Push(KTagged); }
-                        break;
-                    }
-                    case JsOp.Dup: { int t = Top(); Push(t); break; }
-                    case JsOp.Pop: Pop(1); break;
-                    case JsOp.SpillValue or JsOp.StashResult: Pop(1); break;
-                    case JsOp.LoadValue or JsOp.UnstashResult: Pop(0); Push(KTagged); break;
-                    case JsOp.Checkpoint: break;
-                    case JsOp.DebugIfTest: break;
-                    case JsOp.Jmp:
-                    {
-                        int t = I32At(buf, opnd);
-                        if (t == head) return null;                       // continue-style re-entry
-                        if (t < p) return null;                            // backward jump
-                        if (t > backedge) goto doneOp;                      // break-style exit
-                        work.Push((t, sp, kinds));
-                        goto doneOp;   // path ends
-                    }
-                    case JsOp.JmpTrue or JsOp.JmpFalse:
-                    {
-                        int t = I32At(buf, opnd);
-                        if (t < head) return null;
-                        Pop(1);
-                        if (t <= backedge)
+                        case JsOp.PrepAssign: break;
+                        case JsOp.StorePrepared:
                         {
-                            if (t <= p) return null;
+                            int t = Top(); Pop(1); Push(t); break;        // result = the stored value
+                        }
+                        case JsOp.StName or JsOp.StNameNoSync: Pop(1); break;
+                        case JsOp.UpdateName: Pop(0); Push(KNum); break;
+                        case JsOp.Binary or JsOp.Compound:
+                        {
+                            var sub = (JsBinOp)buf[opnd];
+                            bool numeric = sub is JsBinOp.Add or JsBinOp.Sub or JsBinOp.Mul or JsBinOp.Div or JsBinOp.Mod
+                                or JsBinOp.BitAnd or JsBinOp.BitOr or JsBinOp.BitXor or JsBinOp.Shl or JsBinOp.Shr or JsBinOp.UShr;
+                            bool cmp = sub is JsBinOp.Eq or JsBinOp.Ne or JsBinOp.Seq or JsBinOp.Sne
+                                or JsBinOp.Lt or JsBinOp.Gt or JsBinOp.Le or JsBinOp.Ge;
+                            int a = sp >= 2 ? kinds[sp - 2] : KTagged, b = sp >= 2 ? kinds[sp - 1] : KTagged;
+                            BadIfPin(a); BadIfPin(b);
+                            Pop(2);
+                            if (a == KNum && b == KNum && (numeric || cmp))
+                                Push(cmp ? KBool : KNum);
+                            else
+                            {
+                                deopt.Add(p);
+                                Push(KTagged);
+                            }
+                            break;
+                        }
+                        case JsOp.AddI32:
+                        {
+                            int t = Top(); BadIfPin(t); Pop(1);
+                            if (t == KNum) Push(KNum); else { deopt.Add(p); Push(KTagged); }
+                            break;
+                        }
+                        case JsOp.Unary:
+                        {
+                            var sub = (JsBinOp)buf[opnd];
+                            int t = Top(); BadIfPin(t); Pop(1);
+                            if (sub == JsBinOp.Not) Push(KBool);
+                            else if (t == KNum) Push(KNum);
+                            else { deopt.Add(p); Push(KTagged); }
+                            break;
+                        }
+                        case JsOp.Dup: { int t = Top(); Push(t); break; }
+                        case JsOp.Pop: Pop(1); break;
+                        case JsOp.SpillValue or JsOp.StashResult: Pop(1); break;
+                        case JsOp.LoadValue or JsOp.UnstashResult: Pop(0); Push(KTagged); break;
+                        case JsOp.Checkpoint: break;
+                        case JsOp.DebugIfTest: BadIfPin(Top()); break;
+                        case JsOp.Jmp:
+                        {
+                            int t = I32At(buf, opnd);
+                            if (t == head) return RunResult.Fail;           // continue-style re-entry
+                            if (t < p) return RunResult.Fail;                // backward jump
+                            if (t > backedge) goto doneOp;                    // break-style exit
                             work.Push((t, sp, kinds));
+                            goto doneOp;   // path ends
                         }
-                        // target beyond the region: an exit branch — the
-                        // emitter materializes and spills, no work item
-                        break;
-                    }
-                    case JsOp.GetProp: Pop(1); Push(KTagged); break;
-                    case JsOp.SetProp: { int t = Top(); Pop(2); Push(t); break; }
-                    case JsOp.GetPropDyn: Pop(2); Push(KTagged); break;
-                    case JsOp.SetPropDyn: { int t = Top(); Pop(3); Push(t); break; }
-                    case JsOp.GetPropDynKeep: Pop(1); Push(KTagged); break;
-                    case JsOp.JmpTrueKeep or JsOp.JmpFalseKeep:
-                    {
-                        int t = I32At(buf, opnd);
-                        if (t < head) return null;
-                        if (t <= backedge)
+                        case JsOp.JmpTrue or JsOp.JmpFalse:
                         {
-                            if (t <= p) return null;
-                            var taken = (int[])kinds.Clone();
-                            Array.Resize(ref taken, sp - 1);
-                            work.Push((t, sp - 1, taken));
+                            int t = I32At(buf, opnd);
+                            if (t < head) return RunResult.Fail;
+                            BadIfPin(Top()); Pop(1);
+                            if (t <= backedge)
+                            {
+                                if (t <= p) return RunResult.Fail;
+                                work.Push((t, sp, kinds));
+                            }
+                            // target beyond the region: an exit branch — the
+                            // emitter materializes and spills, no work item
+                            break;
                         }
-                        // keep-exit beyond the region: taken path leaves with
-                        // the tested value consumed (sp-1) — emitted as exit
-                        break;   // fallthrough keeps the value
-                    }
-                    case JsOp.CheckFlow:
-                    {
-                        int t = I32At(buf, opnd);
-                        if (t < head) return null;
-                        if (t <= backedge)
+                        case JsOp.GetProp:
                         {
-                            if (t <= p) return null;
-                            work.Push((t, sp, kinds));
+                            int r = At(0); Pop(1);
+                            if (r >= KPinBase)
+                            {
+                                useNamed.Add(r - KPinBase);
+                                Push(KNum);        // pinned read: Number → unboxed, else deopt
+                            }
+                            else Push(KTagged);
+                            break;
                         }
-                        break;
+                        case JsOp.SetProp:
+                        {
+                            int r = At(1); int t = At(0);
+                            Pop(2); Push(t);
+                            if (r >= KPinBase)
+                            {
+                                useNamed.Add(r - KPinBase);
+                                useNamedWrite.Add(r - KPinBase);
+                            }
+                            break;
+                        }
+                        case JsOp.GetPropDyn:
+                        {
+                            int r = At(1); int k = At(0); Pop(2);
+                            if (r >= KPinBase)
+                            {
+                                int pi = r - KPinBase;
+                                if (k == KNum) { useElem.Add(pi); Push(KNum); }
+                                else Push(KTagged);
+                            }
+                            else Push(KTagged);
+                            break;
+                        }
+                        case JsOp.SetPropDyn:
+                        {
+                            int r = At(2); int k = At(1); int t = At(0);
+                            Pop(3); Push(t);
+                            if (r >= KPinBase)
+                            {
+                                int pi = r - KPinBase;
+                                if (k == KNum) { useElem.Add(pi); useElemWrite.Add(pi); }
+                            }
+                            break;
+                        }
+                        case JsOp.GetPropDynKeep:
+                        {
+                            int r = At(1); int k = At(0); Pop(1);
+                            if (r >= KPinBase)
+                            {
+                                int pi = r - KPinBase;
+                                if (k == KNum) { useElem.Add(pi); Push(KNum); }
+                                else Push(KTagged);
+                            }
+                            else Push(KTagged);
+                            break;
+                        }
+                        case JsOp.GetIndexName:
+                        {
+                            var objSite = (JsNameSite)code.Constants[U16At(buf, opnd)]!;
+                            var idxSite = (JsNameSite)code.Constants[U16At(buf, opnd + 2)]!;
+                            Pop(0);
+                            if (pinOf.TryGetValue(objSite.Name, out int pi))
+                            {
+                                useElem.Add(pi);
+                                Push(KNum);        // LICM read: integral in-window present Number element
+                            }
+                            else Push(KTagged);
+                            break;
+                        }
+                        case JsOp.SetPropCells:
+                        {
+                            int t = Top(); Pop(1); Push(t); break;
+                        }
+                        case JsOp.JmpTrueKeep or JsOp.JmpFalseKeep:
+                        {
+                            int t = I32At(buf, opnd);
+                            if (t < head) return RunResult.Fail;
+                            BadIfPin(Top());
+                            if (t <= backedge)
+                            {
+                                if (t <= p) return RunResult.Fail;
+                                var taken = (int[])kinds.Clone();
+                                Array.Resize(ref taken, sp - 1);
+                                work.Push((t, sp - 1, taken));
+                            }
+                            // keep-exit beyond the region: taken path leaves with
+                            // the tested value consumed (sp-1) — emitted as exit
+                            break;   // fallthrough keeps the value
+                        }
+                        case JsOp.CheckFlow:
+                        {
+                            int t = I32At(buf, opnd);
+                            if (t < head) return RunResult.Fail;
+                            if (t <= backedge)
+                            {
+                                if (t <= p) return RunResult.Fail;
+                                work.Push((t, sp, kinds));
+                            }
+                            break;
+                        }
+                        case JsOp.LoopBackedge:
+                        {
+                            int t = I32At(buf, opnd);
+                            if (t != head) return RunResult.Fail;            // only the canonical edge
+                            if (sp != 0) return RunResult.Fail;               // region restarts at sp 0
+                            goto doneOp;
+                        }
+                        case JsOp.Return:
+                            Pop(1);
+                            goto doneOp;   // deopt-exit (emitted per-pc)
+                        default:
+                            return RunResult.Fail;
                     }
-                    case JsOp.LoopBackedge:
-                    {
-                        int t = I32At(buf, opnd);
-                        if (t != head) return null;                        // only the canonical edge
-                        if (sp != 0) return null;                         // region restarts at sp 0
-                        goto doneOp;
-                    }
-                    case JsOp.Return:
-                        Pop(1);
-                        goto doneOp;   // deopt-exit (emitted per-pc)
-                    default:
-                        return null;
-                }
 
-                maxDepth = Math.Max(maxDepth, sp);
-                p = opnd + size;
-                continue;
-            doneOp:
-                break;
+                    maxDepth = Math.Max(maxDepth, sp);
+                    p = opnd + size;
+                    continue;
+                doneOp:
+                    break;
+                }
+                if (maxDepth > 16) return RunResult.Fail;
             }
-            if (maxDepth > 16) return null;
+            return new RunResult(entry, deopt, maxDepth, bad, useNamed, useNamedWrite, useElem, useElemWrite);
+        }
+
+        // run 1: provisional pins; demote bad/unused ones; re-run if changed
+        var provMap = new Dictionary<string, int>();
+        for (int i = 0; i < provPin.Count; i++) provMap[provPin[i]] = i;
+        var r1 = Run(provMap);
+        if (r1.IsFail) return null;
+        var finalPin = new List<string>();
+        var finalMap = new Dictionary<string, int>();
+        for (int i = 0; i < provPin.Count; i++)
+        {
+            bool bad = r1.Bad.Contains(i);
+            bool used = r1.UseNamed.Contains(i) || r1.UseElem.Contains(i) || siteElemRecv.Contains(provPin[i]);
+            if (bad || !used) continue;             // demote → owned (numeric probe)
+            finalMap[provPin[i]] = finalPin.Count;
+            finalPin.Add(provPin[i]);
+        }
+        var run = r1;
+        if (finalPin.Count != provPin.Count)
+        {
+            if (finalPin.Count == 0) { /* no pins — plain owned run */ }
+            run = Run(finalMap);
+            if (run.IsFail) return null;
         }
 
         // every region pc must be reachable with a recorded state
@@ -1411,8 +1706,85 @@ internal static class JsJit
             pc += 1 + JsBytecode.OperandSize((JsOp)buf[pc]);
         }
         foreach (var p2 in pcs)
-            if (!entry.ContainsKey(p2))
+            if (!run.Entry!.TryGetValue(p2, out _))
                 return null;
+
+        // pin role assembly: stack-based uses from the final run, site-based
+        // element roles from the fused superinstructions
+        var pins = new RegionPin[finalPin.Count];
+        for (int i = 0; i < finalPin.Count; i++)
+        {
+            pins[i] = new RegionPin
+            {
+                Name = finalPin[i],
+                ProbeSite = probeSites[nameIndex[finalPin[i]]],
+                NeedsElement = run.UseElem.Contains(i),
+                NeedsElementWrite = run.UseElemWrite.Contains(i),
+                NeedsNamedDict = run.UseNamed.Contains(i),
+                NeedsNamedWrite = run.UseNamedWrite.Contains(i),
+            };
+        }
+        foreach (var (_, objName, _) in ginSites)
+            if (finalMap.TryGetValue(objName, out int gi))
+                pins[gi].NeedsElement = true;
+        foreach (var spc in spcSites)
+        {
+            if (spc.ObjName != null && finalMap.TryGetValue(spc.ObjName, out int si))
+            {
+                pins[si].NeedsElement = true;
+                pins[si].NeedsElementWrite = true;
+            }
+        }
+
+        // Aliased-write safety: a LICM element write caches (fe, present,
+        // length) for the region's lifetime; a write through a receiver we
+        // cannot prove is not the same array (tagged receiver, or a
+        // SetPropCells object cell with no identifier provenance) runs the
+        // inline helper and could resize/replace the backing store or
+        // rewrite 'length', making the cached state stale. Refuse the
+        // region when both shapes coexist — the template runs it exactly as
+        // the pre-pin engine did.
+        bool anyElemWritePin = false;
+        foreach (var pin in pins)
+            if (pin.NeedsElementWrite) { anyElemWritePin = true; break; }
+        if (anyElemWritePin)
+        {
+            foreach (var spc in spcSites)
+                if (spc.ObjName is null || !finalMap.ContainsKey(spc.ObjName))
+                    return null;
+            foreach (int dp in spdynPcs)
+            {
+                int[] k = run.Entry![dp];
+                if (k.Length >= 3 && k[^3] == KTagged) return null;
+            }
+            foreach (var (lp, nameK) in setPropSites)
+            {
+                if ((string)code.Constants[nameK]! != "length") continue;
+                int[] k = run.Entry![lp];
+                if (k.Length >= 2 && k[^2] == KTagged) return null;
+            }
+        }
+
+        // SetPropCells alias resolution: the key cell provably still holds
+        // the identifier's value when nothing re-spilled it, no store hit
+        // the name, and no join target landed between the spill and the
+        // use (a jump into the middle could reach the store without the
+        // spill — the boxed cell read then matches template semantics).
+        var spcAliases = new Dictionary<int, (string ObjName, string? KeyName)>();
+        foreach (var spc in spcSites)
+        {
+            string? keyName = spc.KeyName;
+            if (keyName != null)
+            {
+                if (storePcs.TryGetValue(keyName, out var stores))
+                    foreach (int sp in stores)
+                        if (sp > spc.KeySpillPc && sp < spc.Pc) { keyName = null; break; }
+                if (keyName != null)
+                    foreach (int tgt in run.Entry!.Keys)
+                        if (tgt > spc.KeySpillPc && tgt < spc.Pc) { keyName = null; break; }
+            }
+            spcAliases[spc.Pc] = (spc.ObjName ?? "", keyName);
+        }
 
         return new RegionPlan
         {
@@ -1423,10 +1795,39 @@ internal static class JsJit
             Stores = storeFlags.ToArray(),
             PrepConsts = prepConsts.ToArray(),
             Pcs = pcs.ToArray(),
-            EntryKinds = entry,
-            DeoptPcs = deopt,
-            MaxDepth = maxDepth,
+            EntryKinds = run.Entry!,
+            DeoptPcs = run.Deopt,
+            Pins = pins,
+            CellSpills = cellSpill,
+            SpcAliases = spcAliases,
+            MaxDepth = run.MaxDepth,
         };
+    }
+
+    /// <summary>One abstract-interpretation pass over a region (see
+    /// AnalyzeRegion). Fail = the shape cannot be specialized (the null
+    /// of the old single-pass code).</summary>
+    private sealed class RunResult
+    {
+        public static readonly RunResult Fail = new();
+        public bool IsFail => Entry is null;
+        public Dictionary<int, int[]>? Entry;
+        public HashSet<int> Deopt = new();
+        public int MaxDepth;
+        public HashSet<int> Bad = new();          // pin indices seen in non-receiver positions
+        public HashSet<int> UseNamed = new();
+        public HashSet<int> UseNamedWrite = new();
+        public HashSet<int> UseElem = new();
+        public HashSet<int> UseElemWrite = new();
+        public RunResult() { }
+        public RunResult(Dictionary<int, int[]> entry, HashSet<int> deopt, int maxDepth,
+            HashSet<int> bad, HashSet<int> useNamed, HashSet<int> useNamedWrite,
+            HashSet<int> useElem, HashSet<int> useElemWrite)
+        {
+            Entry = entry; Deopt = deopt; MaxDepth = maxDepth; Bad = bad;
+            UseNamed = useNamed; UseNamedWrite = useNamedWrite;
+            UseElem = useElem; UseElemWrite = useElemWrite;
+        }
     }
 
     private static int U16At(byte[] buf, int at) => buf[at] | (buf[at + 1] << 8);
@@ -1645,6 +2046,9 @@ internal static class JsJit
             public required Dictionary<int, EmitLabel> SpecLabels;
             public required EmitLabel Guard;        // == _labels[head]
             public required EmitLabel TemplateHead;  // probe-fail / deopt target
+            /// <summary>Index among this function's regions — the frame
+            /// ObjCell for this region's state is base + RegionIndex.</summary>
+            public required int RegionIndex;
         }
 
         private readonly List<RegionSpec> _regions = new();
@@ -1743,6 +2147,7 @@ internal static class JsJit
                         SpecLabels = specLabels,
                         Guard = guard,
                         TemplateHead = templateHead,
+                        RegionIndex = _regions.Count,
                     };
                     _regions.Add(spec);
                     _regionByHead[plan.Head] = spec;
@@ -2516,7 +2921,7 @@ internal static class JsJit
         {
             var plan = reg.Plan;
             int head = plan.Head;
-            int stateCell = _code.RefSlotCount + _code.SiteSlotCount;   // reserved slot
+            int stateCell = _code.RefSlotCount + _code.SiteSlotCount + reg.RegionIndex;   // per-region cell
 
             var own = new LocalBuilder[plan.Names.Length];
             for (int i = 0; i < own.Length; i++) own[i] = _il.DeclareLocal(typeof(double));
@@ -2524,6 +2929,32 @@ internal static class JsJit
             var okLocal = _il.DeclareLocal(typeof(bool));
             var tD1 = _il.DeclareLocal(typeof(double));
             var tD2 = _il.DeclareLocal(typeof(double));
+
+            // pinned-receiver locals: the guard verifies each pin once per
+            // region ENTRY and caches the object, its live slot stores (the
+            // Properties dictionary / fast element arrays) and the bounds
+            // the LICM accesses check against. Pins are never stored to
+            // inside the region, so the object cannot change mid-loop; the
+            // dictionary reference is immutable for the object's lifetime,
+            // and element writes below the cached bounds can never resize
+            // the backing store.
+            var pinObj = new LocalBuilder[plan.Pins.Length];
+            var pinVal = new LocalBuilder[plan.Pins.Length];
+            var pinDict = new LocalBuilder[plan.Pins.Length];
+            var pinFe = new LocalBuilder[plan.Pins.Length];
+            var pinPresent = new LocalBuilder[plan.Pins.Length];
+            var pinLen = new LocalBuilder[plan.Pins.Length];
+            var pinFeLen = new LocalBuilder[plan.Pins.Length];
+            for (int i = 0; i < plan.Pins.Length; i++)
+            {
+                pinObj[i] = _il.DeclareLocal(typeof(JsObject));
+                pinVal[i] = _il.DeclareLocal(typeof(JsValue));
+                pinDict[i] = plan.Pins[i].NeedsNamedDict ? _il.DeclareLocal(typeof(Dictionary<string, JsValue>)) : null!;
+                pinFe[i] = plan.Pins[i].NeedsElement ? _il.DeclareLocal(typeof(JsValue[])) : null!;
+                pinPresent[i] = plan.Pins[i].NeedsElement ? _il.DeclareLocal(typeof(bool[])) : null!;
+                pinLen[i] = plan.Pins[i].NeedsElementWrite ? _il.DeclareLocal(typeof(int)) : null!;
+                pinFeLen[i] = plan.Pins[i].NeedsElement ? _il.DeclareLocal(typeof(int)) : null!;
+            }
 
             // ── guard: sp == 0, sticky-deopt check, per-site probe, seed the unboxed locals ──
             _il.MarkLabel(reg.Guard);
@@ -2557,10 +2988,14 @@ internal static class JsJit
                 Call(MiEnsureRegionState);
                 _il.Emit(OpCodes.Stloc, stLocal);
 
-                // probe failure is sticky too (see above)
+                // probe failure is sticky too (see above). Pin names are
+                // skipped here — they are verified by the pin probes below
+                // (a pinned object would always fail a numeric probe and
+                // kill the region it is supposed to serve).
                 var probeFail = _il.DefineLabel();
                 for (int i = 0; i < plan.ProbeSites.Length; i++)
                 {
+                    if (plan.PinIndexOf(plan.Names[i]) >= 0) continue;   // pin, not owned
                     _il.Emit(OpCodes.Ldarg_0);
                     _il.Emit(OpCodes.Ldloc, _consts); _il.Emit(OpCodes.Ldc_I4, FindSiteConst(plan.ProbeSites[i]));
                     _il.Emit(OpCodes.Ldelem_Ref); _il.Emit(OpCodes.Castclass, typeof(JsNameSite));
@@ -2569,6 +3004,70 @@ internal static class JsJit
                     _il.Emit(OpCodes.Stloc, own[i]);
                     _il.Emit(OpCodes.Ldloc, okLocal);
                     _il.Emit(OpCodes.Brfalse, probeFail);
+                }
+
+                // pin probes: verify the loop-invariant receivers once per
+                // entry and hoist their slot stores. Element roles require a
+                // dense Array (live FastElements + cached length, no ReadOnly
+                // attrs for LICM writes); named roles require a non-Arguments
+                // plain object (Arguments index properties write through to
+                // mapped parameters — never cached) with no ReadOnly attrs
+                // when the region writes. No call inside a region can add
+                // attributes mid-loop, so the entry-time check is sound for
+                // the region's lifetime.
+                for (int i = 0; i < plan.Pins.Length; i++)
+                {
+                    var pin = plan.Pins[i];
+                    _il.Emit(OpCodes.Ldarg_0);
+                    _il.Emit(OpCodes.Ldloc, _consts); _il.Emit(OpCodes.Ldc_I4, FindSiteConst(pin.ProbeSite));
+                    _il.Emit(OpCodes.Ldelem_Ref); _il.Emit(OpCodes.Castclass, typeof(JsNameSite));
+                    Call(MiProbePinSite);
+                    _il.Emit(OpCodes.Stloc, pinObj[i]);
+                    _il.Emit(OpCodes.Ldloc, pinObj[i]);
+                    _il.Emit(OpCodes.Brfalse, probeFail);
+                    if (pin.NeedsElement)
+                    {
+                        _il.Emit(OpCodes.Ldloc, pinObj[i]); Call(MiGetClass);
+                        _il.Emit(OpCodes.Ldstr, "Array"); Call(MiStringEq);
+                        _il.Emit(OpCodes.Brfalse, probeFail);
+                        _il.Emit(OpCodes.Ldloc, pinObj[i]); _il.Emit(OpCodes.Ldfld, FiFastElements);
+                        _il.Emit(OpCodes.Stloc, pinFe[i]);
+                        _il.Emit(OpCodes.Ldloc, pinFe[i]);
+                        _il.Emit(OpCodes.Brfalse, probeFail);
+                        _il.Emit(OpCodes.Ldloc, pinObj[i]); _il.Emit(OpCodes.Ldfld, FiFastElementPresent);
+                        _il.Emit(OpCodes.Stloc, pinPresent[i]);
+                        _il.Emit(OpCodes.Ldloc, pinPresent[i]);
+                        _il.Emit(OpCodes.Brfalse, probeFail);
+                        _il.Emit(OpCodes.Ldloc, pinFe[i]); _il.Emit(OpCodes.Ldlen); _il.Emit(OpCodes.Conv_I4);
+                        _il.Emit(OpCodes.Stloc, pinFeLen[i]);
+                        if (pin.NeedsElementWrite)
+                        {
+                            _il.Emit(OpCodes.Ldloc, pinObj[i]); _il.Emit(OpCodes.Ldfld, FiFastLength);
+                            _il.Emit(OpCodes.Stloc, pinLen[i]);
+                            _il.Emit(OpCodes.Ldloc, pinLen[i]); _il.Emit(OpCodes.Ldc_I4_0);
+                            _il.Emit(OpCodes.Blt, probeFail);
+                            _il.Emit(OpCodes.Ldloc, pinObj[i]); _il.Emit(OpCodes.Ldfld, FiObjHasReadOnly);
+                            _il.Emit(OpCodes.Brtrue, probeFail);
+                        }
+                    }
+                    else
+                    {
+                        _il.Emit(OpCodes.Ldloc, pinObj[i]); Call(MiGetClass);
+                        _il.Emit(OpCodes.Ldstr, "Arguments"); Call(MiStringEq);
+                        _il.Emit(OpCodes.Brtrue, probeFail);
+                        if (pin.NeedsNamedWrite)
+                        {
+                            _il.Emit(OpCodes.Ldloc, pinObj[i]); _il.Emit(OpCodes.Ldfld, FiObjHasReadOnly);
+                            _il.Emit(OpCodes.Brtrue, probeFail);
+                        }
+                    }
+                    _il.Emit(OpCodes.Ldloc, pinObj[i]); Call(MiFromObject);
+                    _il.Emit(OpCodes.Stloc, pinVal[i]);
+                    if (pin.NeedsNamedDict)
+                    {
+                        _il.Emit(OpCodes.Ldloc, pinObj[i]); Call(MiGetProperties);
+                        _il.Emit(OpCodes.Stloc, pinDict[i]);
+                    }
                 }
 
                 // resolve the region's assign sinks ONCE per entry: the
@@ -2610,10 +3109,20 @@ internal static class JsJit
 
             void MaterializeDepth(int depth, int kind)
             {
-                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
-                _il.Emit(OpCodes.Ldc_I4, depth + 1); _il.Emit(OpCodes.Sub);
+                // depth is the ABSTRACT SLOT INDEX (kinds[depth],
+                // _specD[depth]) — and slot i lives at frame stack[i]
+                // (both arrays are bottom-indexed). This used to compute
+                // _sp - depth - 1 (a depth-from-top mirror), so every
+                // materialization wrote the value into the WRONG frame
+                // slot: a deopt like `s += a + 'x'` (unboxed s, a below a
+                // tagged 'x') clobbered 'x' with boxed s and left a's
+                // slot stale, and the template then computed NaN for the
+                // first iteration (verified: interpreter "00x3x…" vs jit
+                // "NaN3x…" on a 5-iteration differential probe).
+                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldc_I4, depth);
                 if (kind == KNum) { _il.Emit(OpCodes.Ldloc, _specD[depth]); Call(MiFromDouble); }
-                else { _il.Emit(OpCodes.Ldloc, _specB[depth]); Call(MiFromBool); }
+                else if (kind == KBool) { _il.Emit(OpCodes.Ldloc, _specB[depth]); Call(MiFromBool); }
+                else { _il.Emit(OpCodes.Ldloc, pinVal[kind - KPinBase]); }
                 StelemValue();
             }
 
@@ -2662,6 +3171,87 @@ internal static class JsJit
                 _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldstr, name);
                 loadValue(); Call(mi);
                 _il.MarkLabel(skip);
+            }
+
+            // ── LICM helpers: reads/writes on a pinned array's cached
+            // backing store. Every check failure deopts (sticky) with the
+            // operands still tracked, so MaterializeAll boxes them into
+            // the frame slots the template op at opPc reads. The window
+            // cap (DenseWindowLimit) also guarantees Conv_I4 cannot
+            // overflow. ────────────────────────────────────────────────
+
+            // integral in-window key → int index in _i; anything else deopts
+            void EmitKeyIntChecks(int opPcOfMiss, Action loadKeyDouble)
+            {
+                var deoptL = _il.DefineLabel();
+                loadKeyDouble();
+                _il.Emit(OpCodes.Stloc, tD1);
+                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Ldc_R8, 0.0); _il.Emit(OpCodes.Blt, deoptL);
+                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Ldc_R8, (double)JsObject.DenseWindowLimit); _il.Emit(OpCodes.Bge, deoptL);
+                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Conv_I4); _il.Emit(OpCodes.Conv_R8);
+                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq);
+                _il.Emit(OpCodes.Brtrue, deoptL);
+                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Conv_I4); _il.Emit(OpCodes.Stloc, _i);
+                var doneL = _il.DefineLabel();
+                _il.Emit(OpCodes.Br_S, doneL);
+                _il.MarkLabel(deoptL);
+                DeoptTo(opPcOfMiss);
+                _il.MarkLabel(doneL);
+            }
+
+            // after EmitKeyIntChecks: bounds + hole check + element load;
+            // a non-Number element deopts. Leaves the element's double on
+            // the IL eval stack.
+            void EmitPinnedElemReadTail(int pi, int opPcOfMiss)
+            {
+                var deoptL = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloc, pinFeLen[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, deoptL);
+                _il.Emit(OpCodes.Ldloc, pinPresent[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ldelem, typeof(bool));
+                _il.Emit(OpCodes.Brfalse, deoptL);
+                _il.Emit(OpCodes.Ldloc, pinFe[pi]); _il.Emit(OpCodes.Ldloc, _i); LdelemValue(); _il.Emit(OpCodes.Stloc, _v1);
+                Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, deoptL);
+                Ldloca(_v1); Call(MiGetNumber);
+                var doneL = _il.DefineLabel();
+                _il.Emit(OpCodes.Br_S, doneL);
+                _il.MarkLabel(deoptL);
+                DeoptTo(opPcOfMiss);
+                _il.MarkLabel(doneL);
+            }
+
+            // after EmitKeyIntChecks: in-bounds write (below the cached
+            // array length AND the flat capacity — never a growth, never a
+            // length bump) + present-bit store.
+            void EmitPinnedElemWriteTail(int pi, int opPcOfMiss, Action loadBoxedValue)
+            {
+                var deoptL = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloc, pinLen[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, deoptL);
+                _il.Emit(OpCodes.Ldloc, pinFeLen[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, deoptL);
+                _il.Emit(OpCodes.Ldloc, pinFe[pi]); _il.Emit(OpCodes.Ldloc, _i);
+                loadBoxedValue();
+                StelemValue();
+                _il.Emit(OpCodes.Ldloc, pinPresent[pi]); _il.Emit(OpCodes.Ldloc, _i);
+                _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Stelem, typeof(bool));
+                var doneL = _il.DefineLabel();
+                _il.Emit(OpCodes.Br_S, doneL);
+                _il.MarkLabel(deoptL);
+                DeoptTo(opPcOfMiss);
+                _il.MarkLabel(doneL);
+            }
+
+            /// <summary>Box the abstract stack value at slot index `slot`
+            /// (the KNum/KBool payload or the tagged frame slot) onto the
+            /// IL eval stack.</summary>
+            void LoadBoxedSlotValue(int slot, int kind)
+            {
+                if (kind == KNum) { _il.Emit(OpCodes.Ldloc, _specD[slot]); Call(MiFromDouble); }
+                else if (kind == KBool) { _il.Emit(OpCodes.Ldloc, _specB[slot]); Call(MiFromBool); }
+                else if (kind >= KPinBase) { _il.Emit(OpCodes.Ldloc, pinVal[kind - KPinBase]); }
+                else
+                {
+                    _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                    _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                    LdelemValue();
+                }
             }
 
             foreach (int opPc in plan.Pcs)
@@ -2725,6 +3315,16 @@ internal static class JsJit
                     case JsOp.LdName:
                     {
                         var site = (JsNameSite)_code.Constants[U16(opnd)]!;
+                        int pinIdx = plan.PinIndexOf(site.Name);
+                        if (pinIdx >= 0)
+                        {
+                            // pinned receiver: no unboxed local — the object
+                            // lives in pinObj/pinVal and materializes lazily
+                            SpAdd(1);
+                            EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, pinVal[pinIdx]), MiDebugVariableRead);
+                            kinds = Push(KPinBase + pinIdx); sp++;
+                            break;
+                        }
                         int idx = plan.SiteIndex(site);
                         _il.Emit(OpCodes.Ldloc, own[idx]);
                         _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
@@ -2899,14 +3499,25 @@ internal static class JsJit
                     }
 
                     case JsOp.Dup:
-                        if (kinds[sp - 1] == KNum)
+                        if (kinds[sp - 1] >= KPinBase)
+                        {
+                            // same pin, one more abstract slot — no copy needed
+                            SpAdd(1);
+                            kinds = Push(kinds[sp - 1]); sp++;
+                        }
+                        else if (kinds[sp - 1] == KNum)
+                        {
                             _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                            _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
+                            kinds = Push(KNum); sp++;
+                        }
                         else if (kinds[sp - 1] == KBool)
+                        {
                             _il.Emit(OpCodes.Ldloc, _specB[sp - 1]);
-                        else { PeekTo(_v1, 1); PushV1(); kinds = Push(KTagged); sp++; break; }
-                        _il.Emit(OpCodes.Stloc, kinds[sp - 1] == KNum ? _specD[sp] : _specB[sp]);
-                        SpAdd(1);
-                        kinds = Push(kinds[sp - 1]); sp++;
+                            _il.Emit(OpCodes.Stloc, _specB[sp]); SpAdd(1);
+                            kinds = Push(KBool); sp++;
+                        }
+                        else { PeekTo(_v1, 1); PushV1(); kinds = Push(KTagged); sp++; }
                         break;
 
                     // ── property/array accesses inside the unboxed region:
@@ -2917,6 +3528,42 @@ internal static class JsJit
                     // is a tagged value on the frame stack.
                     case JsOp.GetProp:
                     {
+                        if (kinds[sp - 1] >= KPinBase)
+                        {
+                            // pinned receiver: hoisted-dictionary read with
+                            // no per-access identity checks. Own hit + Number
+                            // → unboxed; own miss → the shared GetProperty
+                            // (prototype walk — read-only, safe inline); a
+                            // non-Number result deopts to the template.
+                            // The abstract receiver slot is REUSED for the
+                            // result (pop 1 push 1 → net zero).
+                            int pi = kinds[sp - 1] - KPinBase;
+                            int nameK = U16(opnd);
+                            StorePc(opPc);
+                            var miss = _il.DefineLabel();
+                            var deoptL = _il.DefineLabel();
+                            var doneL = _il.DefineLabel();
+                            _il.Emit(OpCodes.Ldloc, pinDict[pi]);
+                            ConstStringToStack(nameK);
+                            _il.Emit(OpCodes.Ldloca_S, _v1);
+                            Call(MiDictTryGetValue);
+                            _il.Emit(OpCodes.Brfalse, miss);
+                            Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, deoptL);
+                            Ldloca(_v1); Call(MiGetNumber); _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                            _il.Emit(OpCodes.Br_S, doneL);
+                            _il.MarkLabel(miss);
+                            _il.Emit(OpCodes.Ldloc, pinVal[pi]);
+                            ConstStringToStack(nameK);
+                            Call(MiGetProperty); Stloc(_v1);
+                            Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, deoptL);
+                            Ldloca(_v1); Call(MiGetNumber); _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                            _il.Emit(OpCodes.Br_S, doneL);
+                            _il.MarkLabel(deoptL);
+                            DeoptTo(opPc);
+                            _il.MarkLabel(doneL);
+                            kinds[^1] = KNum;
+                            break;
+                        }
                         if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);
                         StorePc(opPc);
                         // target → _v1 from the frame stack, then pop
@@ -2931,7 +3578,43 @@ internal static class JsJit
                     }
                     case JsOp.SetProp:
                     {
-                        int valKind = kinds[sp - 1];
+                        if (kinds[sp - 2] >= KPinBase)
+                        {
+                            // pinned receiver: hoisted-dictionary write.
+                            // 'length' on a pinned ARRAY would need
+                            // WriteArrayLength semantics → deopt. The
+                            // guard already verified no ReadOnly attrs
+                            // (nothing inside a region can add them).
+                            int pi = kinds[sp - 2] - KPinBase;
+                            int valKind = kinds[sp - 1];
+                            if ((string)_code.Constants[U16(opnd)]! == "length")
+                            {
+                                DeoptTo(opPc);
+                                break;
+                            }
+                            StorePc(opPc);
+                            _il.Emit(OpCodes.Ldloc, pinDict[pi]);
+                            ConstStringToStack(U16(opnd));
+                            LoadBoxedSlotValue(sp - 1, valKind);
+                            Call(MiDictSetItem);
+                            // pop 2 push 1: the value becomes the new top
+                            SpAdd(-1); sp--;
+                            kinds = kinds[..^1];
+                            kinds[^1] = valKind;
+                            if (valKind == KNum)
+                            {
+                                // old value index == sp (post-decrement); new top == sp-1
+                                _il.Emit(OpCodes.Ldloc, _specD[sp]);
+                                _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                            }
+                            else if (valKind == KBool)
+                            {
+                                _il.Emit(OpCodes.Ldloc, _specB[sp]);
+                                _il.Emit(OpCodes.Stloc, _specB[sp - 1]);
+                            }
+                            break;
+                        }
+                        int valKindT = kinds[sp - 1];
                         if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // value
                         if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // target
                         StorePc(opPc);
@@ -2944,7 +3627,7 @@ internal static class JsJit
                         LdelemValue(); Stloc(_v2);
                         SpAdd(-1); sp--;
                         kinds = kinds[..^1];
-                        kinds[^1] = valKind;   // result kind = the stored value's kind
+                        kinds[^1] = valKindT;   // result kind = the stored value's kind
                         EmitPropSetIC(U16(opnd), NextPropIc());
                         // the result (the value) becomes the new top: write
                         // the boxed value to the frame slot and move the
@@ -2952,15 +3635,56 @@ internal static class JsJit
                         _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
                         _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
                         _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
-                        if (valKind != KTagged)
+                        if (valKindT != KTagged)
                         {
-                            _il.Emit(OpCodes.Ldloc, valKind == KNum ? _specD[sp] : _specB[sp]);
-                            _il.Emit(OpCodes.Stloc, valKind == KNum ? _specD[sp - 1] : _specB[sp - 1]);
+                            _il.Emit(OpCodes.Ldloc, valKindT == KNum ? _specD[sp] : _specB[sp]);
+                            _il.Emit(OpCodes.Stloc, valKindT == KNum ? _specD[sp - 1] : _specB[sp - 1]);
                         }
                         break;
                     }
                     case JsOp.GetPropDyn:
                     {
+                        if (kinds[sp - 2] >= KPinBase && kinds[sp - 1] == KNum)
+                        {
+                            // pinned array element read, unboxed key — the
+                            // LICM path: checks + ldelem on the cached
+                            // backing store, no VM helper.
+                            // NET STACK EFFECT: pops 2 pushes 1 → -1 (the
+                            // pre-pin spec emission netted 0 — unreachable
+                            // dead code until pins existed)
+                            int pi = kinds[sp - 2] - KPinBase;
+                            StorePc(opPc);
+                            EmitKeyIntChecks(opPc, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 1]));
+                            EmitPinnedElemReadTail(pi, opPc);
+                            // NET -1: the frame pops two slots but the
+                            // unboxed RESULT still occupies one physical
+                            // frame slot (lazily materialized) — SpAdd(-2)
+                            // desynced _sp from the abstract depth by one
+                            // and every later materialization wrote the
+                            // wrong slots (regress-452008 crash)
+                            SpAdd(-1); sp -= 2; kinds = kinds[..^2];
+                            _il.Emit(OpCodes.Stloc, _specD[sp]);
+                            kinds = Push(KNum); sp++;
+                            break;
+                        }
+                        if (kinds[sp - 2] >= KPinBase && kinds[sp - 1] != KNum)
+                        {
+                            // pinned receiver, tagged key: the shared live
+                            // read (read-only — no cached state involved)
+                            int pi = kinds[sp - 2] - KPinBase;
+                            if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);
+                            StorePc(opPc);
+                            _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                            _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                            LdelemValue(); Stloc(_v1);
+                            SpAdd(-2); sp -= 2; kinds = kinds[..^2];
+                            _il.Emit(OpCodes.Ldloc, pinVal[pi]);
+                            _il.Emit(OpCodes.Ldloc, _v1);
+                            Call(MiGetPropDynVals); Stloc(_v1);
+                            PushV1();
+                            kinds = Push(KTagged); sp++;
+                            break;
+                        }
                         if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // target
                         if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // key
                         StorePc(opPc);
@@ -2971,7 +3695,7 @@ internal static class JsJit
                         _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
                         _il.Emit(OpCodes.Ldc_I4_2); _il.Emit(OpCodes.Sub);
                         LdelemValue(); Stloc(_v2);
-                        SpAdd(-1); sp--; kinds = kinds[..^1];
+                        SpAdd(-2); sp -= 2; kinds = kinds[..^2];
                         EmitArrayGetFast();
                         PushLocal(_v3);
                         kinds = Push(KTagged); sp++;
@@ -2979,7 +3703,44 @@ internal static class JsJit
                     }
                     case JsOp.GetPropDynKeep:
                     {
-                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // key only
+                        if (kinds[sp - 2] >= KPinBase && kinds[sp - 1] == KNum)
+                        {
+                            // LICM read on the pinned array; the pinned
+                            // receiver stays on the abstract stack
+                            int pi = kinds[sp - 2] - KPinBase;
+                            StorePc(opPc);
+                            EmitKeyIntChecks(opPc, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 1]));
+                            EmitPinnedElemReadTail(pi, opPc);
+                            SpAdd(-1); sp--; kinds = kinds[..^1];
+                            _il.Emit(OpCodes.Stloc, _specD[sp]);
+                            SpAdd(1);
+                            kinds = Push(KNum); sp++;
+                            break;
+                        }
+                        if (kinds[sp - 2] >= KPinBase && kinds[sp - 1] != KNum)
+                        {
+                            // pinned receiver, tagged key: shared live read
+                            int pi = kinds[sp - 2] - KPinBase;
+                            if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);
+                            StorePc(opPc);
+                            _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                            _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                            LdelemValue(); Stloc(_v1);
+                            SpAdd(-1); sp--; kinds = kinds[..^1];
+                            _il.Emit(OpCodes.Ldloc, pinVal[pi]);
+                            _il.Emit(OpCodes.Ldloc, _v1);
+                            Call(MiGetPropDynVals); Stloc(_v1);
+                            PushV1();
+                            kinds = Push(KTagged); sp++;
+                            break;
+                        }
+                        // both operands must reach the frame: the key is
+                        // consumed by the inline read, the TARGET stays on
+                        // the stack and EmitArrayGetFast's slow path reads
+                        // it from the frame (an unboxed target left a stale
+                        // slot there before this materialized it)
+                        if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // target
+                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // key
                         StorePc(opPc);
                         _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
                         _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
@@ -2995,7 +3756,50 @@ internal static class JsJit
                     }
                     case JsOp.SetPropDyn:
                     {
-                        int valKindD = kinds[sp - 1];
+                        if (kinds[sp - 3] >= KPinBase)
+                        {
+                            int pi = kinds[sp - 3] - KPinBase;
+                            int valKindD = kinds[sp - 1];
+                            if (kinds[sp - 2] == KNum)
+                            {
+                                // LICM write on the pinned array (in-bounds
+                                // stelem + present bit; growth/OOB/hole
+                                // shapes deopt to the template's SetElement).
+                                // NET: pops 3 pushes 1 → -2. A tagged value
+                                // is captured first so the result write can
+                                // replay it at the new top.
+                                if (valKindD == KTagged) PeekTo(_v1, 1);
+                                StorePc(opPc);
+                                EmitKeyIntChecks(opPc, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 2]));
+                                EmitPinnedElemWriteTail(pi, opPc,
+                                    () => LoadBoxedSlotValue(sp - 1, valKindD));
+                                SpAdd(-2); sp -= 2; kinds = kinds[..^2];
+                                kinds[^1] = valKindD;
+                                if (valKindD == KNum)
+                                {
+                                    _il.Emit(OpCodes.Ldloc, _specD[sp + 1]);
+                                    _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                                }
+                                else if (valKindD == KBool)
+                                {
+                                    _il.Emit(OpCodes.Ldloc, _specB[sp + 1]);
+                                    _il.Emit(OpCodes.Stloc, _specB[sp - 1]);
+                                }
+                                else
+                                {
+                                    _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                                    _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                                    _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
+                                }
+                                break;
+                            }
+                            // pinned receiver, non-numeric key: the key may
+                            // be 'length' or a huge index — an inline store
+                            // could mutate the cached state → deopt (sticky)
+                            DeoptTo(opPc);
+                            break;
+                        }
+                        int valKindD2 = kinds[sp - 1];
                         if (kinds[sp - 3] != KTagged) MaterializeDepth(sp - 3, kinds[sp - 3]);   // target
                         if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // key
                         if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // value
@@ -3012,17 +3816,119 @@ internal static class JsJit
                         LdelemValue(); Stloc(_v3);
                         SpAdd(-2); sp -= 2;
                         kinds = kinds[..^2];
-                        kinds[^1] = valKindD;
+                        kinds[^1] = valKindD2;
                         EmitArraySetFast();
                         // result (the value) at the new top
                         _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
                         _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
                         _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
-                        if (valKindD != KTagged)
+                        if (valKindD2 != KTagged)
                         {
-                            _il.Emit(OpCodes.Ldloc, valKindD == KNum ? _specD[sp + 1] : _specB[sp + 1]);
-                            _il.Emit(OpCodes.Stloc, valKindD == KNum ? _specD[sp - 1] : _specB[sp - 1]);
+                            _il.Emit(OpCodes.Ldloc, valKindD2 == KNum ? _specD[sp + 1] : _specB[sp + 1]);
+                            _il.Emit(OpCodes.Stloc, valKindD2 == KNum ? _specD[sp - 1] : _specB[sp - 1]);
                         }
+                        break;
+                    }
+
+                    case JsOp.GetIndexName:
+                    {
+                        var objSite = (JsNameSite)_code.Constants[U16(opnd)]!;
+                        var idxSite = (JsNameSite)_code.Constants[U16(opnd + 2)]!;
+                        int pi = plan.PinIndexOf(objSite.Name);
+                        int keyIdx = plan.SiteIndex(idxSite);   // idx names are always owned (key role)
+                        if (pi >= 0 && keyIdx >= 0)
+                        {
+                            // LICM read: identifier[index] on a pinned dense
+                            // array, the index straight from the owned unboxed
+                            // local — no scope read, no VM helper
+                            StorePc(opPc);
+                            EmitKeyIntChecks(opPc, () => _il.Emit(OpCodes.Ldloc, own[keyIdx]));
+                            EmitPinnedElemReadTail(pi, opPc);
+                            _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
+                            kinds = Push(KNum); sp++;
+                            break;
+                        }
+                        // generic: the fused op reads receiver and key from
+                        // name sites — the shared TryFastIndex +
+                        // GetElementOrDefault / GetProperty chain. Owned
+                        // values are sourced from the unboxed locals (the
+                        // scope is stale for them inside the region).
+                        StorePc(opPc);
+                        if (pi >= 0) _il.Emit(OpCodes.Ldloc, pinVal[pi]);
+                        else
+                        {
+                            int ri = plan.SiteIndex(objSite);
+                            _il.Emit(OpCodes.Ldloc, own[ri]); Call(MiFromDouble);
+                        }
+                        if (keyIdx >= 0)
+                        {
+                            _il.Emit(OpCodes.Ldloc, own[keyIdx]); Call(MiFromDouble);
+                        }
+                        else
+                        {
+                            // key is a pinned name (object index): the live
+                            // boxed value from the pin local
+                            int ki = plan.PinIndexOf(idxSite.Name);
+                            _il.Emit(OpCodes.Ldloc, pinVal[ki]);
+                        }
+                        Call(MiGetPropDynVals); Stloc(_v1);
+                        PushV1();
+                        kinds = Push(KTagged); sp++;
+                        break;
+                    }
+                    case JsOp.SetPropCells:
+                    {
+                        int objCell = U16(opnd), keyCell = U16(opnd + 2);
+                        int valKind = kinds[sp - 1];
+                        if (plan.SpcAliases.TryGetValue(opPc, out var alias) &&
+                            plan.PinIndexOf(alias.ObjName) is int pinIdx && pinIdx >= 0)
+                        {
+                            // LICM write on the pinned array. The obj cell's
+                            // identifier is provably still the pinned array
+                            // (pins are never stored inside the region), and
+                            // a fresh key alias reads the unboxed index
+                            // local; a boxed key falls back to the cell.
+                            if (valKind == KTagged) PeekTo(_v1, 1);
+                            StorePc(opPc);
+                            if (alias.KeyName != null)
+                            {
+                                int keyOwnIdx = Array.IndexOf(plan.Names, alias.KeyName);
+                                EmitKeyIntChecks(opPc, () => _il.Emit(OpCodes.Ldloc, own[keyOwnIdx]));
+                            }
+                            else
+                            {
+                                // boxed key from the cell: Number + integral
+                                // + in-window checks → _i, else deopt
+                                var deoptL = _il.DefineLabel();
+                                _il.Emit(OpCodes.Ldloc, _cells); _il.Emit(OpCodes.Ldc_I4, keyCell);
+                                LdelemValue(); Stloc(_v2);
+                                Ldloca(_v2); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, deoptL);
+                                Ldloca(_v2); Call(MiGetNumber); Stloc(tD1);
+                                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Ldc_R8, 0.0); _il.Emit(OpCodes.Blt, deoptL);
+                                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Ldc_R8, (double)JsObject.DenseWindowLimit); _il.Emit(OpCodes.Bge, deoptL);
+                                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Conv_I4); _il.Emit(OpCodes.Conv_R8);
+                                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq);
+                                _il.Emit(OpCodes.Brtrue, deoptL);
+                                _il.Emit(OpCodes.Ldloc, tD1); _il.Emit(OpCodes.Conv_I4); _il.Emit(OpCodes.Stloc, _i);
+                                var doneK = _il.DefineLabel();
+                                _il.Emit(OpCodes.Br_S, doneK);
+                                _il.MarkLabel(deoptL);
+                                DeoptTo(opPc);
+                                _il.MarkLabel(doneK);
+                            }
+                            EmitPinnedElemWriteTail(pinIdx, opPc, () => LoadBoxedSlotValue(sp - 1, valKind));
+                            // NET: SetPropCells peeks the value — no abstract change
+                            break;
+                        }
+                        // generic: materialize an unboxed value, then the
+                        // shared helper reads obj/key from the cells the
+                        // spec SpillValues already wrote
+                        if (valKind != KTagged) MaterializeDepth(sp - 1, valKind);
+                        StorePc(opPc);
+                        PeekTo(_v1, 1);
+                        _il.Emit(OpCodes.Ldloc, _cells); _il.Emit(OpCodes.Ldc_I4, objCell); _il.Emit(OpCodes.Ldc_I4, keyCell);
+                        _il.Emit(OpCodes.Ldloc, _v1);
+                        Call(MiSetPropCellsOp);
                         break;
                     }
 
@@ -3035,6 +3941,7 @@ internal static class JsJit
                         _il.Emit(OpCodes.Ldloc, _cells); _il.Emit(OpCodes.Ldc_I4, cell);
                         if (kind == KNum) { _il.Emit(OpCodes.Ldloc, _specD[sp - 1]); Call(MiFromDouble); }
                         else if (kind == KBool) { _il.Emit(OpCodes.Ldloc, _specB[sp - 1]); Call(MiFromBool); }
+                        else if (kind >= KPinBase) { _il.Emit(OpCodes.Ldloc, pinVal[kind - KPinBase]); }
                         else
                         {
                             _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
@@ -3509,11 +4416,14 @@ internal static class JsJit
 
         /// <summary>IC-guarded direct call for JsOp.Call. Guard: callee is
         /// the cached script function AND the caller's scope chain is the
-        /// cached one (the this-derivation is scope-sensitive). Fast path:
-        /// inline argument-array build + the shared CallScriptFunction —
-        /// the exact CallFunction script tail, on a pooled frame. Misses
-        /// run the CallOp helper (which also handles natives, indirect
-        /// eval, and ThisFor) and repopulate.</summary>
+        /// cached one (the this-derivation is scope-sensitive). Fast path
+        /// for 0-3 arguments: the args ride the CIL stack into the
+        /// interpreter's zero-array fast entries (pooled activation scope,
+        /// no JsValue[] build); wider calls build the array inline and run
+        /// the shared CallScriptFunction — the exact CallFunction script
+        /// tail, on a pooled frame. Misses run the CallOp helper (which
+        /// also handles natives, indirect eval, and ThisFor) and
+        /// repopulate.</summary>
         private void EmitCallIC(int opPc, int argc, int nameK)
         {
             var slow = _il.DefineLabel();
@@ -3945,6 +4855,9 @@ internal static class JsJit
         // ── region specialization handles ──────────────────────────────
         private static readonly MethodInfo MiProbeSite = typeof(JsJit).GetMethod(nameof(ProbeSite),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiProbePinSite = typeof(JsJit).GetMethod(nameof(ProbePinSite),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiFromObject = typeof(JsValue).GetMethod("FromObject", new[] { typeof(JsObject) })!;
         private static readonly MethodInfo MiEnsureRegionState = typeof(JsJit).GetMethod(nameof(EnsureRegionState),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
         private static readonly MethodInfo MiSpillRegion = typeof(JsJit).GetMethod(nameof(SpillRegion),

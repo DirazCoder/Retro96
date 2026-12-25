@@ -262,7 +262,11 @@ internal sealed class JsVm
         if (f.Cells is null || f.Cells.Length < cellsNeed) f.Cells = new JsValue[cellsNeed];
         else if (cellsNeed > 0) Array.Clear(f.Cells, 0, cellsNeed);
         if (f.ObjCells is null || f.ObjCells.Length < objCellsNeed) f.ObjCells = new object?[objCellsNeed];
-        else if (objCellsNeed > 0) Array.Clear(f.ObjCells, 0, objCellsNeed);
+        // clear the WHOLE array, not just the compiler-known prefix: the JIT
+        // grows ObjCells beyond objCellsNeed for per-region specialization
+        // states, and a pooled frame must never hand a region a previous
+        // call's sticky-deopt state
+        else Array.Clear(f.ObjCells, 0, f.ObjCells.Length);
 
         f.Code = code;
         f.Scope = scope;
