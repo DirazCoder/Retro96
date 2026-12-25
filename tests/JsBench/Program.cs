@@ -37,6 +37,52 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--page" && args.Length > 1)
+        {
+            // headless page runner: parse an HTML file with the real
+            // DOM bindings (the JsPageTests PageHarness shape), execute
+            // its inline scripts, print their print() output + the JIT
+            // activity counters — DOM-facing probes without the WinForms host.
+            var scope = new Retro96.Engine.Js.JsScope();
+            Retro96.Engine.Js.JsRuntime.PopulateGlobalScope(scope);
+            var canvas = new BrowserCanvas();
+            var interp = new Retro96.Engine.Js.JsInterpreter(scope, null, _ => { }, _ => { },
+                timeLimitMs: 300_000);
+            interp.RegisterRuntimeBuiltins();
+            var state = new DocumentBindingsState { Interpreter = interp, Canvas = canvas };
+            interp.ElementWrapperHook = e => DomBindings.WrapElement(e, state);
+            var output = new System.Text.StringBuilder();
+            scope.Define("print", Retro96.Engine.Js.JsValue.FromFunction(
+                new Retro96.Engine.Js.JsFunction((self, a) =>
+                {
+                    output.AppendLine(string.Join(" ", a.Select(x => x.ToJsString())));
+                    return Retro96.Engine.Js.JsValue.Undefined;
+                }, scope, "print")));
+            var errors = new List<string>();
+            var document = HtmlParser.Parse(File.ReadAllText(args[1]),
+                ParsedUrl.Parse("file://" + Path.GetFullPath(args[1])), new CookieStore(),
+                (doc, src, _) =>
+                {
+                    state.Document = doc;
+                    DomBindings.RegisterAll(scope, doc, new NavigationHistory(), canvas, state);
+                    interp.RegisterRuntimeBuiltins();
+                    try { interp.ExecuteString(src); }
+                    catch (Exception ex) { errors.Add(ex.Message); }
+                    string written = state.WriteBuffer.ToString();
+                    state.WriteBuffer.Clear();
+                    return written;
+                });
+            state.Document = document;
+            Console.WriteLine("OUTPUT:");
+            Console.WriteLine(output.ToString());
+            foreach (var e in errors) Console.WriteLine("SCRIPT ERROR: " + e);
+            if (Retro96.Engine.Js.JsEngineOptions.ExecutionTier == JsExecutionTier.Jit)
+                Console.WriteLine($"jit: compiled={Retro96.Engine.Js.JsJit.StatCompiled} refused={Retro96.Engine.Js.JsJit.StatRefused} " +
+                                  $"attempts={Retro96.Engine.Js.JsJit.StatCompiles} regions={Retro96.Engine.Js.JsJit.StatRegions} " +
+                                  $"runs={Retro96.Engine.Js.JsJit.StatCompiledRuns} osr={Retro96.Engine.Js.JsJit.StatOsr}");
+            return 0;
+        }
+
         if (args.Length > 0 && args[0] == "--execstats" && args.Length > 1)
         {
             Retro96.Engine.Js.JsVm._opStatsEnabled = true;

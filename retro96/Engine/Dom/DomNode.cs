@@ -16,6 +16,16 @@ public enum NodeType { Document, Element, Text, Comment, Doctype }
 /// </summary>
 public abstract class DomNode
 {
+    /// <summary>Cached script-side wrapper (ElementWrapper and friends) —
+    /// the Blink-style 1:1 wrapper cache. Stored ON the node so every
+    /// lookup path (getElementById, document.all[…], parentNode, el.style,
+    /// collections) returns the exact same JsObject in O(1), across
+    /// bindings-state replacements. Cleared never — a node keeps its
+    /// wrapper identity for life, exactly like a real browser's JS wrapper
+    /// (the DOM node keeps the wrapper alive and vice versa; they die
+    /// together).</summary>
+    internal object? ScriptWrapper;
+
     public NodeType      NodeType { get; protected init; }
     public DomNode?      Parent   { get; set; }
     public List<DomNode> Children { get; } = [];
@@ -63,6 +73,12 @@ public abstract class DomNode
             child.Parent.Children.Remove(child);
         child.Parent = this;
         Children.Add(child);
+        // structure revision: the id/name index rebuilds lazily on the
+        // next indexed lookup (removals cannot update it incrementally
+        // without a subtree walk, so they mark the index dirty instead)
+        oldDocument?.MarkStructureChanged();
+        if (!ReferenceEquals(oldDocument, newDocument))
+            newDocument?.MarkStructureChanged();
         if (affectsStyles)
         {
             oldDocument?.MarkStyleRulesChanged();
@@ -102,6 +118,9 @@ public abstract class DomNode
 
         newNode.Parent = this;
         Children.Insert(idx, newNode);
+        oldDocument?.MarkStructureChanged();
+        if (!ReferenceEquals(oldDocument, newDocument))
+            newDocument?.MarkStructureChanged();
         if (affectsStyles)
         {
             oldDocument?.MarkStyleRulesChanged();
@@ -141,6 +160,7 @@ public abstract class DomNode
         if (Children.Remove(child))
         {
             child.Parent = null;
+            document?.MarkStructureChanged();
             if (affectsStyles)
                 document?.MarkStyleRulesChanged();
         }
@@ -202,6 +222,103 @@ public class DomDocument : DomNode
     public long StyleRulesRevision { get; private set; }
 
     internal void MarkStyleRulesChanged() => StyleRulesRevision++;
+
+    // ── structure revision & id/name index (Blink-style) ─────────────
+    // Every tree mutation (AppendChild/InsertBefore/RemoveChild and
+    // id/name attribute writes through the JS bindings) bumps the
+    // revision. The id/name index is rebuilt lazily on the next indexed
+    // lookup — O(doc) once per mutation batch, then O(1) per lookup, so
+    // getElementById and document.all["name"] in loops never walk the
+    // tree. Removing a subtree cannot update the maps incrementally, so
+    // removals (and inserts whose order cannot be pinned) mark the index
+    // dirty; id/name RENAMES of already-indexed elements update the maps
+    // in place (order preserved).
+    internal long StructureRevision { get; private set; }
+
+    internal void MarkStructureChanged() => StructureRevision++;
+
+    internal sealed class IdNameIndex
+    {
+        /// <summary>lowercased id → elements in document order.</summary>
+        public readonly Dictionary<string, List<DomElement>> ById = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>lowercased name → elements in document order.</summary>
+        public readonly Dictionary<string, List<DomElement>> ByName = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>Document order of each indexed element (for merging
+        /// id+name candidates in the order a tree walk would return).</summary>
+        public readonly Dictionary<DomElement, int> Order = new();
+    }
+
+    internal IdNameIndex? _idIndex;
+    internal long _idIndexRevision = -1;
+
+    /// <summary>The live id/name index, rebuilt when the structure
+    /// revision moved since the last build.</summary>
+    internal IdNameIndex IdIndex()
+    {
+        if (_idIndex != null && _idIndexRevision == StructureRevision)
+            return _idIndex;
+        var index = new IdNameIndex();
+        int order = 0;
+        foreach (var el in ElementDescendants())
+        {
+            string? id = el.GetAttr("id");
+            string? name = el.GetAttr("name");
+            if (id == null && name == null) continue;
+            index.Order[el] = order++;
+            if (id != null)
+            {
+                (index.ById.TryGetValue(id.ToLowerInvariant(), out var list)
+                    ? list : index.ById[id.ToLowerInvariant()] = new()).Add(el);
+            }
+            if (name != null)
+            {
+                (index.ByName.TryGetValue(name.ToLowerInvariant(), out var list)
+                    ? list : index.ByName[name.ToLowerInvariant()] = new()).Add(el);
+            }
+        }
+        _idIndex = index;
+        _idIndexRevision = StructureRevision;
+        return index;
+    }
+
+    /// <summary>First element whose id matches EXACTLY, else the first in
+    /// document order matching case-insensitively (the legacy forgiving
+    /// fallback era pages relied on).</summary>
+    public DomElement? GetElementByIdFast(string id)
+    {
+        if (string.IsNullOrEmpty(id)) return null;
+        var index = IdIndex();
+        if (!index.ById.TryGetValue(id.ToLowerInvariant(), out var list))
+            return null;
+        foreach (var el in list)
+            if (string.Equals(el.GetAttr("id"), id, StringComparison.Ordinal))
+                return el;
+        return list.Count > 0 ? list[0] : null;   // CI fallback, doc order
+    }
+
+    /// <summary>First element in DOCUMENT ORDER whose id OR name matches
+    /// the key case-insensitively — the document.all[…]/namedItem lookup
+    /// order. Elements matching both keys are returned once.</summary>
+    public DomElement? FirstByNameOrId(string key)
+    {
+        if (string.IsNullOrEmpty(key)) return null;
+        var index = IdIndex();
+        DomElement? best = null;
+        int bestOrder = int.MaxValue;
+        if (index.ById.TryGetValue(key.ToLowerInvariant(), out var byId))
+            foreach (var el in byId)
+            {
+                int o = index.Order.TryGetValue(el, out int v) ? v : int.MaxValue;
+                if (o < bestOrder) { bestOrder = o; best = el; }
+            }
+        if (index.ByName.TryGetValue(key.ToLowerInvariant(), out var byName))
+            foreach (var el in byName)
+            {
+                int o = index.Order.TryGetValue(el, out int v) ? v : int.MaxValue;
+                if (o < bestOrder) { bestOrder = o; best = el; }
+            }
+        return best;
+    }
 
     public string       Title        { get; set; } = "";
     public ParsedUrl?   BaseUrl      { get; set; }
@@ -282,6 +399,16 @@ public class DomElement : DomNode
     public string TagName { get; }
     public Dictionary<string, string> Attrs { get; } = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Blink-style style-dirty marker: set by script style writes
+    /// (el.style.*, cssText, className) instead of recalculating styles or
+    /// layout synchronously per write. Layout-metric reads (offsetWidth,
+    /// clientWidth, …) and the paint path resolve styles/layout through the
+    /// existing EnsureLayoutForDomRead / script-completion flush; a plain
+    /// repaint reads whatever the last reflow produced. Purely advisory —
+    /// the resolve always recomputes correctly whether or not the flag is
+    /// consulted.</summary>
+    public bool NeedsStyleRecalc { get; internal set; }
+
     // Populated by the style resolver.
     public ComputedStyle? Style { get; set; }
     // Populated by the layout engine.
@@ -339,8 +466,44 @@ public class DomElement : DomNode
         string? previous = GetAttr(name);
         if (string.Equals(previous, value, StringComparison.Ordinal))
             return;
+        bool wasIndexed = string.Equals(name, "id", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(name, "name", StringComparison.OrdinalIgnoreCase);
+        string? previousKey = null;
+        if (wasIndexed)
+            previousKey = previous?.ToLowerInvariant();
         if (value == null) Attrs.Remove(name);
         else Attrs[name] = value;
+        if (wasIndexed)
+        {
+            // keep a built id/name index incrementally correct: re-key the
+            // element in place when it was already indexed, dirty the index
+            // when its document order cannot be pinned cheaply
+            var doc = OwnerDocument();
+            if (doc != null)
+            {
+                var index = doc._idIndex;
+                if (index != null && doc._idIndexRevision == doc.StructureRevision &&
+                    index.Order.ContainsKey(this) && previousKey != null)
+                {
+                    if (index.ById.TryGetValue(previousKey, out var ids))
+                        ids.Remove(this);
+                    if (index.ByName.TryGetValue(previousKey, out var names))
+                        names.Remove(this);
+                    if (value != null)   // rename; a removal just drops the entries
+                    {
+                        string newKey = value.ToLowerInvariant();
+                        if (name.Equals("id", StringComparison.OrdinalIgnoreCase))
+                            (index.ById.TryGetValue(newKey, out var l) ? l : index.ById[newKey] = new()).Add(this);
+                        else
+                            (index.ByName.TryGetValue(newKey, out var l2) ? l2 : index.ByName[newKey] = new()).Add(this);
+                    }
+                }
+                else
+                {
+                    doc.MarkStructureChanged();
+                }
+            }
+        }
         if ((TagName == "style" &&
              name.Equals("media", StringComparison.OrdinalIgnoreCase)) ||
             (TagName == "basefont" &&
