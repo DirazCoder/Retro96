@@ -1857,8 +1857,8 @@ public class JsEngineTests
                 page.EvalString("navigator.userAgent"));
             Check.That(page.EvalString("navigator.appName") == "Microsoft Internet Explorer",
                 "navigator.appName retains its legacy-compatible value");
-            Check.That(page.EvalString("navigator.javaEnabled()") == "true",
-                "navigator.javaEnabled() returns true (applets enabled)");
+            Check.That(page.EvalString("navigator.javaEnabled()") == "false",
+                "navigator.javaEnabled() returns false (no Java runtime)");
             Check.That(page.EvalString("typeof document.all") != "undefined",
                 "document.all exists in the Retro96 union");
             Check.That(page.EvalString("typeof document.layers") != "undefined",

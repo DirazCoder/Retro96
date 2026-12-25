@@ -659,7 +659,6 @@ public static class LayoutEngine
             case "textarea":
             case "object":
             case "embed":
-            case "applet":
             case "hr":
             case "isindex":
             case "canvas":
@@ -800,7 +799,7 @@ public static class LayoutEngine
                 box.Height = parsed.Pixels;
         }
 
-        if (elem.TagName is "img" or "iframe" or "object" or "applet"
+        if (elem.TagName is "img" or "iframe" or "object"
                         or "embed" or "table")
         {
             string align = elem.GetAttrOrDefault("align", "").Trim().ToLowerInvariant();

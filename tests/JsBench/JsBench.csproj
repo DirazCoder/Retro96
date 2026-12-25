@@ -63,7 +63,6 @@
     <Compile Include="../../retro96/Engine/Plugins/PluginContentTransformPolicy.cs" />
     <Compile Include="../../retro96/Engine/Plugins/PluginJsValueCodec.cs" />
     <Compile Include="../../retro96/Engine/Plugins/PluginSandboxProtocol.cs" />
-    <Compile Include="../../retro96/Engine/Java/*.cs" />
     <!-- shell policy surface referenced by the engine sources -->
     <Compile Include="../../retro96/BrowserRuntime.cs" />
     <Compile Include="../../retro96/UserSettings.cs" />

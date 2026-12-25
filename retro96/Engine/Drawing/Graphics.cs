@@ -36,9 +36,7 @@ public sealed class Graphics : IDisposable
     public float DpiX => 96f;
     public float DpiY => 96f;
 
-    // Same-assembly escape hatch for the Java applet engine, which needs
-    // XOR compositing, copyArea and subimage blits that the compatibility-shaped
-    // surface does not model. Nothing outside Retro96.Drawing sees these.
+    // Raw Skia access for work this compatibility-shaped surface does not model.
     internal SKCanvas Canvas => _canvas ?? throw new InvalidOperationException("This Graphics has no drawing canvas.");
     internal Bitmap Bitmap => _bitmap ?? throw new InvalidOperationException("This Graphics is not backed by a Bitmap.");
 

@@ -62,7 +62,6 @@ public sealed class UserSettings
     public bool LoadImages { get; set; } = true;
     public bool EnableJavaScript { get; set; } = true;
     public bool EnableVBScript { get; set; } = true;
-    public bool EnableJavaApplets { get; set; } = true;
     public bool AllowScriptedWindows { get; set; } = true;
 
     // Windows display scaling. Enabled by default so the shell and native
@@ -83,7 +82,6 @@ public sealed class UserSettings
     public int JavaScriptMemoryLimitMb { get; set; } = 10;
     public int JavaScriptMaxCallDepth { get; set; } = 400;
     public int MaxScriptSpliceTokens { get; set; } = 200000;
-    public int JavaMaxCallDepth { get; set; } = 400;
     public bool FollowHttpRedirects { get; set; } = true;
     public bool RequestCompressedResponses { get; set; } = true;
     // HTTP/1.1 validation caching (ETag / If-None-Match / If-Modified-Since,
@@ -142,7 +140,6 @@ public sealed class UserSettings
         LoadImages = LoadImages,
         EnableJavaScript = EnableJavaScript,
         EnableVBScript = EnableVBScript,
-        EnableJavaApplets = EnableJavaApplets,
         AllowScriptedWindows = AllowScriptedWindows,
         HighDpiScaleMode = HighDpiScaleMode,
         DefaultPageZoomPercent = DefaultPageZoomPercent,
@@ -157,7 +154,6 @@ public sealed class UserSettings
         JavaScriptMemoryLimitMb = JavaScriptMemoryLimitMb,
         JavaScriptMaxCallDepth = JavaScriptMaxCallDepth,
         MaxScriptSpliceTokens = MaxScriptSpliceTokens,
-        JavaMaxCallDepth = JavaMaxCallDepth,
         FollowHttpRedirects = FollowHttpRedirects,
         RequestCompressedResponses = RequestCompressedResponses,
         EnableHttpCache = EnableHttpCache,
@@ -255,9 +251,6 @@ public sealed class UserSettings
                     case "vbscript.enabled":
                         s.EnableVBScript = ParseBool(value, s.EnableVBScript);
                         break;
-                    case "java.applets.enabled":
-                        s.EnableJavaApplets = ParseBool(value, s.EnableJavaApplets);
-                        break;
                     case "scriptedwindows.enabled":
                         s.AllowScriptedWindows = ParseBool(value, s.AllowScriptedWindows);
                         break;
@@ -304,10 +297,6 @@ public sealed class UserSettings
                     case "html.maxscriptsplicetokens":
                         if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int maxScriptSpliceTokens))
                             s.MaxScriptSpliceTokens = maxScriptSpliceTokens;
-                        break;
-                    case "java.maxcalldepth":
-                        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int javaMaxCallDepth))
-                            s.JavaMaxCallDepth = javaMaxCallDepth;
                         break;
                     case "network.redirects":
                         s.FollowHttpRedirects = ParseBool(value, s.FollowHttpRedirects);
@@ -406,7 +395,6 @@ public sealed class UserSettings
         sb.AppendLine("Images.Enabled=" + BoolText(LoadImages));
         sb.AppendLine("JavaScript.Enabled=" + BoolText(EnableJavaScript));
         sb.AppendLine("VBScript.Enabled=" + BoolText(EnableVBScript));
-        sb.AppendLine("Java.Applets.Enabled=" + BoolText(EnableJavaApplets));
         sb.AppendLine("ScriptedWindows.Enabled=" + BoolText(AllowScriptedWindows));
         sb.AppendLine("UI.HighDpi=" + BoolText(HighDpiScaleMode));
         sb.AppendLine("UI.DefaultPageZoom=" + DefaultPageZoomPercent.ToString(CultureInfo.InvariantCulture));
@@ -421,7 +409,6 @@ public sealed class UserSettings
         sb.AppendLine("JavaScript.MemoryLimitMb=" + JavaScriptMemoryLimitMb.ToString(CultureInfo.InvariantCulture));
         sb.AppendLine("JavaScript.MaxCallDepth=" + JavaScriptMaxCallDepth.ToString(CultureInfo.InvariantCulture));
         sb.AppendLine("Html.MaxScriptSpliceTokens=" + MaxScriptSpliceTokens.ToString(CultureInfo.InvariantCulture));
-        sb.AppendLine("Java.MaxCallDepth=" + JavaMaxCallDepth.ToString(CultureInfo.InvariantCulture));
         sb.AppendLine("Network.Redirects=" + BoolText(FollowHttpRedirects));
         sb.AppendLine("Network.CompressedResponses=" + BoolText(RequestCompressedResponses));
         sb.AppendLine("Network.HttpCache=" + BoolText(EnableHttpCache));
@@ -529,7 +516,6 @@ public sealed class UserSettings
         s.JavaScriptMemoryLimitMb = Math.Clamp(s.JavaScriptMemoryLimitMb, 1, 512);
         s.JavaScriptMaxCallDepth = Math.Clamp(s.JavaScriptMaxCallDepth, 32, 2000);
         s.MaxScriptSpliceTokens = Math.Clamp(s.MaxScriptSpliceTokens, 1000, 2_000_000);
-        s.JavaMaxCallDepth = Math.Clamp(s.JavaMaxCallDepth, 32, 2000);
         s.MaxHttpRedirects = Math.Clamp(s.MaxHttpRedirects, 0, 20);
         s.HttpConnectTimeoutSeconds = Math.Clamp(s.HttpConnectTimeoutSeconds, 1, 120);
         s.HttpResponseTimeoutSeconds = Math.Clamp(s.HttpResponseTimeoutSeconds, 1, 300);

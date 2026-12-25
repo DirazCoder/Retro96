@@ -775,7 +775,6 @@ public partial class Form1 : Form
         _settings.LoadImages = updated.LoadImages;
         _settings.EnableJavaScript = updated.EnableJavaScript;
         _settings.EnableVBScript = updated.EnableVBScript;
-        _settings.EnableJavaApplets = updated.EnableJavaApplets;
         _settings.AllowScriptedWindows = updated.AllowScriptedWindows;
         _settings.HighDpiScaleMode = updated.HighDpiScaleMode;
         _settings.DefaultPageZoomPercent = updated.DefaultPageZoomPercent;
@@ -790,7 +789,6 @@ public partial class Form1 : Form
         _settings.JavaScriptMemoryLimitMb = updated.JavaScriptMemoryLimitMb;
         _settings.JavaScriptMaxCallDepth = updated.JavaScriptMaxCallDepth;
         _settings.MaxScriptSpliceTokens = updated.MaxScriptSpliceTokens;
-        _settings.JavaMaxCallDepth = updated.JavaMaxCallDepth;
         _settings.FollowHttpRedirects = updated.FollowHttpRedirects;
         _settings.RequestCompressedResponses = updated.RequestCompressedResponses;
         _settings.MaxHttpRedirects = updated.MaxHttpRedirects;
@@ -1603,9 +1601,7 @@ public partial class Form1 : Form
             LastModified = DocumentBindingsState.ResolveLastModified(url, responseLastModified),
             Referrer = "",
             EmbeddedScriptInfoResolver = _canvas.EmbeddedScriptInfoResolver,
-            EmbeddedScriptCall = _canvas.EmbeddedScriptCall,
-            JavaAppletScriptMemberResolver = _canvas.ResolveJavaAppletScriptMember,
-            JavaAppletScriptMemberSetter = _canvas.SetJavaAppletScriptMember
+            EmbeddedScriptCall = _canvas.EmbeddedScriptCall
         };
         _jsInterpreter.ElementWrapperHook =
             e => DomBindings.WrapElement(e, _jsState);
@@ -2226,9 +2222,7 @@ public partial class Form1 : Form
             LastModified = DocumentBindingsState.ResolveLastModified(view.Document?.BaseUrl),
             Referrer = "",
             EmbeddedScriptInfoResolver = _canvas.EmbeddedScriptInfoResolver,
-            EmbeddedScriptCall = _canvas.EmbeddedScriptCall,
-            JavaAppletScriptMemberResolver = _canvas.ResolveJavaAppletScriptMember,
-            JavaAppletScriptMemberSetter = _canvas.SetJavaAppletScriptMember
+            EmbeddedScriptCall = _canvas.EmbeddedScriptCall
         };
         interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, state);
         interpreter.RegisterRuntimeBuiltins();
@@ -2295,7 +2289,6 @@ public partial class Form1 : Form
         // before the new document is installed so no stale GPU composition
         // survives the navigation.
         _canvas.ClearChildFrames(view);
-        _canvas.StopJavaAppletsForDocument(view.Document);
         view.Document = content.Document;
         view.RootBox = content.RootBox;
         view.Url = content.AbsoluteUrl;
@@ -2310,7 +2303,6 @@ public partial class Form1 : Form
         // Timers scheduled by frame scripts are driven by the canvas's
         // JS timer tick.
         view.Interpreter = frameInterpreter;
-        _canvas.PrepareJavaAppletsAsync(content.Document, frameInterpreter);
         UpdateNavigationButtons();
 
         // window.onload + element onload.
@@ -3593,7 +3585,6 @@ public partial class Form1 : Form
         }
     }
 
-
     private static string Retro96HomePageHtml()
     {
         return @"<!DOCTYPE HTML PUBLIC ""-//W3C//DTD HTML 3.2 Final//EN"">
@@ -3653,7 +3644,7 @@ public partial class Form1 : Form
             "<center><img src=\"" + logoUri + "\" alt=\"Retro96 logo\"><h2>Retro96 Browser</h2>" +
             "<p>A retro browser for the web as it was in 1999.</p>" +
             "<p><font size=\"-1\" color=\"#606060\">HTML 4.01 · CSS2 · DOM Level 1 · ES3 JavaScript · " +
-            "VBScript 5.0 · Java applets</font></p>" +
+            "VBScript 5.0</font></p>" +
             "</center></body></html>";
     }
 
@@ -3867,7 +3858,7 @@ open <b>History &gt; Show All History</b> to browse the full list.</p>
 <li><b>Compatibility:</b> select <b>Retro96 Engine</b>, <b>Internet Explorer 5</b>, or <b>Netscape Navigator 4.7</b>. Some older sites work better with a particular profile; reload after changing it.</li>
 <li><b>Appearance:</b> set the canvas background. Page-authored background colors remain in effect when using the default option.</li>
 <li><b>Security:</b> choose a trust level. High is strictest and blocks some legacy features; Medium is balanced; Low is intended for trusted pages and allows broader compatibility.</li>
-<li><b>Advanced:</b> independently tune stylesheets, frames, forms, scripts, applets, networking, and legacy effects. Settings that conflict with the selected security level may still be blocked.</li>
+<li><b>Advanced:</b> independently tune stylesheets, frames, forms, scripts, networking, and legacy effects. Settings that conflict with the selected security level may still be blocked.</li>
 </ul>
 <p>Choose <b>Apply</b> to keep preference changes. If a site looks different after changing its engine or loading options, reload the page.</p>
 
@@ -3876,7 +3867,7 @@ open <b>History &gt; Show All History</b> to browse the full list.</p>
 <li>Try another engine profile in <b>Preferences &gt; Compatibility</b>, then reload.</li>
 <li>If a page is slow or its images are not needed, turn on <b>File &gt; Text-Only mode</b>. This stops image loading; turn it off to restore images.</li>
 <li>Choose <b>Tools &gt; Reload Without Cache</b> to request the page and images again without the current cached resources.</li>
-<li>Some older pages need JavaScript, VBScript, frames, or applets enabled in Preferences. These options are configurable, but security settings can take precedence.</li>
+<li>Some older pages need JavaScript, VBScript, or frames enabled in Preferences. These options are configurable, but security settings can take precedence.</li>
 <li>Retro96 targets classic web technology. Modern sites may depend on features it does not implement, so they may be incomplete or unusable.</li>
 </ul>
 
@@ -3899,7 +3890,6 @@ Choose <b>Help &gt; About Retro96</b> for browser information.</p>
 </body>
 </html>
 """;
-
 
     private SKBitmap LoadEmbeddedAsset(string resourceName)
     {
@@ -3953,7 +3943,6 @@ Choose <b>Help &gt; About Retro96</b> for browser information.</p>
             DebugLog.WriteException("LoadThrobberGif", ex);
         }
     }
-
 
     private void SetAppIcon()
     {

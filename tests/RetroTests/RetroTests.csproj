@@ -56,8 +56,6 @@
     <Compile Include="../../retro96/Engine/Plugins/PluginContentTransformPolicy.cs" />
     <Compile Include="../../retro96/Engine/Plugins/PluginJsValueCodec.cs" />
     <Compile Include="../../retro96/Engine/Plugins/PluginSandboxProtocol.cs" />
-    <!-- Java 1.1 applet engine (JavaEngineTests.cs; class fixtures in html-websites/java) -->
-    <Compile Include="../../retro96/Engine/Java/*.cs" />
     <!-- test sources -->
     <Compile Include="TestHelpers.cs" />
     <Compile Include="JavaEngineTests.cs" />

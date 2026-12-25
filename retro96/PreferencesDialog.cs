@@ -23,7 +23,6 @@ internal sealed class PreferencesDialog : Form
     private readonly CheckBox _images = new();
     private readonly CheckBox _javascript = new();
     private readonly CheckBox _vbscript = new();
-    private readonly CheckBox _javaApplets = new();
     private readonly CheckBox _highDpiScaleMode = new();
     private readonly CheckBox _scriptWindows = new();
     private readonly TrackBar _trust = new();
@@ -57,7 +56,6 @@ internal sealed class PreferencesDialog : Form
     private readonly NumericUpDown _jsMemoryLimitMb = new();
     private readonly NumericUpDown _jsMaxCallDepth = new();
     private readonly NumericUpDown _scriptSpliceTokens = new();
-    private readonly NumericUpDown _javaMaxCallDepth = new();
     private readonly NumericUpDown _maxRedirects = new();
     private readonly NumericUpDown _connectTimeoutSeconds = new();
     private readonly NumericUpDown _responseTimeoutSeconds = new();
@@ -468,13 +466,6 @@ internal sealed class PreferencesDialog : Form
             AdvancedNumber(_scriptSpliceTokens, "document.write script-splice token limit", 1000, 2000000,
                 "Maximum token count accepted when document.write inserts markup during parsing.")
         }));
-        list.Controls.Add(AdvancedCategory("Java", new Control[]
-        {
-            AdvancedToggle(_javaApplets, "Enable Java applets",
-                "Runs Java 1.0/1.1 bytecode plus selected later runtime APIs in Retro96's built-in interpreter (no external JRE). High trust mode always blocks applets."),
-            AdvancedNumber(_javaMaxCallDepth, "Java maximum call depth", 32, 2000,
-                "Maximum nested method calls in the built-in Java interpreter.")
-        }));
         list.Controls.Add(AdvancedCategory("Networking", new Control[]
         {
             AdvancedToggle(_followRedirects, "Follow HTTP redirects",
@@ -719,7 +710,6 @@ internal sealed class PreferencesDialog : Form
         _images.Checked = _settings.LoadImages;
         _javascript.Checked = _settings.EnableJavaScript;
         _vbscript.Checked = _settings.EnableVBScript;
-        _javaApplets.Checked = _settings.EnableJavaApplets;
         _scriptWindows.Checked = _settings.AllowScriptedWindows;
         _highDpiScaleMode.Checked = _settings.HighDpiScaleMode;
         _defaultPageZoom.SelectedItem = $"{_settings.DefaultPageZoomPercent}%";
@@ -749,7 +739,6 @@ internal sealed class PreferencesDialog : Form
         _jsMemoryLimitMb.Value = _settings.JavaScriptMemoryLimitMb;
         _jsMaxCallDepth.Value = _settings.JavaScriptMaxCallDepth;
         _scriptSpliceTokens.Value = _settings.MaxScriptSpliceTokens;
-        _javaMaxCallDepth.Value = _settings.JavaMaxCallDepth;
         _maxRedirects.Value = _settings.MaxHttpRedirects;
         _connectTimeoutSeconds.Value = _settings.HttpConnectTimeoutSeconds;
         _responseTimeoutSeconds.Value = _settings.HttpResponseTimeoutSeconds;
@@ -777,7 +766,6 @@ internal sealed class PreferencesDialog : Form
         target.LoadImages = _images.Checked;
         target.EnableJavaScript = _javascript.Checked;
         target.EnableVBScript = _vbscript.Checked;
-        target.EnableJavaApplets = _javaApplets.Checked;
         target.AllowScriptedWindows = _scriptWindows.Checked;
         target.HighDpiScaleMode = _highDpiScaleMode.Checked;
         target.DefaultPageZoomPercent = int.TryParse(
@@ -809,7 +797,6 @@ internal sealed class PreferencesDialog : Form
         target.JavaScriptMemoryLimitMb = decimal.ToInt32(_jsMemoryLimitMb.Value);
         target.JavaScriptMaxCallDepth = decimal.ToInt32(_jsMaxCallDepth.Value);
         target.MaxScriptSpliceTokens = decimal.ToInt32(_scriptSpliceTokens.Value);
-        target.JavaMaxCallDepth = decimal.ToInt32(_javaMaxCallDepth.Value);
         target.MaxHttpRedirects = decimal.ToInt32(_maxRedirects.Value);
         target.HttpConnectTimeoutSeconds = decimal.ToInt32(_connectTimeoutSeconds.Value);
         target.HttpResponseTimeoutSeconds = decimal.ToInt32(_responseTimeoutSeconds.Value);
@@ -871,25 +858,24 @@ internal sealed class PreferencesDialog : Form
                 _trustDetails.Text =
                     "No page-directed file access. No Process/IO/Reflection capability. " +
                     "Images stay host-mediated and checked before decode; scripted new windows are blocked. " +
-                    "Child processes are blocked and the worker is Job-object isolated. VBScript and Java applets are blocked regardless of their Advanced settings. 8 MiB image ceiling.";
+                    "Child processes are blocked and the worker is Job-object isolated. VBScript is blocked regardless of their Advanced settings. 8 MiB image ceiling.";
                 break;
             case TrustMode.Medium:
                 _trustTitle.Text = "Medium — balanced";
                 _trustDetails.Text =
                     "Still denies page-directed local file access and keeps all site networking/image fetching in the host broker. " +
-                    "Scripted windows are allowed by their preference; JavaScript, VBScript, and Java applets have independent Advanced settings. Child-process creation is blocked. 16 MiB image ceiling.";
+                    "Scripted windows are allowed by their preference; JavaScript and VBScript have independent Advanced settings. Child-process creation is blocked. 16 MiB image ceiling.";
                 break;
             default:
                 _trustTitle.Text = "Low — trusted / compatibility";
                 _trustDetails.Text =
                     "Compatibility first. Page-directed file URLs/resources are allowed and network bypasses the host broker. " +
-                    "JavaScript, VBScript, and Java applet availability are controlled independently in Advanced. Scripts expose no .NET file/process API, and the worker remains separately process-isolated. 32 MiB image ceiling.";
+                    "JavaScript and VBScript availability are controlled independently in Advanced. Scripts expose no .NET file/process API, and the worker remains separately process-isolated. 32 MiB image ceiling.";
                 break;
         }
         _hostImageCheck.Checked = mode == TrustMode.High || _hostImageCheck.Checked;
         _hostImageCheck.Enabled = mode != TrustMode.High;
         _scriptWindows.Enabled = mode != TrustMode.High;
-        _javaApplets.Enabled = mode != TrustMode.High;
     }
 
     private TabPage NewTab(string text) => new(text) { Padding = new Padding(14), AutoScroll = true };

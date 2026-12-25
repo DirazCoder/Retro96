@@ -108,7 +108,7 @@ public partial class Form1
 
         layout.Controls.Add(new Label
         {
-            Text = "A hand-built browser for the web as it was in 1999, with classic HTML and CSS, JavaScript and VBScript, and a built-in Java applet runtime. Made for exploring the early web and keeping its sites working.",
+            Text = "A hand-built browser for the web as it was in 1999, with classic HTML and CSS, JavaScript and VBScript. Made for exploring the early web and keeping its sites working.",
             Dock = DockStyle.Fill,
             TextAlign = ContentAlignment.TopCenter,
             Font = Font,

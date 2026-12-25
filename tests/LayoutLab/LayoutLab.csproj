@@ -92,23 +92,7 @@
     <Compile Include="../../retro96/Engine/Plugins/PluginContentTransformPolicy.cs" />
     <Compile Include="../../retro96/Engine/Plugins/PluginJsValueCodec.cs" />
     <Compile Include="../../retro96/Engine/Plugins/PluginSandboxProtocol.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaAppletHost.cs" />
     <Compile Include="../../retro96/LegacyMidi.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaApplet.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaRuntime.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaInterpreter.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaClassFile.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaAwt.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaAwtComponent.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaAwtEvents.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaAwtGraphics.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaComponentBridge.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaStdlib.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaStdlibWrappers.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaUtil.cs" />
-    <Compile Include="../../retro96/Engine/Java/JavaAppletAudio.cs" />
-    <Compile Include="../../retro96/Engine/Java/BuiltinJavaDeclarations.cs" />
-    <Compile Include="../../retro96/Engine/Java/BuiltinJavaLibrary.cs" />
     <!-- shell policy surface referenced by the engine sources -->
     <Compile Include="../../retro96/BrowserRuntime.cs" />
     <Compile Include="../../retro96/UserSettings.cs" />

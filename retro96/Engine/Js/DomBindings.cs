@@ -577,8 +577,6 @@ public sealed class DocumentBindingsState
     /// <summary>Host-managed legacy &lt;embed&gt; script bridge. The JS engine only sees typed values and async promise facades.</summary>
     public Func<DomElement, (string ScriptName, IReadOnlyList<string> Methods)?>? EmbeddedScriptInfoResolver;
     public Func<DomElement, string, IReadOnlyList<Retro96.Plugins.JsValue>, Task<Retro96.Plugins.JsValue>>? EmbeddedScriptCall;
-    public Func<DomElement, string, JsInterpreter, JsValue?>? JavaAppletScriptMemberResolver;
-    public Func<DomElement, string, JsInterpreter, JsValue, bool>? JavaAppletScriptMemberSetter;
 }
 
 /// <summary>
@@ -645,13 +643,6 @@ public static class DomBindings
             string? nm = img.GetAttr("name");
             if (!string.IsNullOrEmpty(nm) && !windowObj.HasOwn(nm))
                 windowObj.Set(nm, JsValue.FromObject(WrapElement(img, state)));
-        }
-        foreach (var applet in document.ElementDescendants().Where(Retro96.Engine.Java.JavaAppletHost.IsJavaElement))
-        {
-            string? nm = applet.GetAttr("name");
-            nm = !string.IsNullOrEmpty(nm) ? nm : applet.GetAttr("id");
-            if (!string.IsNullOrEmpty(nm) && !windowObj.HasOwn(nm))
-                windowObj.Set(nm, JsValue.FromObject(WrapElement(applet, state)));
         }
 
         if (BrowserRuntime.SupportsInternetExplorerLegacy)
@@ -1085,11 +1076,9 @@ public static class DomBindings
         n.Set("language", JsValue.From("en"));
         n.Set("platform", JsValue.From("Win32"));
         n.Set("cookieEnabled", JsValue.From(BrowserRuntime.CookiesEnabled));
-        // navigator.javaEnabled() — the 1999 host surface (IE5: true with the
-        // MS VM installed; NS4.7: true with the bundled JVM). Always false
-        // when applets are disabled in Preferences or High trust mode.
+        // Retro96 has no Java runtime.
         n.Set("javaEnabled", JsValue.FromFunction(new JsFunction(
-            (self, args) => JsValue.From(BrowserRuntime.JavaAppletsEnabled),
+            (self, args) => JsValue.From(false),
             scope, "javaEnabled")));
 
         // navigator.plugins[] / mimeTypes[] — era-flavoured static tables
@@ -1766,8 +1755,6 @@ public static class DomBindings
             var byName = index.ByName.GetValueOrDefault(name) ?? Enumerable.Empty<DomElement>();
             var matches = byId.Concat(byName).OrderBy(e => index.Order.GetValueOrDefault(e, int.MaxValue));
 
-            var applet = matches.FirstOrDefault(Retro96.Engine.Java.JavaAppletHost.IsJavaElement);
-            if (applet != null) return applet;
             if (BrowserRuntime.SupportsInternetExplorerLegacy) return matches.FirstOrDefault();
 
             // Netscape exposes only forms and images, by exact-case name.
@@ -2763,10 +2750,6 @@ public static class DomBindings
 
         public override JsValue Get(string name)
         {
-            if (Retro96.Engine.Java.JavaAppletHost.IsJavaElement(_element) &&
-                _state?.Interpreter is { } interpreter &&
-                _state.JavaAppletScriptMemberResolver?.Invoke(_element, name, interpreter) is { } appletMember)
-                return appletMember;
 
             if (name == "className")
                 return JsValue.From(_element.GetAttr("class") ?? "");
@@ -3328,10 +3311,6 @@ public static class DomBindings
 
         public override void Set(string name, JsValue value)
         {
-            if (Retro96.Engine.Java.JavaAppletHost.IsJavaElement(_element) &&
-                _state?.Interpreter is { } interpreter &&
-                _state.JavaAppletScriptMemberSetter?.Invoke(_element, name, interpreter, value) == true)
-                return;
 
             // Keep IE3's DOM intentionally old in both reads and writes.
             if (BrowserRuntime.IsInternetExplorer3 &&

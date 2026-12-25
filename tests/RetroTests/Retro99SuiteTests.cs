@@ -643,7 +643,7 @@ public class Retro99SuiteTests
         string host = TextOf(page.Document, "r2") ?? "";
         Check.That(host.Contains("userAgent=Mozilla/4.0 (compatible; MSIE 5.0; Windows 98)"),
             "default persona advertises the IE5 UA", host);
-        Check.That(host.Contains("javaEnabled=true"), "navigator.javaEnabled() works");
+        Check.That(host.Contains("javaEnabled=false"), "navigator.javaEnabled() works");
         Check.That(host.Contains("screen="), "screen object reads");
         Check.That(host.Contains("escape=a%20b%26c") || host.Contains("escape=a+b%26c") ||
                   host.Contains("escape=a%20b%26c"),
