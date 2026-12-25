@@ -1,6 +1,6 @@
 # Retro96 → 1999
 
-A from-scratch browser engine that renders the web the way it looked in **1999** — upgraded from the original 1996 engine to the full IE5 / Netscape 4.7 era: HTML 4.01, CSS2, DOM Level 1, the IE5 DHTML object model AND the Navigator 4.7 layer DOM, JScript 5.0 / JavaScript 1.3 (ES3), a native VBScript 5.0 engine, and HTTP/1.1. Not "mostly." Not "quirks mode close enough." Actually correctly — frames, table layouts, the whole cursed thing. It runs Java applets on a from-scratch JVM (parked at 1996 compatibility on purpose).
+A from-scratch browser engine that renders the web the way it looked in **1999** — upgraded from the original 1996 engine to the full IE5 / Netscape 4.7 era: HTML 4.01, CSS2, DOM Level 1, the IE5 DHTML object model AND the Navigator 4.7 layer DOM, JScript 5.0 / JavaScript 1.3 (ES3), a native VBScript 5.0 engine, and HTTP/1.1. Not "mostly." Not "quirks mode close enough." Actually correctly — frames, table layouts, the whole cursed thing. No Java: `<applet>` shows its fallback content.
 
 **The engine speaks in personas.** The default is Internet Explorer 5 (March 1999): `document.all`, the DHTML object model, the IE5 box model (width includes padding and border), JScript 5.0 and HTTP/1.1 with keep-alive and 304 validation caching. Switch to the Netscape Navigator 4.7 persona and `document.all` disappears while `document.layers`, the capture event model and JavaScript 1.3 take over — pages sniff `document.all` then `document.layers` then `getElementById`, and each persona exposes exactly one branch. The native Retro96 Engine mode keeps the compatibility union of everything.
 
@@ -8,7 +8,7 @@ Built for fun. Runs on Windows. Has no chill.
 
 ![Retro96 home page](docs/retro96-homepage.png)
 
-> ⚠️ **WARNING: this is a big, real browser engine, not a toy.** This checkout contains about 99k lines across tracked text files, including about 92k lines in source-code files — a hand-written HTML tokenizer/parser, CSS parser + selector engine + style resolver, block/inline/table layout, ES3 JavaScript and VBScript 1.0 engines, a Java applet interpreter with selected later-runtime compatibility, networking, and a Skia-backed renderer. If you don't already know C# and have never touched how a browser turns HTML into pixels, this is not a good first project to jump into — you'll spend most of your time lost in `Layout/`, `Js/`, `Vbs/` and `Java/` instead of shipping anything. Poke around the code out of curiosity, sure, but come in expecting a real codebase, not a weekend script.
+> ⚠️ **WARNING: this is a big, real browser engine, not a toy.** This checkout contains about 99k lines across tracked text files, including about 92k lines in source-code files — a hand-written HTML tokenizer/parser, CSS parser + selector engine + style resolver, block/inline/table layout, ES3 JavaScript and VBScript 5.0 engines, networking, and a Skia-backed renderer. If you don't already know C# and have never touched how a browser turns HTML into pixels, this is not a good first project to jump into — you'll spend most of your time lost in `Layout/`, `Js/` and `Vbs/` instead of shipping anything. Poke around the code out of curiosity, sure, but come in expecting a real codebase, not a weekend script.
 
 ## Why does this exist
 
@@ -42,7 +42,7 @@ Modern browsers in quirks mode still "helpfully" fix things they shouldn't touch
 
 ### DOM-0 scripting that isn't dead
 
-`document.formName.fieldName`. `window.status`. The live clock JavaScript that was on every personal homepage in 1999. The Bravenet counter. The guestbook form. Retro96 implements the era's DOM-0 scripting and includes a separate VBScript 1.0 engine for classic `<script language="VBScript">` pages. wild concept
+`document.formName.fieldName`. `window.status`. The live clock JavaScript that was on every personal homepage in 1999. The Bravenet counter. The guestbook form. Retro96 implements the era's DOM-0 scripting and includes a separate VBScript 5.0 engine for classic `<script language="VBScript">` pages. wild concept
 
 The VBScript engine is a native parser and interpreter, not a VBScript-to-JavaScript translator, upgraded from 1.0 to the full IE5-era **5.0** surface: `Class` with `Property Get/Let/Set`, `Public`/`Private`, `Class_Initialize`/`Class_Terminate`, `Set x = New`, `Me`, `With..End With`, `Eval` (comparison semantics), `Execute`/`ExecuteGlobal`, `GetRef`, the `VBScript.RegExp` object (`Test`/`Replace`/`Execute` with Matches), `Array`/`Filter`, `Debug.Write`, `Err.HelpFile`/`HelpContext`, and the ScriptEngine* version probes reporting 5.0.6325. It supports classic procedures and functions, Variants, arrays, runtime error handling, and the full intrinsic function set. Each document uses a persistent session so procedures and globals can be shared between VBScript blocks, and browser event handlers can call VBScript procedures. Browser-hosted scripts use browser dialogs and named document/form controls; Windows Script Host objects are intentionally not exposed to pages.
 
@@ -63,53 +63,6 @@ The sandbox is what you'd expect from something running arbitrary third-party co
 What a plugin can touch, gated behind explicit manifest permissions: reading and navigating the browser, adding UI (menu items, toolbar buttons, panels — constrained widgets, not raw WinForms controls handed to a stranger's code), making network requests, sandboxed file storage, key/value storage, clipboard access, sandbox-relative audio playback, OS notifications, and file pickers. The plugin permission reference is maintained in the [Retro96 Plugin SDK README](https://github.com/DirazCoder/Retro96-plugin-sdk#permission-reference), and the host only grants what a plugin actually asked for in `plugin.json` and what you actually approved.
 
 ---
-
-### Java applets
-
-Retro96 runs Java applets. It does not have an external JVM. There's no `java.exe` behind the curtain and no JRE to install. `Engine/Java/` is 8,919 tracked lines of C# that parse `.class` files and execute the bytecode directly, with the `java.*` classes an applet expects written from scratch underneath. Yes, really. I wrote a JVM to make a 1996 scrolling-text banner work
-
-The bytecode/class-file target is Java 1.0/1.1: the parser accepts class-file version 45.0 through 45.3. Alongside that period-correct core, the built-in runtime deliberately includes selected later library/API conveniences needed by some later retro applets (for example `StringBuilder` and selected later exception types). That compatibility does not mean newer class-file formats are accepted: Java 1.2+ `.class` files are rejected with an explicit unsupported-version error. Compiling an applet for this interpreter? Target Java 1.1 bytecode.
-
-Applets load the way they did back then, through any of three tags:
-
-```html
-<applet code="MyApplet.class" width="300" height="200">
-  <param name="speed" value="5">
-</applet>
-
-<embed code="MyApplet.class" width="300" height="200">
-
-<object classid="java:MyApplet.class" width="300" height="200"></object>
-```
-
-`CODEBASE` resolves against the page URL. `ARCHIVE` pulls classes out of `.jar`/`.zip` files (comma or space separated). `<param>` values come back through `getParameter()`. Class lookup checks the archive first, then tries fetching `Foo.class` from the codebase.
-
-What works:
-
-- **Bytecode.** The whole JDK 1.1 instruction set: `jsr`/`ret` for `finally`, `tableswitch`/`lookupswitch`, `wide`, `multianewarray`, `invokeinterface`, exception tables, static initializers, and `synchronized` (real monitors underneath). A failing static initializer marks the class as permanently broken, same as a real JVM. `invokedynamic` gets rejected, since it isn't valid in 45.x class files.
-- **`java.lang`.** `Object`, `Class`, `String`, `StringBuffer`, `Math`, `System` (with `arraycopy`), the numeric wrappers, `Character`, `Thread`, and the standard exception hierarchy. Threads are real OS threads.
-- **`java.util`.** `Vector`, `Stack`, `Hashtable`, `Enumeration`, `Random`, `Date`. `Random` uses the JDK's own linear congruential generator, so seeded sequences are meant to match.
-- **`java.awt`.** `Graphics` (drawing, clipping, XOR mode, translation), `Color`, `Font`/`FontMetrics`, `Image` and `MediaTracker`, offscreen buffers, `Polygon`, and the geometry classes. Widgets too: `Button`, `Label`, `TextField`, `TextArea`, `Checkbox`, `Choice`, `List`, `Scrollbar`, laid out by `FlowLayout`, `BorderLayout` and `GridLayout`. They're drawn plainly, rectangles and text with no 3D bevels, so don't expect them to look like Windows 95 buttons.
-- **The 1.1 event model.** `MouseListener`, `MouseMotionListener`, `KeyListener`, `ActionListener`, `ItemListener`, `FocusListener`. The 1.0 `Event` constants are still there for older applets.
-- **`java.applet`.** The `init` / `start` / `stop` / `destroy` lifecycle, document-and-frame-shared `AppletContext` lookup/enumeration, `showStatus`, `showDocument`, `getImage`, and asynchronous `AudioClip` play/loop/stop.
-- **Applet audio.** WAVE PCM/float, AU encodings 1–6, AIFF/AIFC (`NONE`, `twos`, `sowt`, `ulaw`, `fl32`/`FL32`, `fl64`), and Standard MIDI playback. MIDI uses Windows MCI; playback still depends on the Windows MIDI services/device being available.
-- **LiveConnect.** Page scripts can access named applets and supported public Java fields/methods. Applets can use `netscape.javascript.JSObject` for window/member/slot access, calls, and evaluation, with Java/JavaScript object and array proxies for supported values.
-- **Applet-to-applet calls.** Applets across the top document and its frames share host lookup/enumeration; `getApplet()` / `getApplets()` return live instances, and virtual calls dispatch to the owning applet VM. Stopping a document cleans up only that document's applets.
-
-Applets are painted into the page like any other replaced element, and mouse and keyboard input reaches them through the same hit-testing as the rest of the browser.
-
-#### What doesn't work
-
-Some of this is unfinished. Some is on purpose. Better to know up front.
-
-- **No 1.2+ bytecode.** Covered above. Selected later runtime APIs are provided for compatibility, but Java 1.2+ class-file formats, Swing, and the collections framework are not supported.
-- **Not a complete historical JVM or browser plugin.** The implementation targets common Java 1.0/1.1 applets, not every JDK class, browser-specific LiveConnect conversion, plugin quirk, audio codec, or applet lifecycle edge case. LiveConnect only bridges the supported Java and JavaScript value/member shapes; this is not a promise of full Netscape/IE-era compatibility.
-- **Barely any `java.io` or `java.net`.** `URL`, `PrintStream` and the common exceptions exist. No streams, no sockets. An applet that phones home over a raw socket won't work.
-- **`SecurityManager` is a stub.** `checkPermission` does nothing. The actual protection is elsewhere: an applet from a remote page can never touch the local disk, and `file:` resources are only reachable when the page itself was loaded from `file:`.
-
-The Java side has dedicated tests in `tests/RetroTests/JavaEngineTests.cs`, covering class-file parsing, opcode behavior, the `java.*` natives, applet audio conversion/playback, shared applet contexts and LiveConnect, `Graphics` pixel output, and full click-to-`paint()` input dispatch. Hand-compiled `.class` fixtures live in `tests/html-websites/java/` and `retro96/assets/java-fixtures/`. `tests/html-websites/java/applet-test.html` is the page to load first.
-
-VBScript has a separate focused regression suite in `tests/VbsTests/`. It can be disabled independently in Preferences and is disabled in High trust mode.
 
 ---
 
@@ -180,7 +133,6 @@ retro96/             the engine + WinForms shell (net11.0-windows)
     Drawing/          SkiaSharp-backed drawing primitives
     Forms/            form submission, hit-testing
     Html/             HTML 4.01 tokenizer + parser (implied tbody, concealment, 4.01 entities)
-    Java/             Java 1.0/1.1 bytecode interpreter + selected later runtime APIs, AWT
     Js/               hand-written ES3 lexer/parser/interpreter + DOM bindings (DOM1, IE5 DHTML, NS4 layers)
     Vbs/              native VBScript 5.0 lexer/parser/interpreter + runtime (+ RegExp, Class)
     Layout/           block/inline/table layout engine (positioning, z-order, min/max, optgroup)

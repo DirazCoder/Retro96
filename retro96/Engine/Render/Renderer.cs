@@ -431,7 +431,7 @@ public class Renderer : IDisposable
 
     /// <summary>When true, embedded/replaced content is left as a lightweight
     /// fallback in the display list and the live host paints the dynamic embed
-    /// separately on the GPU canvas. This prevents a plugin/Java frame update
+    /// separately on the GPU canvas. This prevents a plugin frame update
     /// from invalidating the entire document display list.
     /// </summary>
     public bool SkipEmbeddedContent { get; set; }
@@ -3292,7 +3292,6 @@ public class Renderer : IDisposable
                         }
                     case "hr":
                         return;   // painted as border
-                    case "applet":
                     case "embed":
                         if (SkipEmbeddedContent)
                         {
@@ -3946,7 +3945,7 @@ public class Renderer : IDisposable
         }
     }
 
-    /// <summary>object/embed/applet: reserved box + fallback content.</summary>
+    /// <summary>object/embed: reserved box + fallback content.</summary>
     private void PaintFallbackContent(SkiaRenderContext g, LayoutBox box)
     {
         var r = box.ContentRect;

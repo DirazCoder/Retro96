@@ -343,10 +343,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _embeddedMidiVolumeDragging;
     private DomElement? _focusedEmbeddedElement;
     private DomElement? _pressedEmbeddedElement;
-    private readonly Retro96.Engine.Java.JavaAppletHost _javaApplets;
-    private DomElement? _focusedJavaAppletElement;
-    private DomElement? _pressedJavaAppletElement;
-    private DomElement? _hoveredJavaAppletElement;
 
     // Internal callbacks are fields rather than Control properties so WinForms
     // designer serialization never tries to persist delegates from the host.
@@ -434,15 +430,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     public bool ShowBoxOutlines => _showBoxOutlines;
     public ResourceLoader? ResourceLoader => _resourceLoader;
 
-    internal Retro96.Engine.Js.JsValue? ResolveJavaAppletScriptMember(
-        DomElement element, string name, Retro96.Engine.Js.JsInterpreter interpreter) =>
-        _javaApplets.ResolveScriptMember(element, name, interpreter);
-
-    internal bool SetJavaAppletScriptMember(
-        DomElement element, string name, Retro96.Engine.Js.JsInterpreter interpreter,
-        Retro96.Engine.Js.JsValue value) =>
-        _javaApplets.SetScriptMember(element, name, interpreter, value);
-
     public enum FrameScrollMode { Auto, Yes, No }
 
     private readonly record struct FindMatchSegment(
@@ -523,10 +510,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     public BrowserCanvas()
     {
         _activeCanvas = this;
-        _javaApplets = new Retro96.Engine.Java.JavaAppletHost();
-        _javaApplets.RepaintRequested = RequestRerender;
-        _javaApplets.NavigateRequested = NavigateTo;
-        _javaApplets.StatusChanged = SetStatus;
         TabStop = true;
 
         // Top-level scrollbars are GPU-painted overlays. Do not add WinForms
@@ -670,7 +653,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _taCacheLines = null;
             _taCacheText = null;
             _taCacheFont = null;
-            _javaApplets.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -794,8 +776,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 continue;
 
             string tag = box.Element.TagName;
-            if (tag.Equals("applet", StringComparison.OrdinalIgnoreCase) ||
-                tag.Equals("embed", StringComparison.OrdinalIgnoreCase) ||
+            if (tag.Equals("embed", StringComparison.OrdinalIgnoreCase) ||
                 tag.Equals("object", StringComparison.OrdinalIgnoreCase))
                 result.Add(box);
         }
@@ -947,9 +928,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _keyboardFocusOutlineVisible = false;
         _focusedEmbeddedElement = null;
         _pressedEmbeddedElement = null;
-        _focusedJavaAppletElement = null;
-        _pressedJavaAppletElement = null;
-        _hoveredJavaAppletElement = null;
         _fieldDragging = false;
         _lastFieldClickElement = null;
         _lastFieldClickFrame = null;
@@ -991,7 +969,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _document = doc;
         _rootBox = rootBox;
         _jsInterpreter = js;
-        _javaApplets.SetScriptInterpreter(js);
         _fontCache = fontCache;
         BindImageCache(images);
         _imageCache = images;
@@ -1016,12 +993,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _blinkTimer.Stop();
 
         _lastStatus = "";
-        if (BrowserRuntime.JavaAppletsEnabled)
-            _ = _javaApplets.PreparePageAsync(doc,
-                _resourceLoader ?? throw new InvalidOperationException("Resource loader not configured"),
-                resetAllDocuments: true, scriptInterpreter: js);
-        else
-            _javaApplets.StopPage();
         PageChanged?.Invoke();
     }
 
@@ -2361,44 +2332,20 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _embeddedMidiPressedAction = null;
         _embeddedMidiVolumeDragging = false;
         _embeddedMidiRect = RectangleF.Empty;
-        _focusedJavaAppletElement = null;
-        _pressedJavaAppletElement = null;
-        _hoveredJavaAppletElement = null;
         ClearFindState();
-        _javaApplets.StopPage();
         UpdateScrollBars();
         Invalidate();
     }
 
     private Bitmap? ResolveEmbeddedContent(DomElement element, LayoutBox box, bool printRendering)
     {
-        if (Retro96.Engine.Java.JavaAppletHost.IsJavaElement(element))
-            return _javaApplets.Resolve(element, box, printRendering);
         return EmbeddedFrameResolver?.Invoke(element, box, printRendering);
     }
 
     private bool RenderEmbeddedCanvas(SKCanvas canvas, DomElement element, LayoutBox box, bool printRendering)
     {
-        if (Retro96.Engine.Java.JavaAppletHost.IsJavaElement(element) &&
-            _javaApplets.RenderToCanvas(canvas, element, box, printRendering, GRContext))
-            return true;
         return EmbeddedCanvasResolver?.Invoke(canvas, element, box, printRendering) == true;
     }
-
-    internal void PrepareJavaAppletsAsync(DomDocument document, JsInterpreter? interpreter = null)
-    {
-        if (!BrowserRuntime.JavaAppletsEnabled)
-        {
-            _javaApplets.StopPage();
-            return;
-        }
-        if (_resourceLoader == null) return;
-        _ = _javaApplets.PreparePageAsync(document, _resourceLoader,
-            resetAllDocuments: false, scriptInterpreter: interpreter);
-    }
-
-    internal void StopJavaAppletsForDocument(DomDocument document) =>
-        _javaApplets.StopDocument(document);
 
     public void ReRenderPage(FontCache fontCache, ImageCache imageCache,
                              ResourceLoader resourceLoader)
@@ -3467,7 +3414,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
-
     private Color GetActiveLinkPaintColor(DomElement link, DomDocument document)
     {
         // Match Renderer.PaintText's legacy BODY ALINK rules without resolving
@@ -3799,7 +3745,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         foreach (var (_, child) in view.ChildFrames)
             AppendFrameSelectAllText(child, parts);
     }
-
 
     private void PaintSelectionControl(Graphics g, LayoutBox box,
                                       float offsetX, float offsetY,
@@ -6217,13 +6162,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         base.OnMouseWheel(e);
-        if (_focusedJavaAppletElement != null && TryGetJavaAppletBox(_focusedJavaAppletElement, out var jab) && jab.HitTest(px, py))
-        {
-            SendJavaAppletInput(_focusedJavaAppletElement, jab, new Retro96.Engine.Java.JavaInput(
-                Retro96.Engine.Java.JavaInputKind.MouseWheel, (int)Math.Round(px - jab.X), (int)Math.Round(py - jab.Y),
-                0, e.Delta, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
-            return;
-        }
         if (_focusedEmbeddedElement != null && TryGetEmbeddedBox(_focusedEmbeddedElement, out var feb) &&
             feb.HitTest(px, py))
         {
@@ -6904,12 +6842,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         if (e.KeyCode is Keys.F11 or Keys.F12) return;
         if (_focusedInput != null) return;
-        if (_focusedJavaAppletElement != null && TryGetJavaAppletBox(_focusedJavaAppletElement, out var jb))
-        {
-            SendJavaAppletInput(_focusedJavaAppletElement, jb, new Retro96.Engine.Java.JavaInput(
-                Retro96.Engine.Java.JavaInputKind.KeyDown, 0, 0, 0, 0, (int)e.KeyCode, '\0', (e.Modifiers & Keys.Shift) != 0, (e.Modifiers & Keys.Control) != 0, (e.Modifiers & Keys.Alt) != 0));
-            return;
-        }
         if (_focusedEmbeddedElement == null) return;
         SendEmbeddedInput(_focusedEmbeddedElement, new EmbeddedInputEvent(
             EmbeddedInputEventKind.KeyDown, KeyCode: (int)e.KeyCode, Shift: e.Shift,
@@ -6920,12 +6852,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         if (e.KeyCode is Keys.F11 or Keys.F12) return;
         if (_focusedInput != null) return;
-        if (_focusedJavaAppletElement != null && TryGetJavaAppletBox(_focusedJavaAppletElement, out var jb))
-        {
-            SendJavaAppletInput(_focusedJavaAppletElement, jb, new Retro96.Engine.Java.JavaInput(
-                Retro96.Engine.Java.JavaInputKind.KeyUp, 0, 0, 0, 0, (int)e.KeyCode, '\0', (e.Modifiers & Keys.Shift) != 0, (e.Modifiers & Keys.Control) != 0, (e.Modifiers & Keys.Alt) != 0));
-            return;
-        }
         if (_focusedEmbeddedElement == null) return;
         SendEmbeddedInput(_focusedEmbeddedElement, new EmbeddedInputEvent(
             EmbeddedInputEventKind.KeyUp, KeyCode: (int)e.KeyCode, Shift: e.Shift,
@@ -6953,17 +6879,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void OnCanvasKeyPress(object? sender, KeyPressEventArgs e)
     {
-        if (_focusedJavaAppletElement != null && _focusedInput == null && TryGetJavaAppletBox(_focusedJavaAppletElement, out var keyAppletBox))
-        {
-            var typed = new Retro96.Engine.Java.JavaInput(
-                Retro96.Engine.Java.JavaInputKind.KeyTyped, 0, 0, 0, 0, 0, e.KeyChar, (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0);
-            SendJavaAppletInput(_focusedJavaAppletElement, keyAppletBox, typed);
-            // Keep the existing 1.0 compatibility path: old applets receive
-            // character input through keyDown(int). The bridge suppresses this
-            // path when only 1.1 listeners are registered.
-            SendJavaAppletInput(_focusedJavaAppletElement, keyAppletBox, typed with { Kind = Retro96.Engine.Java.JavaInputKind.KeyDown });
-            return;
-        }
         if (_focusedEmbeddedElement != null && _focusedInput == null)
         {
             SendEmbeddedInput(_focusedEmbeddedElement, new EmbeddedInputEvent(
@@ -8180,12 +8095,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float x = e.X / EffectiveZoom + PaintScrollX;
         float y = e.Y / EffectiveZoom + PaintScrollY;
 
-        if (e.Button == MouseButtons.Left && TryBeginJavaAppletInput(x, y, e))
-        {
-            Capture = true;
-            return;
-        }
-
         if (e.Button == MouseButtons.Left && TryBeginEmbeddedInput(x, y, e))
         {
             Capture = true;
@@ -8665,39 +8574,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         Invalidate();
     }
 
-    private bool TryGetJavaAppletBox(DomElement element, out LayoutBox box)
-    {
-        box = null!;
-        if (_rootBox == null) return false;
-        box = FindBoxForElement(_rootBox, element)!;
-        return box != null;
-    }
-
-    private void SendJavaAppletInput(DomElement element, LayoutBox box, Retro96.Engine.Java.JavaInput input)
-    {
-        if (!BrowserRuntime.JavaAppletsEnabled) return;
-        try { _javaApplets.DispatchInput(element, box, input); RequestRerender(); }
-        catch (Exception ex) { Retro96.DebugLog.WriteException("JavaAppletInput", ex); }
-    }
-
-    private bool TryBeginJavaAppletInput(float x, float y, MouseEventArgs e)
-    {
-        if (_rootBox == null || _document == null) return false;
-        var box = HitTestDeepestBox(_rootBox, x, y);
-        var element = box?.Element;
-        if (element?.TagName != "applet" || box == null) return false;
-        if (!ReferenceEquals(_focusedJavaAppletElement, element))
-        {
-            _focusedJavaAppletElement = element;
-            _focusedEmbeddedElement = null;
-        }
-        _pressedJavaAppletElement = element;
-        SendJavaAppletInput(element, box, new Retro96.Engine.Java.JavaInput(
-            Retro96.Engine.Java.JavaInputKind.MouseDown, (int)Math.Round(x - box.X), (int)Math.Round(y - box.Y),
-            (int)e.Button, 0, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
-        return true;
-    }
-
     private bool TryBeginEmbeddedInput(float x, float y, MouseEventArgs e)
     {
         if (_rootBox == null || _document == null || EmbeddedInputDispatcher == null) return false;
@@ -8709,7 +8585,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             if (old != null) SendEmbeddedInput(old, new EmbeddedInputEvent(EmbeddedInputEventKind.FocusLost));
             _focusedEmbeddedElement = element;
-            _focusedJavaAppletElement = null;
             SendEmbeddedInput(element, new EmbeddedInputEvent(EmbeddedInputEventKind.FocusGained));
         }
         _pressedEmbeddedElement = element;
@@ -8854,44 +8729,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             UpdateTopLevelScrollbarDrag(e.X, e.Y);
             return;
-        }
-
-        if (_pressedJavaAppletElement != null && Capture)
-        {
-            float px = e.X / EffectiveZoom + PaintScrollX;
-            float py = e.Y / EffectiveZoom + PaintScrollY;
-            if (TryGetJavaAppletBox(_pressedJavaAppletElement, out var jb))
-                SendJavaAppletInput(_pressedJavaAppletElement, jb, new Retro96.Engine.Java.JavaInput(
-                    Retro96.Engine.Java.JavaInputKind.MouseDrag, (int)Math.Round(px - jb.X), (int)Math.Round(py - jb.Y),
-                    0, 0, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
-            return;
-        }
-
-        // AWT 1.0/1.1 has explicit mouse enter/exit events. Track the applet
-        // under the pointer even when no button is pressed; dragging remains
-        // captured by the pressed applet above.
-        if (_rootBox != null && !_selecting)
-        {
-            float hx = e.X / EffectiveZoom + PaintScrollX;
-            float hy = e.Y / EffectiveZoom + PaintScrollY;
-            var hit = HitTestDeepestBox(_rootBox, hx, hy);
-            var hovered = hit?.Element?.TagName.Equals("applet", StringComparison.OrdinalIgnoreCase) == true ? hit!.Element : null;
-            if (!ReferenceEquals(hovered, _hoveredJavaAppletElement))
-            {
-                if (_hoveredJavaAppletElement != null && TryGetJavaAppletBox(_hoveredJavaAppletElement, out var oldBox))
-                    SendJavaAppletInput(_hoveredJavaAppletElement, oldBox, new Retro96.Engine.Java.JavaInput(
-                        Retro96.Engine.Java.JavaInputKind.MouseExit, (int)Math.Round(hx - oldBox.X), (int)Math.Round(hy - oldBox.Y),
-                        0, 0, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
-                _hoveredJavaAppletElement = hovered;
-                if (hovered != null && hit != null)
-                    SendJavaAppletInput(hovered, hit, new Retro96.Engine.Java.JavaInput(
-                        Retro96.Engine.Java.JavaInputKind.MouseEnter, (int)Math.Round(hx - hit.X), (int)Math.Round(hy - hit.Y),
-                        0, 0, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
-            }
-            if (hovered != null && hit != null)
-                SendJavaAppletInput(hovered, hit, new Retro96.Engine.Java.JavaInput(
-                    Retro96.Engine.Java.JavaInputKind.MouseMove, (int)Math.Round(hx - hit.X), (int)Math.Round(hy - hit.Y),
-                    0, 0, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
         }
 
         if (_pressedEmbeddedElement != null && Capture)
@@ -9435,20 +9272,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         if (e.Button == MouseButtons.Left)
             DispatchMouseButtonEvent("onmouseup", e.Location);
-
-        if (_pressedJavaAppletElement != null)
-        {
-            var applet = _pressedJavaAppletElement;
-            _pressedJavaAppletElement = null;
-            float px = e.X / EffectiveZoom + PaintScrollX;
-            float py = e.Y / EffectiveZoom + PaintScrollY;
-            if (TryGetJavaAppletBox(applet, out var jb))
-                SendJavaAppletInput(applet, jb, new Retro96.Engine.Java.JavaInput(
-                    Retro96.Engine.Java.JavaInputKind.MouseUp, (int)Math.Round(px - jb.X), (int)Math.Round(py - jb.Y),
-                    (int)e.Button, 0, 0, '\0', (ModifierKeys & Keys.Shift) != 0, (ModifierKeys & Keys.Control) != 0, (ModifierKeys & Keys.Alt) != 0));
-            Capture = false;
-            return;
-        }
 
         if (_pressedEmbeddedElement != null)
         {
@@ -13177,7 +13000,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         foreach (var (_, child) in view.ChildFrames)
             DisposeFrameView(child);
         view.ChildFrames.Clear();
-        _javaApplets.StopDocument(view.Document);
     }
 
     private static void CollectFrameViews(FrameView view, List<FrameView> result)
@@ -13427,7 +13249,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         ZoomChanged?.Invoke(EffectiveZoom);
     }
-
 
     /// <summary>Temporary Ctrl+wheel zoom around an explicit client-space point.
     /// The committed/control zoom (_layoutZoom) is the lower bound and is never

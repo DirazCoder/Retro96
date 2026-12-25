@@ -122,7 +122,6 @@ public static class BrowserRuntime
     public static int JavaScriptMaxExecutionMilliseconds => Settings.JavaScriptMaxExecutionSeconds * 1000;
     public static int JavaScriptMemoryLimitBytes => Settings.JavaScriptMemoryLimitMb * 1024 * 1024;
     public static int JavaScriptMaxCallDepth => Settings.JavaScriptMaxCallDepth;
-    public static int JavaMaxCallDepth => Settings.JavaMaxCallDepth;
     public static int MaxScriptSpliceTokens => Settings.MaxScriptSpliceTokens;
     /// <summary>
     /// VBScript is a legacy execution surface. It is completely disabled in
@@ -131,9 +130,6 @@ public static class BrowserRuntime
     /// </summary>
     public static bool VbScriptEnabled =>
         Settings.EnableVBScript && Settings.TrustMode != TrustMode.High;
-    /// <summary>Java applets are disabled in High trust mode.</summary>
-    public static bool JavaAppletsEnabled =>
-        Settings.EnableJavaApplets && Settings.TrustMode != TrustMode.High;
     public static bool CookiesEnabled => Settings.EnableCookies;
     public static bool ReferrerEnabled => Settings.SendReferrer;
     public static bool RedirectsEnabled => Settings.FollowHttpRedirects;
