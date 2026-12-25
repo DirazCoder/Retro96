@@ -41,6 +41,12 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
 
     private Regex Compile()
     {
+        // VBScript 5.0 shipped the RegExp 1.0 engine. 5.5-era syntax
+        // (lazy quantifiers, non-capturing groups, lookahead, {n,m} repeats,
+        // (?...) constructs) must FAIL here exactly as it did in 5.0 —
+        // .NET's Regex would happily accept it, so the pattern is gated
+        // first. JavaScript uses its own engine (JsRegex) and is unaffected.
+        ValidateVbs50Pattern(Pattern ?? "");
         try
         {
             return new Regex(Pattern ?? "",
@@ -53,6 +59,78 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
                 "Syntax error in regular expression");
         }
     }
+
+    /// <summary>
+    /// Rejects regular-expression syntax that the VBScript 5.0 (RegExp 1.0)
+    /// engine did not support, with the era's error 5017. Accepted: literal
+    /// characters, ., *, +, ?, |, ( ), [ ], ^, $, \\ escapes and shorthand
+    /// (\\d \\D \\s \\S \\w \\W \\b \\B \\f \\n \\r \\t \\v), backreferences
+    /// \\1..\\9, and hexadecimal \\xNN. Rejected as 5.5+: lazy quantifiers
+    /// (*? +? ??), {n,m} intervals, non-capturing groups (?:...), lookahead
+    /// (?= (?!), negative classes via (?~...), inline options (?i) and every
+    /// other (? sequence, \\A \\Z \\z \\G anchors, \\u escapes, named groups.
+    /// The Multiline property is also 5.5 and is not implemented — reading
+    /// or writing it answers "no such member" (438) through the dispatch.
+    /// </summary>
+    internal static void ValidateVbs50Pattern(string pattern)
+    {
+        for (int i = 0; i < pattern.Length; i++)
+        {
+            char c = pattern[i];
+            if (c == '\\')
+            {
+                if (i + 1 >= pattern.Length)
+                    throw RegExpSyntaxError();
+                char next = pattern[i + 1];
+                // 5.0 shorthand + escapes; A/Z/z/G anchors and \\u are 5.5+.
+                if (next is 'A' or 'Z' or 'z' or 'G' or 'u')
+                    throw RegExpSyntaxError();
+                i++;
+                continue;
+            }
+            if (c == '(')
+            {
+                if (i + 1 < pattern.Length && pattern[i + 1] == '?')
+                {
+                    // (?: (?= (?! (?i) ... — every (? construct is 5.5+.
+                    // A bare '?' before ')' (empty group) still fails below.
+                    if (i + 2 < pattern.Length && pattern[i + 2] == ')')
+                        throw RegExpSyntaxError();   // "()"? no — "(?)" malformed either way
+                    throw RegExpSyntaxError();
+                }
+                continue;
+            }
+            if (c == '{')
+            {
+                // {n,m} intervals are a 5.5 regex feature; literal '{' was
+                // allowed in 1.0 only when not a valid interval — reject
+                // intervals, accept a literal brace that doesn't parse as one.
+                int j = i + 1, digits = 0;
+                while (j < pattern.Length && char.IsDigit(pattern[j])) { j++; digits++; }
+                if (digits > 0)
+                {
+                    if (j < pattern.Length && pattern[j] == ',')
+                    {
+                        j++;
+                        while (j < pattern.Length && char.IsDigit(pattern[j])) { j++; }
+                    }
+                    if (j < pattern.Length && pattern[j] == '}')
+                        throw RegExpSyntaxError();
+                }
+                continue;
+            }
+            if (c is '*' or '+' or '?')
+            {
+                // A following '?' makes the 5.5 lazy form (*? +? ??).
+                if (i + 1 < pattern.Length && pattern[i + 1] == '?')
+                    throw RegExpSyntaxError();
+                continue;
+            }
+        }
+    }
+
+    private static VbsRuntimeException RegExpSyntaxError() =>
+        new(VbsErrorNumbers.RegExpSyntax, "Syntax error in regular expression");
 
     private static T RunRegex<T>(Func<T> op)
     {
