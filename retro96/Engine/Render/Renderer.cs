@@ -3009,17 +3009,20 @@ public class Renderer : IDisposable
                 float span = axisEnd - axisStart;
                 int dashCount = Math.Max(1,
                     (int)MathF.Floor((span + dashGap) / (dashLength + dashGap)));
-                float paintedDashes = Math.Min(dashLength, span / dashCount);
-                float occupied = dashCount * paintedDashes +
-                    (dashCount - 1) * dashGap;
-                float position = axisStart + Math.Max(0f, (span - occupied) / 2f);
+                // Both ends of a side get a dash so adjacent sides meet in a
+                // solid corner; the leftover length is shared between the gaps.
+                float paintedDashes = dashCount > 1 ? dashLength : span;
+                float gap = dashCount > 1
+                    ? (span - dashCount * dashLength) / (dashCount - 1)
+                    : 0f;
+                float position = axisStart;
                 for (int i = 0; i < dashCount; i++)
                 {
                     if (horizontal)
                         g.FillRectangle(brush, position, crossStart, paintedDashes, w);
                     else
                         g.FillRectangle(brush, crossStart, position, w, paintedDashes);
-                    position += paintedDashes + dashGap;
+                    position += paintedDashes + gap;
                 }
             }
             else if (horizontal)
