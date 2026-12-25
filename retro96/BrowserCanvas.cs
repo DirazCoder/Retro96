@@ -12108,6 +12108,38 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Select dropdown
     // ─────────────────────────────────────────────────────────────────────
 
+    // The popup is a WinForms ListBox, so it needs a GDI font matching the control's CSS.
+    private static System.Drawing.Font CreatePopupFont(ComputedStyle? css, float zoom)
+    {
+        var style = System.Drawing.FontStyle.Regular;
+        if (css != null && (int)css.FontWeight >= 600) style |= System.Drawing.FontStyle.Bold;
+        if (css != null && css.FontStyle != FontStyleValue.Normal) style |= System.Drawing.FontStyle.Italic;
+        float size = Math.Max(8f, (css?.FontSize ?? 13f) * zoom);
+
+        foreach (var entry in css?.FontFamily ?? [])
+        {
+            string name = entry.Trim().Trim('\'', '"');
+            var generic = name.ToLowerInvariant() switch
+            {
+                "monospace" => System.Drawing.FontFamily.GenericMonospace,
+                "serif" => System.Drawing.FontFamily.GenericSerif,
+                "sans-serif" => System.Drawing.FontFamily.GenericSansSerif,
+                _ => null
+            };
+            if (generic != null)
+                return new System.Drawing.Font(generic, size, style, System.Drawing.GraphicsUnit.Pixel);
+
+            // GDI+ silently substitutes a default for unknown names, so check what we got.
+            var font = new System.Drawing.Font(name, size, style, System.Drawing.GraphicsUnit.Pixel);
+            if (font.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                return font;
+            font.Dispose();
+        }
+
+        return new System.Drawing.Font("Microsoft Sans Serif", size, style,
+            System.Drawing.GraphicsUnit.Pixel);
+    }
+
     private void ShowSelectDropdown(DomElement select, JsInterpreter? js, FrameView? frameView = null)
     {
         var options = select.Descendants()
@@ -12297,9 +12329,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var anchorRoot = frameView != null ? frameView.RootBox : _rootBox;
         var anchor = anchorRoot != null ? FindBoxForElement(anchorRoot, select) : null;
         float popupZoom = Math.Max(0.25f, EffectiveZoom);
-        var popupFont = new System.Drawing.Font("Microsoft Sans Serif",
-            Math.Max(8f, (select.Style?.FontSize ?? 13f) * popupZoom),
-            System.Drawing.GraphicsUnit.Pixel);
+        var popupFont = CreatePopupFont(select.Style, popupZoom);
         menu.Disposed += (_, _) => popupFont.Dispose();
         optionList.Font = popupFont;
         optionList.BackColor = System.Drawing.Color.White;
