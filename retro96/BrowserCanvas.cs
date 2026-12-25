@@ -2545,8 +2545,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             renderScale: 1f, clearBackground: true, gpuContext: gpuContext,
             skipAnimatedContent: true, skipAnimatedImages: true,
             skipFixedPositioned: true,
-            showFocusOutline: ShowsFocusRingOnClick(_document.FocusedElement) ||
-                _keyboardFocusOutlineVisible && _keyboardFocusFrame == null);
+            showFocusOutline: _keyboardFocusOutlineVisible && _keyboardFocusFrame == null);
         return recorder.EndRecording();
     }
 
@@ -2578,8 +2577,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             renderScale: 1f, clearBackground: true, gpuContext: gpuContext,
             skipAnimatedContent: true, skipAnimatedImages: true,
             skipFixedPositioned: true,
-            showFocusOutline: ShowsFocusRingOnClick(view.Document.FocusedElement) ||
-                _keyboardFocusOutlineVisible && ReferenceEquals(_keyboardFocusFrame, view));
+            showFocusOutline: _keyboardFocusOutlineVisible &&
+                ReferenceEquals(_keyboardFocusFrame, view));
         return recorder.EndRecording();
     }
 
@@ -7244,10 +7243,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // ─────────────────────────────────────────────────────────────────────
     // Focus plumbing (onfocus / onblur / onchange)
     // ─────────────────────────────────────────────────────────────────────
-
-    // Links and buttons only get the ring from keyboard navigation.
-    private static bool ShowsFocusRingOnClick(DomElement? el) =>
-        IsEditableField(el) || el?.TagName == "select";
 
     private static bool IsEditableField(DomElement? el)
     {
