@@ -12269,6 +12269,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     highlighted ? System.Drawing.Brushes.White : System.Drawing.Brushes.Black,
                     left, e.Bounds.Top + 1f);
             };
+            list.MouseMove += (_, e) =>
+            {
+                int hovered = list.IndexFromPoint(e.Location);
+                if (hovered >= 0 && hovered < rows.Count && hovered != list.SelectedIndex &&
+                    Engine.Layout.SelectRowModel.IsSelectable(rows[hovered]))
+                    list.SelectedIndex = hovered;
+            };
             list.MouseClick += (_, e) =>
             {
                 int rowIndex = list.IndexFromPoint(e.Location);
