@@ -1067,6 +1067,17 @@ internal static class JsJit
     // probes again.
     private const int MaxProbeFailures = 3;
 
+    private static readonly HashSet<string> _regionLogSeen = new();
+
+    // Each distinct line once: these sit on paths a hot loop can hit
+    // thousands of times. Gated by RETRO96_VM_FALLBACK_LOG.
+    internal static void LogRegion(string message)
+    {
+        lock (_regionLogSeen)
+            if (!_regionLogSeen.Add(message)) return;
+        Retro96.DebugLog.JsWrite(message);
+    }
+
     internal static void NoteProbeFailure(RegionState st)
     {
         if (++st.ProbeFailures >= MaxProbeFailures) st.Deopted = true;
@@ -1086,7 +1097,11 @@ internal static class JsJit
         if (!scope.TryGetSlot(site.Name, ref site.Slot, out var value) &&
             !scope.TryGet(site.Name, out value))
             return 0;
-        if (value.Type != JsType.Number) return 0;
+        if (value.Type != JsType.Number)
+        {
+            if (_fallbackLogEnabled) LogRegion($"REGION_PROBE_FAIL name={site.Name} type={value.Type}");
+            return 0;
+        }
         // arguments[i] aliasing: an owned param write skips the scope until
         // the spill, so a mapped parameter would go stale in the arguments
         // object. Refuse ownership of mapped params outright.
@@ -1117,7 +1132,11 @@ internal static class JsJit
             return null;
         if (value.Type is not (JsType.Object or JsType.Function)) return null;
         var obj = value.GetObjectOrFunction();
-        if (obj.GetType() != typeof(JsObject)) return null;
+        if (obj.GetType() != typeof(JsObject))
+        {
+            if (_fallbackLogEnabled) LogRegion($"REGION_PIN_FAIL name={site.Name} class={obj.Class}");
+            return null;
+        }
         return obj;
     }
 
@@ -2280,6 +2299,8 @@ internal static class JsJit
                 foreach (var (head2, be) in backedges.OrderBy(kv => kv.Key))
                 {
                     var plan = AnalyzeRegion(_code, head2, be);
+                    if (_fallbackLogEnabled)
+                        LogRegion($"REGION_{(plan is null ? "REJECTED" : "PLANNED")} {_code.DebugName} head={head2} backedge={be}");
                     if (plan is null) continue;
                     var specLabels = plan.Pcs.ToDictionary(p => p, _ => (EmitLabel)_il.DefineLabel());
                     var guard = _il.DefineLabel();
@@ -3325,6 +3346,7 @@ internal static class JsJit
                     Call(MiPrepAssignSite);
                 }
 
+                EmitRegionLog($"REGION_ENTER {_code.DebugName} head={head}");
                 _il.Emit(OpCodes.Br, reg.SpecLabels[head]);
 
                 _il.MarkLabel(probeFail);
@@ -3332,6 +3354,7 @@ internal static class JsJit
                 _il.Emit(OpCodes.Br, reg.TemplateHead);
 
                 _il.MarkLabel(spBad);
+                EmitRegionLog($"REGION_SKIP {_code.DebugName} head={head}: stack not empty or flow pending");
                 _il.Emit(OpCodes.Br, reg.TemplateHead);
             }
 
@@ -3391,6 +3414,7 @@ internal static class JsJit
 
             void DeoptTo(int opPc)
             {
+                EmitRegionLog($"REGION_DEOPT {_code.DebugName} head={head} pc={opPc} op={(JsOp)_buf[opPc]} kinds=[{string.Join(",", kinds)}]");
                 // sticky: this frame never re-enters the region
                 _il.Emit(OpCodes.Ldloc, stLocal); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Stfld, FiRegionDeopted);
                 MaterializeAll(); SpillOwned(); _il.Emit(OpCodes.Br, LabelFor(opPc));
@@ -4453,6 +4477,12 @@ internal static class JsJit
             }
         }
 
+        private void EmitRegionLog(string message)
+        {
+            if (!_fallbackLogEnabled) return;
+            _il.Emit(OpCodes.Ldstr, message); Call(MiLogRegion);
+        }
+
         private void SpecCheckpoint(int opPc, Action spill)
         {
             StorePc(opPc);
@@ -5353,6 +5383,8 @@ internal static class JsJit
         private static readonly MethodInfo MiEnsureRegionState = typeof(JsJit).GetMethod(nameof(EnsureRegionState),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
         private static readonly MethodInfo MiSpillRegion = typeof(JsJit).GetMethod(nameof(SpillRegion),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiLogRegion = typeof(JsJit).GetMethod(nameof(LogRegion),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
         private static readonly MethodInfo MiNoteProbeFailure = typeof(JsJit).GetMethod(nameof(NoteProbeFailure),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
