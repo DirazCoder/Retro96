@@ -7865,6 +7865,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool hoverLayoutChanged = previousHoverLayoutAffecting || currentHoverLayoutAffecting;
         relayout &= hoverLayoutChanged || activeChanged || focusedChanged;
 
+        // No :hover rule matched before or after this move, so nothing can
+        // look different. Skip the whole-document style resolve.
+        if (!activeChanged && !focusedChanged && !hoverStyleChanged) return;
+
         // Editable-field focus/hover is painted as a live overlay. Rebuilding
         // the whole document for every mouse move/down/up changes the textarea
         // content-box rounding after the page has been scrolled, so the live
