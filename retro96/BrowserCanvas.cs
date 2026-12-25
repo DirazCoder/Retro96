@@ -6254,7 +6254,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetY - amount, 0f, metrics.MaxScrollY);
                 if (Math.Abs(next - box.ScrollOffsetY) < 0.01f) continue;
                 box.ScrollOffsetY = next;
+                // Scrolling inside a box can't change the page's size.
+                bool extentDirty = _documentContentExtentDirty;
                 InvalidateDisplayLists();
+                _documentContentExtentDirty = extentDirty;
                 return true;
             }
         }
@@ -7835,6 +7838,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool changed = hoveredChanged || activeChanged || focusedChanged;
         if (!changed) return;
 
+        // Re-resolving styles walks the whole document, far too slow to do on
+        // mouse moves when nothing can react to hover.
+        if (!activeChanged && !focusedChanged && !StyleResolver.HasAnyHoverRule(doc))
+        {
+            doc.HoveredElement = hovered;
+            return;
+        }
+
         bool previousHoverStyleMatched = hoveredChanged &&
             doc.HoveredElement != null &&
             StyleResolver.HasMatchingHoverRule(doc);
@@ -9132,12 +9143,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 bool hoverRelayout = !skipHoverRelayout &&
                     !IsZoomInteractionStabilizing &&
                     _selAnchor == null && _selFocus == null && !_selectAllPage;
-                if (oldFrame != null)
-                    UpdateCssInteractionState(oldFrame.Document, null, oldFrame.Document.ActiveElement,
-                        oldFrame.Document.FocusedElement, relayout: hoverRelayout);
-                else
-                    UpdateCssInteractionState(_document, null, _document.ActiveElement,
-                        _document.FocusedElement, relayout: hoverRelayout);
+                // Only the document being left: within one document the new
+                // element is already set, and clearing it would undo :hover.
+                var oldDoc = oldFrame?.Document ?? _document;
+                if (!ReferenceEquals(oldDoc, doc))
+                    UpdateCssInteractionState(oldDoc, null, oldDoc.ActiveElement,
+                        oldDoc.FocusedElement, relayout: hoverRelayout);
             }
             if (element != null)
             {

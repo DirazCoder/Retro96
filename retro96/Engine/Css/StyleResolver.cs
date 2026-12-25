@@ -87,6 +87,12 @@ public static class StyleResolver
         return false;
     }
 
+    internal static bool HasAnyHoverRule(DomDocument doc)
+    {
+        EnsureAuthorRuleCache(doc, out _);
+        return HoverRuleCache.TryGetValue(doc, out var entry) && entry.Selectors.Any();
+    }
+
     private static IEnumerable<DomElement> HoveredElementAndAncestors(DomElement hovered)
     {
         for (DomNode? node = hovered; node is DomElement element; node = element.Parent)
