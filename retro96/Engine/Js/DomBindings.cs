@@ -159,7 +159,31 @@ public sealed class DocumentBindingsState
             return;
         }
 
+        ClearStyleDirty();
         Canvas?.ReflowDocument();
+    }
+
+    // ── deferred style invalidation (Blink-style) ─────────────────────
+    // Script style writes mark their element dirty instead of forcing a
+    // synchronous recalc; the flush points are the layout-metric reads
+    // (EnsureLayoutForDomRead → the canvas resolves unconditionally) and
+    // the script-completion / immediate reflow paths below. The set lets
+    // a future incremental resolver skip clean elements; today it only
+    // keeps the advisory per-element flags truthful.
+    internal readonly HashSet<DomElement> StyleDirtyElements = new();
+
+    internal void MarkStyleDirty(DomElement element)
+    {
+        element.NeedsStyleRecalc = true;
+        StyleDirtyElements.Add(element);
+    }
+
+    internal void ClearStyleDirty()
+    {
+        if (StyleDirtyElements.Count == 0) return;
+        foreach (var el in StyleDirtyElements)
+            el.NeedsStyleRecalc = false;
+        StyleDirtyElements.Clear();
     }
 
     public bool RequestCompositedGeometryUpdate(
@@ -447,6 +471,7 @@ public sealed class DocumentBindingsState
             _pendingReflowSource = null;
             _compositedStyleUpdates.Clear();
             _paintOnlyClassUpdates.Clear();
+            ClearStyleDirty();
             Canvas?.ReflowDocument();
             return;
         }
@@ -1331,14 +1356,10 @@ public static class DomBindings
             // document here made this binding fragile when the live document
             // object was replaced/rebound during streaming or document.write.
             var liveDoc = state.Document ?? doc;
-            var el = liveDoc.ElementDescendants()
-                .FirstOrDefault(e => string.Equals(
-                    e.GetAttr("id"), id, StringComparison.Ordinal));
-            // Legacy pages occasionally vary ID casing; keep the exact HTML
-            // match first, then provide the forgiving fallback older UAs used.
-            el ??= liveDoc.ElementDescendants()
-                .FirstOrDefault(e => string.Equals(
-                    e.GetAttr("id"), id, StringComparison.OrdinalIgnoreCase));
+            // O(1) via the document's id index (exact match first, then the
+            // legacy case-insensitive fallback in document order — the same
+            // order the old two-pass tree walk produced)
+            var el = liveDoc.GetElementByIdFast(id);
 
             return el == null ? JsValue.Null
                 : JsValue.FromObject(WrapElement(el, state));
@@ -1629,16 +1650,22 @@ public static class DomBindings
     // ─────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Returns (creating once) the script wrapper for a DOM element.
+    /// Returns (creating once) the script wrapper for a DOM element — the
+    /// Blink-style 1:1 wrapper cache, stored directly ON the DomElement.
     /// Property reads/writes route to the live element and repaint.
     /// </summary>
     public static JsObject WrapElement(DomElement element, DocumentBindingsState state)
     {
-        if (state.ElementWrappers.TryGetValue(element, out var existing))
-            return existing;
+        // node-resident cache: O(1) field read, stable identity across
+        // bindings-state replacements and re-registration passes
+        if (element.ScriptWrapper is JsObject cached)
+            return cached;
 
         var wrapper = new ElementWrapper(element, state.Canvas,
             state.Interpreter?.GlobalScope, state);
+        element.ScriptWrapper = wrapper;
+        // the state dictionary stays authoritative for state-scoped lookups
+        // (event-handler mapping etc.); the node field is the fast path
         state.ElementWrappers[element] = wrapper;
         return wrapper;
     }
@@ -1761,12 +1788,13 @@ public static class DomBindings
                 case "all" when BrowserRuntime.SupportsInternetExplorerLegacy:
                     if (_state == null) return JsValue.Undefined;
                     // One stable collection object per document so
-                    // document.all === document.all holds.
+                    // document.all === document.all holds. Named lookups on
+                    // it go through the document's O(1) id/name index.
                     if (!Properties.TryGetValue("all", out var cachedAll))
                     {
                         cachedAll = JsValue.FromFunction(CreateLegacyElementCollection(
                             _state, () => _doc.ElementDescendants(),
-                            "all", supportsTags: true));
+                            "all", supportsTags: true, document: _doc));
                         Properties["all"] = cachedAll;
                     }
                     return cachedAll;
@@ -2140,10 +2168,17 @@ public static class DomBindings
         private readonly DocumentBindingsState _state;
         private readonly JsScope _scope;
         private readonly bool _supportsTags;
+        /// <summary>Live document when this collection spans the WHOLE tree
+        /// (document.all): named lookups go through the document's O(1)
+        /// id/name index instead of walking the tree. Null for subtree
+        /// collections (element.all, tags()) — those keep the snapshot
+        /// walk.</summary>
+        private readonly DomDocument? _document;
 
         public LegacyDomCollection(DocumentBindingsState state, JsScope scope,
                                    Func<IEnumerable<DomElement>> source,
-                                   string name, bool supportsTags)
+                                   string name, bool supportsTags,
+                                   DomDocument? document = null)
             : base((self, args) => self.GetObjectOrFunction() is LegacyDomCollection c
                 ? c.ResolveCall(args)
                 : JsValue.Undefined, scope, name, useFunctionObjectAsThis: true)
@@ -2152,6 +2187,7 @@ public static class DomBindings
             _scope = scope;
             _source = source;
             _supportsTags = supportsTags;
+            _document = document;
             Class = "HTMLCollection";
 
             Set("item", JsValue.FromFunction(new JsFunction((self, args) =>
@@ -2202,6 +2238,25 @@ public static class DomBindings
         {
             if (string.IsNullOrEmpty(key))
                 yield break;
+
+            // whole-document collection: the document id/name index serves
+            // the same doc-order-first id-or-name matches in O(1)
+            if (_document != null)
+            {
+                var index = _document.IdIndex();
+                string lower = key.ToLowerInvariant();
+                List<DomElement>? byId = null, byName = null;
+                index.ById.TryGetValue(lower, out byId);
+                index.ByName.TryGetValue(lower, out byName);
+                if (byId == null && byName == null) yield break;
+                var merged = (byId ?? (IEnumerable<DomElement>)Array.Empty<DomElement>())
+                    .Concat(byName ?? (IEnumerable<DomElement>)Array.Empty<DomElement>())
+                    .Distinct()
+                    .OrderBy(e => index.Order.TryGetValue(e, out int o) ? o : int.MaxValue);
+                foreach (var el in merged)
+                    yield return el;
+                yield break;
+            }
 
             foreach (var element in Snapshot())
             {
@@ -2278,10 +2333,10 @@ public static class DomBindings
 
     private static LegacyDomCollection CreateLegacyElementCollection(
         DocumentBindingsState state, Func<IEnumerable<DomElement>> source,
-        string name, bool supportsTags)
+        string name, bool supportsTags, DomDocument? document = null)
     {
         var scope = state.Interpreter?.GlobalScope ?? new JsScope();
-        return new LegacyDomCollection(state, scope, source, name, supportsTags);
+        return new LegacyDomCollection(state, scope, source, name, supportsTags, document);
     }
 
     /// <summary>
@@ -3298,6 +3353,8 @@ public static class DomBindings
                 bool paintOnly = !composited &&
                     _state?.RequestPaintOnlyClassUpdate(_element, className) == true;
                 _element.SetAttr("class", className);
+                if (_state != null) _state.MarkStyleDirty(_element);
+                else _element.NeedsStyleRecalc = true;
                 if (!composited && !paintOnly) RequestReflow();
                 return;
             }
@@ -3571,6 +3628,13 @@ public static class DomBindings
         private readonly BrowserCanvas? _canvas;
         private readonly DocumentBindingsState? _state;
 
+        // parsed-declaration cache: a loop writing el.style.* re-parses the
+        // attribute only when something external actually changed it
+        // (setAttribute("style",…), cssText). SetInlinePx/Set write through
+        // and refresh the cache in place.
+        private string? _parsedFrom;
+        private Dictionary<string, string>? _parsed;
+
         public InlineStyleObject(DomElement element, BrowserCanvas? canvas, JsScope scope,
                                  DocumentBindingsState? state)
         {
@@ -3582,16 +3646,21 @@ public static class DomBindings
 
         private Dictionary<string, string> ParseCurrent()
         {
-            var decls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             string? attr = _element.GetAttr("style");
-            if (string.IsNullOrEmpty(attr)) return decls;
-
-            foreach (var decl in Css.CssParser.ParseInlineStyle(attr))
+            if (_parsed != null && _parsedFrom == attr)
+                return _parsed;
+            var decls = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(attr))
             {
-                string key = (decl.Property ?? "").Trim().ToLowerInvariant();
-                if (key.Length > 0)
-                    decls[key] = decl.Value ?? "";
+                foreach (var decl in Css.CssParser.ParseInlineStyle(attr))
+                {
+                    string key = (decl.Property ?? "").Trim().ToLowerInvariant();
+                    if (key.Length > 0)
+                        decls[key] = decl.Value ?? "";
+                }
             }
+            _parsed = decls;
+            _parsedFrom = attr;
             return decls;
         }
 
@@ -3666,6 +3735,8 @@ public static class DomBindings
                 string css = value.ToJsString();
                 if (css == _element.GetAttr("style")) return;
                 _element.SetAttr("style", css);
+                if (_state != null) _state.MarkStyleDirty(_element);
+                else _element.NeedsStyleRecalc = true;
                 Reflow("style.cssText");
                 return;
             }
@@ -3711,6 +3782,10 @@ public static class DomBindings
 
             _element.SetAttr("style",
                 string.Join("; ", decls.Select(kv => $"{kv.Key}: {kv.Value}")));
+            // deferred style invalidation: dirty the element; layout-metric
+            // reads and the paint/script-completion flush resolve it
+            if (_state != null) _state.MarkStyleDirty(_element);
+            else _element.NeedsStyleRecalc = true;
             bool paintOnlyStyleUpdate =
                 _state?.RequestPaintOnlyStyleUpdate(_element, key) == true;
             if (!fastVisualUpdate && !paintOnlyStyleUpdate) Reflow($"style.{key}");
@@ -3735,6 +3810,8 @@ public static class DomBindings
             decls[property] = pixels;
             _element.SetAttr("style",
                 string.Join("; ", decls.Select(kv => $"{kv.Key}: {kv.Value}")));
+            if (_state != null) _state.MarkStyleDirty(_element);
+            else _element.NeedsStyleRecalc = true;
             if (!fastVisualUpdate) Reflow($"style.{property}");
         }
 
