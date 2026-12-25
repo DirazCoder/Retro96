@@ -66,13 +66,41 @@ public static class DebugLog
         }
     }
 
-    private static readonly bool TimingEnabled =
-        Environment.GetEnvironmentVariable("RETRO96_TIMING") == "1";
+    // TODO: temporary, remove once the slow table scroll is found. Always on so
+    // the log can't be missed; the header line shows this build is running.
+    private static readonly string TimingPath = System.IO.Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+        "retro96-timing.log");
+    private static bool _timingHeaderWritten;
 
-    /// <summary>With RETRO96_TIMING=1, logs how long the enclosing scope took
-    /// if it was slow enough to notice. Returns null otherwise.</summary>
-    public static IDisposable? Time(string label) =>
-        TimingEnabled ? new ScopeTimer(label) : null;
+    private static void AppendTiming(string line)
+    {
+        try
+        {
+            System.IO.File.AppendAllText(TimingPath,
+                $"{DateTime.Now:HH:mm:ss.fff} {line}{Environment.NewLine}");
+        }
+        catch (System.IO.IOException ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            System.Diagnostics.Debug.WriteLine(ex);
+        }
+    }
+
+    /// <summary>Logs how long the enclosing scope took if it was slow enough
+    /// to notice.</summary>
+    public static IDisposable Time(string label)
+    {
+        if (!_timingHeaderWritten)
+        {
+            _timingHeaderWritten = true;
+            AppendTiming("timing started");
+        }
+        return new ScopeTimer(label);
+    }
 
     private sealed class ScopeTimer(string label) : IDisposable
     {
@@ -81,21 +109,8 @@ public static class DebugLog
         public void Dispose()
         {
             double ms = System.Diagnostics.Stopwatch.GetElapsedTime(_start).TotalMilliseconds;
-            if (ms < 20) return;
-            try
-            {
-                System.IO.File.AppendAllText(
-                    System.IO.Path.Combine(AppContext.BaseDirectory, "retro96-timing.log"),
-                    $"{DateTime.Now:HH:mm:ss.fff} {label} {ms:F0} ms{Environment.NewLine}");
-            }
-            catch (System.IO.IOException ex)
-            {
-                System.Diagnostics.Debug.WriteLine(ex);
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                System.Diagnostics.Debug.WriteLine(ex);
-            }
+            if (ms >= 20)
+                AppendTiming($"{label} {ms:F0} ms");
         }
     }
 
