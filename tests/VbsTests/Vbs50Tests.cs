@@ -36,6 +36,236 @@ public sealed class Vbs50Tests
         Assert.True(session.TryRun(out var error), error?.ToString());
     }
 
+    // ── ByRef on method calls / array elements (checklist: Procedures) ──────
+
+    [Fact]
+    public void ByRefWriteBackOnObjectMethodCalls()
+    {
+        // n = 1 before each call; only the unparenthesized ByRef forms write back.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Class Inc\n" +
+            "    Public Sub Inc(x)\n" +
+            "        x = x + 1\n" +
+            "    End Sub\n" +
+            "End Class\n" +
+            "Dim o, n\n" +
+            "Set o = New Inc\n" +
+            "n = 1\n" +
+            "o.Inc n\n" +
+            "WScript.Echo n\n" +                      // 2  (ByRef)
+            "n = 1\n" +
+            "Call o.Inc(n)\n" +
+            "WScript.Echo n\n" +                      // 2  (Call keeps ByRef)
+            "n = 1\n" +
+            "o.Inc (n)\n" +
+            "WScript.Echo n\n" +                      // 1  (parens force ByVal)
+            "n = 1\n" +
+            "Call o.Inc((n))\n" +
+            "WScript.Echo n",                          // 1  (double parens ByVal
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "2", "2", "1", "1" }, host.Lines);
+    }
+
+    [Fact]
+    public void ByRefWriteBackOnFunctionMethodsAndExpressionCalls()
+    {
+        // Function methods in expressions must also write back.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Class Math\n" +
+            "    Public Function Bump(x)\n" +
+            "        x = x + 10\n" +
+            "        Bump = x * 2\n" +
+            "    End Function\n" +
+            "End Class\n" +
+            "Dim m, n, total\n" +
+            "Set m = New Math\n" +
+            "n = 5\n" +
+            "total = m.Bump(n)\n" +
+            "WScript.Echo total, n\n" +               // 30 15
+            "n = 1\n" +
+            "total = m.Bump(n) + m.Bump(n)\n" +
+            "WScript.Echo total, n",                    // 48 23 (chained, both run)
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "30 15", "64 21" }, host.Lines);
+    }
+
+    [Fact]
+    public void ByRefWriteBackBetweenMethodsOfOneClass()
+    {
+        // A method calling another method of the same instance passes ByRef.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Class Outer\n" +
+            "    Public Sub Helper(x)\n" +
+            "        x = x & \"-helped\"\n" +
+            "    End Sub\n" +
+            "    Public Sub DoIt(y)\n" +
+            "        Helper y\n" +                      // plain Sub form: ByRef
+            "    End Sub\n" +
+            "End Class\n" +
+            "Dim o, s\n" +
+            "Set o = New Outer\n" +
+            "s = \"seed\"\n" +
+            "o.DoIt s\n" +
+            "WScript.Echo s",                           // seed-helped
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "seed-helped" }, host.Lines);
+    }
+
+    [Fact]
+    public void ByValParametersAreNeverWrittenBack()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Class C\n" +
+            "    Public Sub ByValSub(ByVal x)\n" +
+            "        x = 99\n" +
+            "    End Sub\n" +
+            "    Public Function ByValFun(ByVal x)\n" +
+            "        x = 99\n" +
+            "        ByValFun = x\n" +
+            "    End Function\n" +
+            "End Class\n" +
+            "Dim c, a, arr(2)\n" +
+            "Set c = New C\n" +
+            "a = 1\n" +
+            "c.ByValSub a\n" +
+            "WScript.Echo a\n" +                       // 1 (ByVal: no write-back)
+            "arr(0) = 1\n" +
+            "c.ByValSub arr(0)\n" +
+            "WScript.Echo arr(0)\n" +                   // 1
+            "a = 2\n" +
+            "WScript.Echo c.ByValFun(a), a",            // 99 2
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "1", "1", "99 2" }, host.Lines);
+    }
+
+    [Fact]
+    public void ByRefForArrayElementsIsLiveAlias()
+    {
+        // The parameter must ALIAS the element: arr(0) shows the new value
+        // while the Sub is still running, and the change survives an error.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Class Probe\n" +
+            "    Public Sub Show(a)\n" +
+            "        a(0) = 41\n" +
+            "        WScript.Echo a(0)\n" +             // 41 — visible DURING call
+            "        a(0) = a(0) + 1\n" +
+            "        Err.Raise 5\n" +                    // fail mid-call
+            "    End Sub\n" +
+            "End Class\n" +
+            "Dim p, arr(2)\n" +
+            "Set p = New Probe\n" +
+            "arr(0) = 1\n" +
+            "On Error Resume Next\n" +
+            "p.Show arr\n" +
+            "WScript.Echo arr(0), Err.Number",          // 42, 5 — survives the error
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "41", "42 5" }, host.Lines);
+    }
+
+    [Fact]
+    public void ByRefArrayElementsToPlainSubsAndMethods()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Sub BumpElem(a)\n" +
+            "    a = a + 1\n" +
+            "End Sub\n" +
+            "Class C\n" +
+            "    Public Sub Bump(x)\n" +
+            "        x = x + 1\n" +
+            "    End Sub\n" +
+            "End Class\n" +
+            "Dim c, fixed(1), dyn()\n" +
+            "Set c = New C\n" +
+            "ReDim dyn(1)\n" +
+            "fixed(0) = 10\n" +
+            "dyn(0) = 10\n" +
+            "BumpElem fixed(0)\n" +
+            "WScript.Echo fixed(0)\n" +                 // 11 — plain Sub, ByRef
+            "BumpElem dyn(0)\n" +
+            "WScript.Echo dyn(0)\n" +                   // 11 — dynamic array too
+            "c.Bump fixed(0)\n" +
+            "WScript.Echo fixed(0)\n" +                 // 12 — method, ByRef
+            "c.Bump (fixed(0))\n" +
+            "WScript.Echo fixed(0)\n" +                 // 12 — parens force ByVal
+            "Call c.Bump(dyn(0))\n" +
+            "WScript.Echo dyn(0)",                       // 13 — Call keeps ByRef
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "11", "11", "12", "12", "12" }, host.Lines);
+    }
+
+    [Fact]
+    public void ByRefWriteBackForGetRefCalls()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Sub Bump(x)\n" +
+            "    x = x + 1\n" +
+            "End Sub\n" +
+            "Dim f, n, arr(1)\n" +
+            "Set f = GetRef(\"Bump\")\n" +
+            "n = 1\n" +
+            "f n\n" +                                   // called via the ref: ByRef
+            "WScript.Echo n\n" +
+            "arr(0) = 5\n" +
+            "f arr(0)\n" +
+            "WScript.Echo arr(0)",
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "2", "6" }, host.Lines);
+    }
+
+    [Fact]
+    public void ClassFieldsPassedAsArgumentsAreNotWrittenBack()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Sub Bump(x)\n" +
+            "    x = x + 1\n" +
+            "End Sub\n" +
+            "Class Holder\n" +
+            "    Public Value\n" +
+            "    Public Sub Pass()\n" +
+            "        Bump Value\n" +                    // field: copy, no write-back
+            "    End Sub\n" +
+            "End Class\n" +
+            "Dim h\n" +
+            "Set h = New Holder\n" +
+            "h.Value = 7\n" +
+            "h.Pass\n" +
+            "WScript.Echo h.Value",
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "7" }, host.Lines);
+    }
+
     // ── With ─────────────────────────────────────────────────────────────────
 
     [Fact]
