@@ -896,9 +896,18 @@ public sealed class VbsParser
     /// </summary>
     private VbsStmt ParseCalleeTail(int line, int col, VbsExpr callee, bool isSet)
     {
-        if (CheckPunct("("))
+        while (CheckPunct("("))
         {
             var args = ParseParenArgs();
+
+            // `a.Item("x").Value = y`: the call is only a step in a longer chain.
+            if (CheckPunct("."))
+            {
+                callee = new VbsInvokeExpr(line, callee, args);
+                while (MatchPunct("."))
+                    callee = new VbsMemberExpr(line, callee, ExpectMemberName());
+                continue;
+            }
 
             if (CheckPunct("="))
             {
