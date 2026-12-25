@@ -5748,7 +5748,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             thumb, Math.Max(4f, track.Height - 4f));
     }
 
-    private static void PaintTopScrollbarButton(SKCanvas canvas, RectangleF rect, bool upOrLeft, bool pressed)
+    private static void PaintTopScrollbarButton(SKCanvas canvas, RectangleF rect, bool upOrLeft, bool pressed, bool vertical)
     {
         using var face = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
         using var light = new SKPaint { Color = new SKColor(255, 255, 255), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
@@ -5761,7 +5761,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float cx = rect.Left + rect.Width * 0.5f, cy = rect.Top + rect.Height * 0.5f;
         using var arrow = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Fill, IsAntialias = false };
         using var path = new SKPathBuilder();
-        if (rect.Height >= rect.Width)
+        if (vertical)
         {
             if (upOrLeft) { path.MoveTo(cx, cy - 4); path.LineTo(cx - 4, cy + 3); path.LineTo(cx + 4, cy + 3); }
             else { path.MoveTo(cx - 4, cy - 3); path.LineTo(cx + 4, cy - 3); path.LineTo(cx, cy + 4); }
@@ -5793,8 +5793,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             using var border = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
             canvas.DrawRect(SKRect.Create(track.X, track.Y, track.Width, track.Height), bg);
             canvas.DrawRect(SKRect.Create(track.X + .5f, track.Y + .5f, track.Width - 1, track.Height - 1), border);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Y, track.Width, TopScrollbarExtent), true, false);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Bottom - TopScrollbarExtent, track.Width, TopScrollbarExtent), false, false);
+            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Y, track.Width, TopScrollbarExtent), true, false, true);
+            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Bottom - TopScrollbarExtent, track.Width, TopScrollbarExtent), false, false, true);
             var thumb = GetTopVerticalThumb(track, maxY, _scrollOffset.Y);
             using var tf = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Fill, IsAntialias = false };
             using var te = new SKPaint { Color = new SKColor(64, 64, 64), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
@@ -5809,8 +5809,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             using var border = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
             canvas.DrawRect(SKRect.Create(track.X, track.Y, track.Width, track.Height), bg);
             canvas.DrawRect(SKRect.Create(track.X + .5f, track.Y + .5f, track.Width - 1, track.Height - 1), border);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Y, TopScrollbarExtent, track.Height), true, false);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.Right - TopScrollbarExtent, track.Y, TopScrollbarExtent, track.Height), false, false);
+            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Y, TopScrollbarExtent, track.Height), true, false, false);
+            PaintTopScrollbarButton(canvas, new RectangleF(track.Right - TopScrollbarExtent, track.Y, TopScrollbarExtent, track.Height), false, false, false);
             var thumb = GetTopHorizontalThumb(track, maxX, _scrollOffset.X);
             using var tf = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Fill, IsAntialias = false };
             using var te = new SKPaint { Color = new SKColor(64, 64, 64), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
@@ -10896,7 +10896,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             metrics.HorizontalThumbLength, Math.Max(4f, track.Height - 4f));
     }
 
-    private static void PaintFrameScrollButton(Graphics g, RectangleF rect, bool pressed, bool upOrLeft)
+    private static void PaintFrameScrollButton(Graphics g, RectangleF rect, bool pressed, bool upOrLeft, bool vertical)
     {
         using var face = new SolidBrush(Color.FromArgb(212, 208, 200));
         using var edgeLight = new Pen(Color.FromArgb(255, 255, 255));
@@ -10909,10 +10909,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float cx = rect.X + rect.Width / 2f;
         float cy = rect.Y + rect.Height / 2f;
         PointF[] tri = upOrLeft
-            ? (rect.Height >= rect.Width
+            ? (vertical
                 ? new[] { new PointF(cx, cy - 4), new PointF(cx - 4, cy + 3), new PointF(cx + 4, cy + 3) }
                 : new[] { new PointF(cx - 4, cy), new PointF(cx + 3, cy - 4), new PointF(cx + 3, cy + 4) })
-            : (rect.Height >= rect.Width
+            : (vertical
                 ? new[] { new PointF(cx - 4, cy - 3), new PointF(cx + 4, cy - 3), new PointF(cx, cy + 4) }
                 : new[] { new PointF(cx - 3, cy - 4), new PointF(cx + 4, cy), new PointF(cx - 3, cy + 4) });
         using var arrow = new SolidBrush(Color.FromArgb(0, 0, 0));
@@ -10933,8 +10933,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             var top = new RectangleF(track.Left, track.Top, track.Width, arrow);
             var bottom = new RectangleF(track.Left, track.Bottom - arrow, track.Width, arrow);
-            PaintFrameScrollButton(g, top, false, true);
-            PaintFrameScrollButton(g, bottom, false, false);
+            PaintFrameScrollButton(g, top, false, true, true);
+            PaintFrameScrollButton(g, bottom, false, false, true);
             float travel = Math.Max(1f, trackLength - thumbLength);
             float offset = maxScroll <= 0 ? 0f : travel * Math.Clamp(scroll / maxScroll, 0f, 1f);
             var thumb = new RectangleF(track.Left + 2f, track.Top + arrow + offset,
@@ -10948,8 +10948,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             var left = new RectangleF(track.Left, track.Top, arrow, track.Height);
             var right = new RectangleF(track.Right - arrow, track.Top, arrow, track.Height);
-            PaintFrameScrollButton(g, left, false, true);
-            PaintFrameScrollButton(g, right, false, false);
+            PaintFrameScrollButton(g, left, false, true, false);
+            PaintFrameScrollButton(g, right, false, false, false);
             float travel = Math.Max(1f, trackLength - thumbLength);
             float offset = maxScroll <= 0 ? 0f : travel * Math.Clamp(scroll / maxScroll, 0f, 1f);
             var thumb = new RectangleF(track.Left + arrow + offset, track.Top + 2f,
