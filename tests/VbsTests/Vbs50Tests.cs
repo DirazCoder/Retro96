@@ -1253,6 +1253,92 @@ public sealed class Vbs50Tests
     // ── RegExp ───────────────────────────────────────────────────────────────
 
     [Fact]
+    public void RegExpRejects55SyntaxWithSyntaxError5017()
+    {
+        // VBScript 5.0 shipped the RegExp 1.0 engine; lazy quantifiers,
+        // {n,m} intervals, non-capturing groups and lookahead arrived with
+        // the 5.5 engine and must fail with error 5017 here.
+        string[] patterns =
+        {
+            "a*?", "a+?", "a??",           // lazy quantifiers (5.5)
+            "a{2,4}", "a{2,}", "a{2}",     // {n,m} intervals (5.5)
+            "(?:ab)+",                      // non-capturing groups (5.5)
+            "a(?=b)", "a(?!b)",            // lookahead (5.5)
+            "(?i)abc",                      // inline options (5.5)
+            "\\Aabc", "abc\\Z",            // \\A/\\Z anchors (5.5)
+            "\\u0041",                      // \\u escapes (5.5)
+        };
+        foreach (string pattern in patterns)
+        {
+            var host = new RecordingHost();
+            var session = CreateSession(
+                "Dim re\n" +
+                "Set re = New RegExp\n" +
+                "re.Pattern = \"" + pattern + "\"\n" +
+                "On Error Resume Next\n" +
+                "re.Test \"x\"\n" +
+                "WScript.Echo Err.Number",
+                host);
+            Run(session);
+            Assert.Equal(new[] { "5017" }, host.Lines);
+        }
+    }
+
+    [Fact]
+    public void RegExpAccepts50EraSyntax()
+    {
+        // Everything the 1.0 engine did support keeps working.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Dim re\n" +
+            "Set re = New RegExp\n" +
+            "re.Global = True\n" +
+            "re.Pattern = \"\\d+\"\n" +
+            "WScript.Echo re.Test(\"ab12\")\n" +
+            "re.Pattern = \"(ab)+c?\"\n" +
+            "WScript.Echo re.Test(\"ababcx\")\n" +
+            "re.Pattern = \"\\sc\\w+\"\n" +
+            "WScript.Echo re.Test(\" big cat\")\n" +
+            "re.Pattern = \"a|b|cd\"\n" +
+            "WScript.Echo re.Test(\"cd\")\n" +
+            "re.Pattern = \"(a)\\1\"\n" +
+            "WScript.Echo re.Test(\"aa\")\n" +
+            "re.Pattern = \"\\x41\"\n" +
+            "WScript.Echo re.Test(\"A\")\n" +
+            "re.Pattern = \"a{2\"\n" +        // literal brace, not an interval
+            "WScript.Echo re.Test(\"a{2\")",
+            host);
+        Run(session);
+        Assert.Equal(new[] { "True", "True", "True", "True", "True", "True", "True" },
+            host.Lines);
+    }
+
+    [Fact]
+    public void RegExpHasNoMultilineOrSubMatchesIn50()
+    {
+        // Multiline and SubMatches are 5.5; a 5.0 object answers 438.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Dim re, ms\n" +
+            "Set re = New RegExp\n" +
+            "On Error Resume Next\n" +
+            "re.Multiline = True\n" +
+            "WScript.Echo Err.Number\n" +
+            "Err.Clear\n" +
+            "re.Pattern = \"(a)(b)\"\n" +
+            "Set ms = re.Execute(\"ab\")\n" +
+            "WScript.Echo ms(0).SubMatches.Count\n" +
+            "WScript.Echo Err.Number\n" +
+            "Err.Clear\n" +
+            "WScript.Echo re.Test(\"ab\")",
+            host);
+        Run(session);
+        // 438 = Object doesn't support this property or method; the last
+        // line proves the object still works after the failed probes.
+        Assert.Equal(new[] { "438", "438", "True" }, host.Lines);
+    }
+
+    [Fact]
     public void RegExpViaNewSupportsTestReplaceExecute()
     {
         var host = new RecordingHost();
