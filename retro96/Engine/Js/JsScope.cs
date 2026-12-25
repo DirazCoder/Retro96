@@ -104,6 +104,22 @@ public class JsScope
         return true;
     }
 
+    /// <summary>True when an assignment from this scope lands in its own
+    /// slot, so no <see cref="JsAssignRef"/> is needed. The root scope (window
+    /// sync) and with scopes (object writes) take the general path.</summary>
+    internal bool CanStoreToSlot(string name, ref int slot) =>
+        this is not JsWithScope && TryGetSlot(name, ref slot, out _);
+
+    /// <summary>Write half of <see cref="CanStoreToSlot"/>. The name is checked
+    /// again because the right-hand side may have moved or removed it.</summary>
+    internal void StoreToSlot(string name, int slot, JsValue value)
+    {
+        if ((uint)slot < (uint)_count && string.Equals(_names[slot], name))
+            _values[slot] = value;
+        else
+            PutLocal(name, value);
+    }
+
     internal bool HasOwn(string name) => TryGetOwn(name, out _);
 
     /// <summary>Own-binding write — virtual so object scopes (with) can

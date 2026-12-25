@@ -373,15 +373,28 @@ internal static class JsJit
             : "undefined");
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    internal static void PrepAssignSite(JsInterpreter interp, JsVm.Frame f, JsNameSite site) =>
-        f.ObjCells[site.RefIndex] = JsVm.ResolveAssignmentSink(interp.CurrentScope, site.Name);
+    internal static void PrepAssignSite(JsInterpreter interp, JsVm.Frame f, JsNameSite site)
+    {
+        // A bare JsScope in the cell means "own slot of that scope": no allocation.
+        var scope = interp.CurrentScope;
+        f.ObjCells[site.RefIndex] = scope.CanStoreToSlot(site.Name, ref site.Slot)
+            ? scope
+            : JsVm.ResolveAssignmentSink(scope, site.Name);
+    }
 
     internal static JsValue StorePreparedSite(JsInterpreter interp, JsVm.Frame f, JsNameSite site, JsValue value)
     {
-        var sink = (JsAssignRef)f.ObjCells[site.RefIndex]!;
-        sink.Target!.Put(sink.Name, value);
-        if (sink.SyncGlobalFallback)
-            sink.Target.GlobalFallback?.Set(sink.Name, value);
+        if (f.ObjCells[site.RefIndex] is JsScope local)
+        {
+            local.StoreToSlot(site.Name, site.Slot, value);
+        }
+        else
+        {
+            var sink = (JsAssignRef)f.ObjCells[site.RefIndex]!;
+            sink.Target!.Put(sink.Name, value);
+            if (sink.SyncGlobalFallback)
+                sink.Target.GlobalFallback?.Set(sink.Name, value);
+        }
         JsInterpreter.SyncArgumentsFromParam(interp.CurrentScope, site.Name, value);
         interp.DebugVariableWrite(site.Name, value);
         return value;
