@@ -4852,11 +4852,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         g.Restore(oldClip);
 
         // Same focus ring the textarea overlay draws.
-        if (!HasAuthoredFieldBorder(el))
-        {
-            DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
-                face.Width, face.Height));
-        }
+        DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
+            face.Width, face.Height));
 
     }
 
@@ -4866,11 +4863,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         using var pen = new Pen(Color.FromArgb(0x10, 0x10, 0x10), 2);
         g.DrawRectangle(pen, field.X + 1, field.Y + 1, field.Width - 2, field.Height - 2);
     }
-
-    private static bool HasAuthoredFieldBorder(DomElement el) =>
-        el.Style is { } style &&
-        (style.OwnBorderTopStyle || style.OwnBorderRightStyle ||
-         style.OwnBorderBottomStyle || style.OwnBorderLeftStyle);
 
     private bool IsFocusedFieldSuppressedByPageSelection()
     {
@@ -5304,13 +5296,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 scrollbarTrack);
         }
 
-        if (el.Style is not { } focusStyle ||
-            !(focusStyle.OwnBorderTopStyle || focusStyle.OwnBorderRightStyle ||
-              focusStyle.OwnBorderBottomStyle || focusStyle.OwnBorderLeftStyle))
-        {
-            DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
-                face.Width, face.Height));
-        }
+        DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
+            face.Width, face.Height));
     }
 
     private bool EmbeddedMidiUiAllowed()
