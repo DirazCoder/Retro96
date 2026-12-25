@@ -779,4 +779,30 @@ public sealed class Vbs50Tests
 
         Assert.Equal(new[] { "abcdef", "gh", "after stop" }, host.Lines);
     }
+
+    [Fact]
+    public void AssignmentThroughAMethodCallResultParsesAndRuns()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Class Box\n" +
+            "    Public Value\n" +
+            "End Class\n" +
+            "Class Doc\n" +
+            "    Private mBox\n" +
+            "    Public Function Find(id)\n" +
+            "        If IsEmpty(mBox) Then Set mBox = New Box\n" +
+            "        Set Find = mBox\n" +
+            "    End Function\n" +
+            "End Class\n" +
+            "Dim d\n" +
+            "Set d = New Doc\n" +
+            "d.Find(\"x\").Value = \"hi\"\n" +
+            "WScript.Echo d.Find(\"x\").Value",
+            host);
+
+        Run(session);
+
+        Assert.Equal(new[] { "hi" }, host.Lines);
+    }
 }
