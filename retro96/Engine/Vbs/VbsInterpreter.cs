@@ -20,7 +20,7 @@ internal sealed class VbsFrame
     /// <summary>Current class instance while executing class code (Me).</summary>
     public VbsClassInstance? Me;
     /// <summary>Objects of enclosing With blocks, outermost first. Unqualified
-    /// `.Member` resolves against this stack, innermost first.</summary>
+    /// `.Member` resolves against the innermost active With object.</summary>
     public List<VbsVariant>? WithStack;
 }
 
@@ -87,7 +87,7 @@ public sealed class VbsInterpreter
 
         RegisterProcedures(_script);
 
-        // Named host items (WScript, document bridges, …) become globals.
+        // Named host items (WScript, document bridges, ...) become globals.
         if (namedItems != null)
             foreach (var (name, obj) in namedItems)
                 _globals[name] = new VbsCell(VbsVariant.Of(obj));
@@ -131,8 +131,9 @@ public sealed class VbsInterpreter
     {
         foreach (var stmt in script.Body.OfType<VbsSubStatement>())
         {
-            if (!_procedures.TryAdd(stmt.Name, new VbsProcedure(stmt.Name, stmt.IsFunction,
-                    stmt.Params.Select(p => (p.Name, p.ByVal)).ToList(), stmt.Body)))
+            if (_classes.ContainsKey(stmt.Name) ||
+                !_procedures.TryAdd(stmt.Name, new VbsProcedure(stmt.Name, stmt.IsFunction,
+                    stmt.Params.Select(p => (p.Name, p.ByVal)).ToList(), stmt.Body.ToList())))
                 throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
                     $"Name redefined: '{stmt.Name}'", stmt.Line);
         }
@@ -149,7 +150,7 @@ public sealed class VbsInterpreter
     public VbsVariant CallProcedure(string name, params VbsVariant[] args)
     {
         if (!_procedures.TryGetValue(name, out var proc))
-            throw new VbsRuntimeException(VbsErrorNumbers.SubOrFunctionNotDefined,
+            throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                 $"Sub or Function not defined: '{name}'");
         var argExprs = args.Select(a => (VbsExpr)new VbsLiteralExpr(0, a)).ToList();
         var frame = new VbsFrame { Locals = _globals, IsGlobal = true };
@@ -208,7 +209,10 @@ public sealed class VbsInterpreter
             case VbsDoLoopStatement dos: ExecDo(dos, f); break;
             case VbsWhileStatement whiles: ExecWhile(whiles, f); break;
             case VbsExitStatement exit: ExecExit(exit); break;
-            case VbsOnErrorStatement onError: f.ErrorResumeNext = onError.ResumeNext; break;
+            case VbsOnErrorStatement onError:
+                f.ErrorResumeNext = onError.ResumeNext;
+                if (!onError.ResumeNext) _err.Clear();
+                break;
             case VbsOptionExplicitStatement: _optionExplicit = true; break;
             case VbsWithStatement with: ExecWith(with, f); break;
             case VbsClassStatement: break;   // hoisted at construction
@@ -225,6 +229,7 @@ public sealed class VbsInterpreter
         var obj = objVal.AsObject() ??
             throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
                 "Object variable not set", stmt.Line);
+        _ = obj;
         (f.WithStack ??= new List<VbsVariant>()).Add(objVal);
         try
         {
@@ -365,7 +370,7 @@ public sealed class VbsInterpreter
         var value = EvalExpr(stmt.Value, f);
         if (value.Type == VbVarType.Object)
         {
-            // Implicit Let on an object → its default property, else 438.
+            // Implicit Let on an object -> its default property, else 438.
             if (!value.TryDefault(out var def))
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                     "Object doesn't support this property or method", stmt.Line);
@@ -405,14 +410,16 @@ public sealed class VbsInterpreter
 
             case VbsWithMemberExpr wm:
             {
-                foreach (var o in WithObjects(f))
-                    if (o.TrySetMember(wm.Member, value))
-                        return;
+                var inner = CurrentWithObject(f) ??
+                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
+                        "Object required");
+                if (inner.TrySetMember(wm.Member, value))
+                    return;
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                     $"Object doesn't support this property or method: '{wm.Member}'");
             }
 
-            // obj.Prop(i, …) = v / Set obj.Prop(i, …) = o → indexed Property
+            // obj.Prop(i, ...) = v / Set obj.Prop(i, ...) = o -> indexed Property
             // Let/Set (class instances; other objects fall through to 438).
             case VbsInvokeExpr inv when inv.Target is VbsMemberExpr m2:
             {
@@ -430,11 +437,13 @@ public sealed class VbsInterpreter
 
             case VbsInvokeExpr inv when inv.Target is VbsWithMemberExpr wm2:
             {
+                var inner = CurrentWithObject(f) ??
+                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
+                        "Object required");
                 var indices = EvalArgs(inv.Args, f);
-                foreach (var o in WithObjects(f))
-                    if (o is IVbsIndexedPropertyAssign indexed &&
-                        indexed.TryAssignIndexed(wm2.Member, indices, value, isSet))
-                        return;
+                if (inner is IVbsIndexedPropertyAssign indexed &&
+                    indexed.TryAssignIndexed(wm2.Member, indices, value, isSet))
+                    return;
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                     $"Object doesn't support this property or method: '{wm2.Member}'");
             }
@@ -540,6 +549,8 @@ public sealed class VbsInterpreter
         var to = EvalExpr(stmt.To, f);
         var step = stmt.Step != null ? EvalExpr(stmt.Step, f) : VbsVariant.Of((short)1);
         double stepNum = step.ToDoubleMath();
+        if (double.IsNaN(stepNum))
+            throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch", stmt.Line);
         string cmp = stepNum >= 0 ? "<=" : ">=";
 
         cell.Value = from;
@@ -642,7 +653,7 @@ public sealed class VbsInterpreter
 
     // ── Expressions ─────────────────────────────────────────────────────────
 
-    private VbsVariant[] EvalArgs(List<VbsExpr> args, VbsFrame f)
+    private VbsVariant[] EvalArgs(IReadOnlyList<VbsExpr> args, VbsFrame f)
     {
         var vals = new VbsVariant[args.Count];
         for (int i = 0; i < vals.Length; i++)
@@ -713,7 +724,7 @@ public sealed class VbsInterpreter
         if (VbsBuiltins.Table.TryGetValue(e.Name, out var builtin))
         {
             _ctx.CallerFrame = f;   // Eval/Execute/GetRef need the caller scope
-            return builtin(_ctx, Array.Empty<VbsVariant>());   // Now, Date, Rnd, Err, …
+            return builtin(_ctx, Array.Empty<VbsVariant>());   // Now, Date, Rnd, Err, ...
         }
 
         if (VbsBuiltins.Constants.TryGetValue(e.Name, out var constant))
@@ -761,34 +772,30 @@ public sealed class VbsInterpreter
             $"Class is not defined: '{ne.ClassName}'", ne.Line);
     }
 
-    /// <summary>With objects of the frame, innermost first.</summary>
-    private IEnumerable<IVbsDispatchObject> WithObjects(VbsFrame f)
+    /// <summary>Innermost active With object for the frame.</summary>
+    private static IVbsDispatchObject? CurrentWithObject(VbsFrame f)
     {
-        if (f.WithStack != null)
-            for (int i = f.WithStack.Count - 1; i >= 0; i--)
-            {
-                var v = f.WithStack[i];
-                if (v.Type == VbVarType.Object && v.AsObject() is { } o)
-                    yield return o;
-            }
+        if (f.WithStack == null || f.WithStack.Count == 0) return null;
+        var v = f.WithStack[^1];
+        return v.Type == VbVarType.Object ? v.AsObject() : null;
     }
 
-    /// <summary>Unqualified `.Member` read: innermost With object first; the
-    /// outer blocks are consulted only when the inner object lacks the member
-    /// (documented resolution choice).</summary>
+    /// <summary>Unqualified `.Member` read: resolved strictly against the innermost With object.</summary>
     private VbsVariant EvalWithMemberGet(VbsWithMemberExpr e, VbsFrame f)
     {
-        foreach (var o in WithObjects(f))
-            if (o.TryGetMember(e.Member, out var value))
-                return value;
+        var inner = CurrentWithObject(f) ??
+            throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
+                "Object required");
+        if (inner.TryGetMember(e.Member, out var value))
+            return value;
         throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
             $"Object doesn't support this property or method: '{e.Member}'");
     }
 
     /// <summary>
-    /// Runtime resolution of name(args): user procedure → builtin → array
-    /// index → object default-property invoke. byrefAllowed is false only for
-    /// the `f(x)` statement form (single parenthesized argument → ByVal).
+    /// Runtime resolution of name(args): user procedure -> builtin -> array
+    /// index -> object default-property invoke. byrefAllowed is false only for
+    /// the `f(x)` statement form (single parenthesized argument -> ByVal).
     /// </summary>
     private VbsVariant EvalInvoke(VbsInvokeExpr e, VbsFrame f, bool byrefAllowed)
     {
@@ -850,12 +857,12 @@ public sealed class VbsInterpreter
         // `.Member(args)` inside a With block.
         if (e.Target is VbsWithMemberExpr wm)
         {
+            var inner = CurrentWithObject(f) ??
+                throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
+                    "Object required");
             var argVals = EvalArgs(e.Args, f);
-            foreach (var o in WithObjects(f))
-                if (o.TryInvoke(wm.Member, argVals, out var result)) return result;
-            if (argVals.Length == 0)
-                foreach (var o in WithObjects(f))
-                    if (o.TryGetMember(wm.Member, out var result)) return result;
+            if (inner.TryInvoke(wm.Member, argVals, out var result)) return result;
+            if (argVals.Length == 0 && inner.TryGetMember(wm.Member, out result)) return result;
             throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                 $"Object doesn't support this property or method: '{wm.Member}'");
         }
@@ -879,7 +886,7 @@ public sealed class VbsInterpreter
 
     // ── Procedures ──────────────────────────────────────────────────────────
 
-    private VbsVariant InvokeProcedure(VbsProcedure proc, List<VbsExpr> argExprs,
+    private VbsVariant InvokeProcedure(VbsProcedure proc, IReadOnlyList<VbsExpr> argExprs,
                                        VbsFrame caller, bool byrefAllowed)
     {
         if (argExprs.Count != proc.Params.Count)
@@ -902,7 +909,7 @@ public sealed class VbsInterpreter
                 var argExpr = argExprs[i];
 
                 // ByRef binds the caller's CELL — but only for a plain variable
-                // reference (VbsNameExpr). `(x)` or expressions → ByVal.
+                // reference (VbsNameExpr). `(x)` or expressions -> ByVal.
                 VbsCell? cell = null;
                 if (!byval && byrefAllowed && argExpr is VbsNameExpr n &&
                     TryFindCell(n.Name, caller, out var found))
@@ -980,7 +987,7 @@ public sealed class VbsInterpreter
         }
     }
 
-    /// <summary>GetRef(name) → callable reference to a script procedure.</summary>
+    /// <summary>GetRef(name) -> callable reference to a script procedure.</summary>
     internal IVbsDispatchObject CreateGetRef(string procName)
     {
         if (!_procedures.TryGetValue(procName, out var proc))
@@ -997,7 +1004,7 @@ public sealed class VbsInterpreter
         VbsExpr expr;
         try { expr = VbsParser.ParseExpressionText(code); }
         catch (VbsSyntaxException ex)
-        { throw new VbsRuntimeException(ex.Number, ex.Message); }
+        { throw new VbsRuntimeException(ex.Number, ex.Message, ex.Line); }
         var frame = callerFrame ?? new VbsFrame { Locals = _globals, IsGlobal = true };
         return EvalExpr(expr, frame);
     }
@@ -1027,7 +1034,7 @@ public sealed class VbsInterpreter
     {
         try { return VbsParser.Parse(code); }
         catch (VbsSyntaxException ex)
-        { throw new VbsRuntimeException(ex.Number, ex.Message); }
+        { throw new VbsRuntimeException(ex.Number, ex.Message, ex.Line); }
     }
 
     // ── Scope helpers ───────────────────────────────────────────────────────
@@ -1056,25 +1063,22 @@ public sealed class VbsInterpreter
 
     /// <summary>
     /// Cell for an assignment: existing declaration first (procedure-local,
-    /// class field, then global). Undeclared: Option Explicit → 500; otherwise
+    /// class field, then global). Undeclared: Option Explicit -> 500; otherwise
     /// implicit — local when inside a procedure, global at script level.
     /// </summary>
     private VbsCell ResolveCellForWrite(string name, VbsFrame f)
     {
         if (f.Locals.TryGetValue(name, out var cell)) return cell;
         if (f.Me != null && f.Me.Fields.TryGetValue(name, out var meCell)) return meCell;
-        if (f.IsGlobal)
-        {
-            cell = new VbsCell();
-            _globals[name] = cell;
-            return cell;
-        }
         if (_globals.TryGetValue(name, out cell)) return cell;
         if (_optionExplicit)
             throw new VbsRuntimeException(VbsErrorNumbers.VariableNotDefined,
                 $"Variable is not defined: '{name}'");
         cell = new VbsCell();
-        f.Locals[name] = cell;
+        if (f.IsGlobal)
+            _globals[name] = cell;
+        else
+            f.Locals[name] = cell;
         return cell;
     }
 }

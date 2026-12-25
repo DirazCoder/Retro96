@@ -29,10 +29,13 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
     /// <summary>Host helper: returns a fresh RegExp for the
     /// "VBScript.RegExp" ProgID (case-insensitive), else null so the host
     /// falls through to its normal (usually deny) behavior.</summary>
-    public static VbsRegExpObject? TryCreate(string progId) =>
-        progId.Equals("VBScript.RegExp", StringComparison.OrdinalIgnoreCase)
+    public static VbsRegExpObject? TryCreate(string progId)
+    {
+        if (string.IsNullOrEmpty(progId)) return null;
+        return progId.Equals("VBScript.RegExp", StringComparison.OrdinalIgnoreCase)
             ? new VbsRegExpObject()
             : null;
+    }
 
     public string VbsTypeName => "RegExp";
 
@@ -40,7 +43,7 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
     {
         try
         {
-            return new Regex(Pattern,
+            return new Regex(Pattern ?? "",
                 IgnoreCase ? RegexOptions.IgnoreCase : RegexOptions.None,
                 TimeSpan.FromSeconds(2));
         }
@@ -48,6 +51,19 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
         {
             throw new VbsRuntimeException(VbsErrorNumbers.RegExpSyntax,
                 "Syntax error in regular expression");
+        }
+    }
+
+    private static T RunRegex<T>(Func<T> op)
+    {
+        try
+        {
+            return op();
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            throw new VbsRuntimeException(VbsErrorNumbers.RegExpSyntax,
+                "Regular expression evaluation timed out");
         }
     }
 
@@ -61,66 +77,74 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
 
     public bool TryGetMember(string name, out VbsVariant value)
     {
-        switch (name.ToLowerInvariant())
-        {
-            case "pattern": value = VbsVariant.Of(Pattern); return true;
-            case "ignorecase": value = VbsVariant.Of(IgnoreCase); return true;
-            case "global": value = VbsVariant.Of(Global); return true;
-        }
+        if (name.Equals("Pattern", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(Pattern); return true; }
+        if (name.Equals("IgnoreCase", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(IgnoreCase); return true; }
+        if (name.Equals("Global", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(Global); return true; }
+
         value = default;
         return false;
     }
 
     public bool TrySetMember(string name, VbsVariant value)
     {
-        switch (name.ToLowerInvariant())
-        {
-            case "pattern": Pattern = value.ToStringVariant(); return true;
-            case "ignorecase": IgnoreCase = value.ToBoolVariant(); return true;
-            case "global": Global = value.ToBoolVariant(); return true;
-        }
+        if (name.Equals("Pattern", StringComparison.OrdinalIgnoreCase))
+        { Pattern = value.ToStringVariant(); return true; }
+        if (name.Equals("IgnoreCase", StringComparison.OrdinalIgnoreCase))
+        { IgnoreCase = value.ToBoolVariant(); return true; }
+        if (name.Equals("Global", StringComparison.OrdinalIgnoreCase))
+        { Global = value.ToBoolVariant(); return true; }
+
         return false;
     }
 
     public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
     {
         result = VbsVariant.Empty;
-        switch (name.ToLowerInvariant())
+        if (name.Equals("Test", StringComparison.OrdinalIgnoreCase))
         {
-            case "test":
-                result = VbsVariant.Of(Compile().IsMatch(ArgString(args, 0)));
-                return true;
+            string s = ArgString(args, 0);
+            var re = Compile();
+            result = VbsVariant.Of(RunRegex(() => re.IsMatch(s)));
+            return true;
+        }
 
-            case "replace":
-            {
-                string s = ArgString(args, 0);
-                string repl = args.Length > 1 ? ArgString(args, 1) : "";
-                var re = Compile();
-                // Literal replacement (MatchEvaluator bypasses $ substitution);
-                // count 1 unless Global, per the 5.0 docs.
-                result = VbsVariant.Of(re.Replace(s, _ => repl, Global ? -1 : 1));
-                return true;
-            }
+        if (name.Equals("Replace", StringComparison.OrdinalIgnoreCase))
+        {
+            string s = ArgString(args, 0);
+            string repl = args.Length > 1 ? ArgString(args, 1) : "";
+            var re = Compile();
+            // Literal replacement (MatchEvaluator bypasses $ substitution);
+            // count 1 unless Global, per the 5.0 docs.
+            result = VbsVariant.Of(RunRegex(() => re.Replace(s, _ => repl, Global ? -1 : 1)));
+            return true;
+        }
 
-            case "execute":
+        if (name.Equals("Execute", StringComparison.OrdinalIgnoreCase))
+        {
+            string s = ArgString(args, 0);
+            var re = Compile();
+            var matches = RunRegex(() =>
             {
-                string s = ArgString(args, 0);
-                var re = Compile();
-                var matches = new List<Match>();
+                var list = new List<Match>();
                 if (Global)
                 {
                     foreach (Match m in re.Matches(s))
-                        if (m.Success) matches.Add(m);
+                        if (m.Success) list.Add(m);
                 }
                 else
                 {
                     Match first = re.Match(s);
-                    if (first.Success) matches.Add(first);
+                    if (first.Success) list.Add(first);
                 }
-                result = VbsVariant.Of(new VbsMatchesObject(matches));
-                return true;
-            }
+                return list;
+            });
+            result = VbsVariant.Of(new VbsMatchesObject(matches));
+            return true;
         }
+
         return false;
     }
 
@@ -138,23 +162,24 @@ public sealed class VbsMatchesObject : IVbsDispatchObject
 {
     private readonly List<Match> _matches;
 
-    internal VbsMatchesObject(List<Match> matches) => _matches = matches;
+    internal VbsMatchesObject(List<Match> matches) =>
+        _matches = matches ?? throw new ArgumentNullException(nameof(matches));
 
     public string VbsTypeName => "Matches";
 
     internal int Count => _matches.Count;
 
-    private VbsVariant At(int i)
+    private VbsVariant At(long index)
     {
-        if (i < 0 || i >= _matches.Count)
+        if (index < 0 || index >= _matches.Count)
             throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
                 "Subscript out of range");
-        return VbsVariant.Of(new VbsMatchObject(_matches[i]));
+        return VbsVariant.Of(new VbsMatchObject(_matches[(int)index]));
     }
 
     public bool TryGetMember(string name, out VbsVariant value)
     {
-        if (name.ToLowerInvariant() == "count")
+        if (name.Equals("Count", StringComparison.OrdinalIgnoreCase))
         {
             value = VbsVariant.FromLong(_matches.Count);
             return true;
@@ -168,9 +193,9 @@ public sealed class VbsMatchesObject : IVbsDispatchObject
     public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
     {
         result = VbsVariant.Empty;
-        if (name.ToLowerInvariant() == "item" && args.Length >= 1)
+        if (name.Equals("Item", StringComparison.OrdinalIgnoreCase) && args.Length >= 1)
         {
-            result = At((int)args[0].ToLongMath());
+            result = At(args[0].ToLongMath());
             return true;
         }
         return false;
@@ -181,7 +206,7 @@ public sealed class VbsMatchesObject : IVbsDispatchObject
         result = VbsVariant.Empty;
         if (args.Length >= 1)
         {
-            result = At((int)args[0].ToLongMath());
+            result = At(args[0].ToLongMath());
             return true;
         }
         return false;
@@ -207,6 +232,7 @@ public sealed class VbsMatchObject : IVbsDispatchObject
 
     internal VbsMatchObject(Match m)
     {
+        ArgumentNullException.ThrowIfNull(m);
         Value = m.Value;
         FirstIndex = m.Index;
         Length = m.Length;
@@ -216,12 +242,13 @@ public sealed class VbsMatchObject : IVbsDispatchObject
 
     public bool TryGetMember(string name, out VbsVariant value)
     {
-        switch (name.ToLowerInvariant())
-        {
-            case "value": value = VbsVariant.Of(Value); return true;
-            case "firstindex": value = VbsVariant.FromLong(FirstIndex); return true;
-            case "length": value = VbsVariant.FromLong(Length); return true;
-        }
+        if (name.Equals("Value", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(Value); return true; }
+        if (name.Equals("FirstIndex", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.FromLong(FirstIndex); return true; }
+        if (name.Equals("Length", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.FromLong(Length); return true; }
+
         value = default;
         return false;
     }

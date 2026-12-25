@@ -37,9 +37,17 @@ public static class VbsEngine
     public static bool TryCompile(string source,
                                   out VbsScript? script, out VbsErrorInfo? error)
     {
+        if (source == null)
+        {
+            script = null;
+            error = new VbsErrorInfo(0, "Source cannot be null.",
+                "Microsoft VBScript compilation error", 0);
+            return false;
+        }
+
         try
         {
-            script = Compile(source);
+            script = VbsParser.Parse(source);
             error = null;
             return true;
         }
@@ -52,17 +60,26 @@ public static class VbsEngine
         }
     }
 
-    public static VbsErrorInfo ToErrorInfo(VbsRuntimeException ex) =>
-        new(ex.Number, ex.Description, ex.ErrSource, ex.Line);
+    public static VbsErrorInfo ToErrorInfo(VbsRuntimeException ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        return new(ex.Number, ex.Description, ex.ErrSource, ex.Line);
+    }
 
-    public static VbsErrorInfo ToErrorInfo(VbsSyntaxException ex) =>
-        new(ex.Number, ex.Message, "Microsoft VBScript compilation error", ex.Line);
+    public static VbsErrorInfo ToErrorInfo(VbsSyntaxException ex)
+    {
+        ArgumentNullException.ThrowIfNull(ex);
+        return new(ex.Number, ex.Message, "Microsoft VBScript compilation error", ex.Line);
+    }
 
     /// <summary>Compile-and-run in one call. Runtime errors propagate as
     /// VbsRuntimeException; WScript.Quit propagates as VbsQuitException.</summary>
     public static void Run(string source, IVbsScriptHost host,
                            IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null)
     {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(host);
+
         var script = Compile(source);
         var interpreter = new VbsInterpreter(script, host, namedItems);
         interpreter.Run();
@@ -74,7 +91,7 @@ public static class VbsEngine
 /// Reuse it across the page's VBScript blocks to keep global state; create
 /// a fresh one per document.
 /// </summary>
-public sealed class VbsSession
+public sealed class VbsSession : IDisposable
 {
     private readonly VbsInterpreter _interpreter;
     private readonly SandboxedVbsHost? _sandbox;
@@ -94,14 +111,21 @@ public sealed class VbsSession
     public VbsSession(VbsScript script, IVbsScriptHost host,
                       IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null)
     {
+        ArgumentNullException.ThrowIfNull(script);
+        ArgumentNullException.ThrowIfNull(host);
+
         _sandbox = host as SandboxedVbsHost;
         _interpreter = new VbsInterpreter(script, host, namedItems);
     }
 
     /// <summary>Compile-and-construct. Throws VbsSyntaxException on bad source.</summary>
     public static VbsSession Create(string source, IVbsScriptHost host,
-                                     IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null) =>
-        new(VbsEngine.Compile(source), host, namedItems);
+                                     IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(host);
+        return new(VbsEngine.Compile(source), host, namedItems);
+    }
 
     /// <summary>True when the script defines a Sub/Function with this name
     /// (case-insensitive) — lets the shell probe event handlers.</summary>
@@ -115,7 +139,8 @@ public sealed class VbsSession
     public void Run() => _interpreter.Run();
 
     /// <summary>Compiles and runs another block in this live script instance.</summary>
-    public void Run(string source) => _interpreter.Run(VbsEngine.Compile(source));
+    public void Run(string source) =>
+        _interpreter.Run(VbsEngine.Compile(source));
 
     /// <summary>Invokes a script procedure by name with by-value arguments —
     /// the shell uses this to fire VBScript event handlers.</summary>
@@ -152,11 +177,29 @@ public sealed class VbsSession
     }
 
     /// <summary>Compiles and runs another block, preserving this session's state.</summary>
-    public bool TryRun(string source, out VbsErrorInfo? error)
+    public bool TryRun(string source, out VbsErrorInfo? error) =>
+        TryRun(source, out error, out _);
+
+    /// <summary>Compiles and runs another block, capturing WScript.Quit exitCode if raised.</summary>
+    public bool TryRun(string source, out VbsErrorInfo? error, out int exitCode)
     {
+        exitCode = 0;
+        if (source == null)
+        {
+            error = new VbsErrorInfo(0, "Source cannot be null.",
+                "Microsoft VBScript compilation error", 0);
+            return false;
+        }
+
         try
         {
             _interpreter.Run(VbsEngine.Compile(source));
+            error = null;
+            return true;
+        }
+        catch (VbsQuitException quit)
+        {
+            exitCode = quit.ExitCode;
             error = null;
             return true;
         }
@@ -169,11 +212,6 @@ public sealed class VbsSession
         {
             error = VbsEngine.ToErrorInfo(ex);
             return false;
-        }
-        catch (VbsQuitException)
-        {
-            error = null;
-            return true;
         }
     }
 

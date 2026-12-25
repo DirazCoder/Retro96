@@ -4,9 +4,7 @@ using System.Collections.Generic;
 namespace Retro96.Engine.Vbs;
 
 /// <summary>
-/// The real VBScript error numbers. Runtime numbers (5…500) are the
-/// documented Microsoft values; the 1000-range compile numbers are the ones
-/// used by the VBScript compiler where known — see the verification list.
+/// VBScript 5.0 error numbers and standard descriptions.
 /// </summary>
 public static class VbsErrorNumbers
 {
@@ -20,26 +18,38 @@ public static class VbsErrorNumbers
     public const int TypeMismatch = 13;
     public const int OutOfStringSpace = 14;
     public const int OutOfStackSpace = 28;
-    public const int SubOrFunctionNotDefined = 35;
     public const int ObjectVariableNotSet = 91;
     public const int ForLoopNotInitialized = 92;
     public const int InvalidUseOfNull = 94;
     public const int ObjectRequired = 424;
     public const int ActiveXCantCreateObject = 429;
     public const int ObjectDoesntSupport = 438;
+    public const int ObjectDoesntSupportAction = 445;
+    public const int ArgumentNotOptional = 449;
     public const int WrongNumberOfArguments = 450;
-    public const int VariableNotDefined = 500;
-    /// <summary>VBScript.RegExp pattern errors occupy 5017–5021 in the real
-    /// engine; 5017 is the generic "syntax error in regular expression".</summary>
+    public const int ObjectNotACollection = 451;
+    public const int KeyAlreadyExists = 457;
+    public const int UnsupportedAutomationType = 458;
+
+    // VBScript.RegExp errors (5017-5021)
     public const int RegExpSyntax = 5017;
+    public const int RegExpQuantifier = 5018;
+    public const int RegExpClosingParen = 5019;
+    public const int RegExpClosingBracket = 5020;
+    public const int RegExpRange = 5021;
 
     // Compile (syntax) errors
     public const int SyntaxError = 1002;
+    public const int ExpectedLeftParen = 1005;
+    public const int ExpectedRightParen = 1006;
     public const int ExpectedStatement = 1024;
     public const int ExpectedEndOfStatement = 1025;
     public const int ExpectedIdentifier = 1026;
+    public const int IdentifierTooLong = 1030;
+    public const int InvalidCharacter = 1032;
     public const int NameRedefined = 1041;
     public const int CannotUseParens = 1044;
+    public const int VariableNotDefined = 500;
 
     private static readonly Dictionary<int, string> _descriptions = new()
     {
@@ -52,16 +62,34 @@ public static class VbsErrorNumbers
         [13] = "Type mismatch",
         [14] = "Out of string space",
         [28] = "Out of stack space",
-        [35] = "Sub or Function not defined",
         [91] = "Object variable not set",
         [92] = "For loop not initialized",
         [94] = "Invalid use of Null",
         [424] = "Object required",
         [429] = "ActiveX component can't create object",
         [438] = "Object doesn't support this property or method",
+        [445] = "Object doesn't support this action",
+        [449] = "Argument not optional",
         [450] = "Wrong number of arguments",
+        [451] = "Object not a collection",
+        [457] = "This key is already associated with an element of this collection",
+        [458] = "Variable uses an Automation type not supported in VBScript",
         [500] = "Variable is not defined",
+        [1002] = "Syntax error",
+        [1005] = "Expected '('",
+        [1006] = "Expected ')'",
+        [1024] = "Expected statement",
+        [1025] = "Expected end of statement",
+        [1026] = "Expected identifier",
+        [1030] = "Identifier too long",
+        [1032] = "Invalid character",
+        [1041] = "Name redefined",
+        [1044] = "Cannot use parentheses when calling a Sub",
         [5017] = "Syntax error in regular expression",
+        [5018] = "Unexpected quantifier",
+        [5019] = "Expected ']' in regular expression",
+        [5020] = "Expected ')' in regular expression",
+        [5021] = "Invalid range in character set",
     };
 
     public static string Describe(int number) =>
@@ -76,7 +104,7 @@ public sealed class VbsSyntaxException : Exception
     public int Column { get; }
 
     public VbsSyntaxException(int number, string message, int line, int column)
-        : base(message)
+        : base(message ?? throw new ArgumentNullException(nameof(message)))
     {
         Number = number;
         Line = line;
@@ -95,11 +123,13 @@ public class VbsRuntimeException : Exception
     public VbsRuntimeException(int number, string description,
                                int line = 0,
                                string? errSource = null)
-        : base(description)
+        : base(description ?? throw new ArgumentNullException(nameof(description)))
     {
         Number = number;
         Description = description;
         Line = line;
-        ErrSource = errSource ?? "Microsoft VBScript runtime error";
+        ErrSource = string.IsNullOrWhiteSpace(errSource)
+            ? "Microsoft VBScript runtime error"
+            : errSource;
     }
 }
