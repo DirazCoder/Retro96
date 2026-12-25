@@ -413,6 +413,13 @@ public class JsObject
 
     internal System.Collections.Generic.Dictionary<string, PropAttr>? Attrs;
 
+    /// <summary>True once ANY property of this object carries the ReadOnly
+    /// attribute — maintained by the attribute write sites so the array and
+    /// property fast paths can bail with a single field check instead of a
+    /// dictionary probe. Never cleared: attrs are only ever added, never
+    /// removed, so once read-only always read-only.</summary>
+    internal bool HasReadOnlyAttr;
+
     internal bool HasAttr(string name, PropAttr attr) =>
         Attrs != null && Attrs.TryGetValue(name, out var a) && (a & attr) != 0;
 
@@ -429,6 +436,8 @@ public class JsObject
         Attrs ??= new System.Collections.Generic.Dictionary<string, PropAttr>();
         foreach (var key in Properties.Keys)
             Attrs[key] = attrs;
+        if ((attrs & PropAttr.ReadOnly) != 0)
+            HasReadOnlyAttr = true;
     }
 
     /// <summary>
@@ -931,5 +940,6 @@ public class JsFunction : JsObject
         Attrs["length"] = PropAttr.Builtin;
         Attrs["name"] = PropAttr.DontEnum;
         Attrs["prototype"] = PropAttr.DontEnum;
+        HasReadOnlyAttr = true;   // length is ReadOnly (§15.3.5.1)
     }
 }

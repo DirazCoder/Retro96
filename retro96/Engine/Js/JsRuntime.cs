@@ -427,6 +427,7 @@ public static class JsRuntime
         o.Attrs["ignoreCase"] = JsObject.PropAttr.Builtin;
         o.Attrs["multiline"] = JsObject.PropAttr.Builtin;
         o.Attrs["lastIndex"] = JsObject.PropAttr.DontEnum | JsObject.PropAttr.DontDelete;
+        o.HasReadOnlyAttr = true;   // source/global/ignoreCase/multiline are ReadOnly
     }
 
     private static long LengthOf(JsValue self)

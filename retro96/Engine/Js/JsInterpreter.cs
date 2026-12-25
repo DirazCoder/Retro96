@@ -295,6 +295,11 @@ public class JsInterpreter
         // Object stringification (array join, date toString) for "" + obj
         JsObject.Stringifier = StringifyObject;
         _vm = new JsVm(this);
+        // Cold the process-global JIT inline caches: their entries hold
+        // strong references into the previous engine's object graph, and a
+        // long-lived process that runs engine after engine must not root
+        // them all (see JsJit.ResetIcPools).
+        JsJit.ResetIcPools();
         InstallPrimitiveConversion();
         // Prime the realm's ORIGINAL Object.prototype now, before any
         // script can rebind `Object` (regress-334807: Object = Array must
@@ -2704,6 +2709,18 @@ public class JsInterpreter
             }
         }
 
+        return CallScriptFunction(func, thisValue, args);
+    }
+
+    /// <summary>
+    /// The script-function path of CallFunction: the recursion budget, the
+    /// shared scope construction and the VM-or-tree body run. Extracted so
+    /// the JIT's direct-call fast path (see JsJit) can enter with exactly
+    /// the caller's semantics — no re-derived this, no native probe,
+    /// byte-for-byte the reference behaviour.
+    /// </summary>
+    internal JsValue CallScriptFunction(JsFunction func, JsValue thisValue, JsValue[] args)
+    {
         // The bytecode/JIT tiers burn several times more .NET stack per JS
         // call than the tree-walker (a VM ExecuteLoop frame is much fatter,
         // and the `new` constructor shape doubles the chain again), so a

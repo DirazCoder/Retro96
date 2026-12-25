@@ -33,6 +33,17 @@ internal sealed class JsVm
                                        // crossed the JIT threshold; RunLoop
                                        // transfers the frame mid-loop
 
+    // ── frame pool ─────────────────────────────────────────────────────
+    // A JS→JS call used to allocate four objects per invocation (Frame +
+    // Stack + Cells + ObjCells). Pooled frames reuse the arrays when the
+    // recycled frame is big enough for the incoming code, so the steady
+    // state of a hot call loop allocates nothing. Semantics-neutral: the
+    // reset clears every cell the compiler's write-before-read contract
+    // relies on, plus the reference slots (assign refs, enum state, pending
+    // exceptions, region state) that must not leak across calls.
+    private readonly Stack<Frame> _framePool = new();
+    private const int FramePoolLimit = 128;
+
     private sealed class ProgramCacheEntry
     {
         public bool AllowTopLevelReturn;
@@ -90,6 +101,7 @@ internal sealed class JsVm
         finally
         {
             _interp.CurrentScope = prev;
+            ReleaseFrame(frame);
         }
     }
 
@@ -139,6 +151,7 @@ internal sealed class JsVm
         finally
         {
             _interp.CurrentScope = prev;
+            ReleaseFrame(frame);
         }
     }
 
@@ -236,18 +249,47 @@ internal sealed class JsVm
 
     private Frame NewFrame(JsFunctionCode code, JsScope scope)
     {
-        var f = new Frame
+        int stackNeed = code.MaxStack + 8;
+        int cellsNeed = code.SiteSlotCount;
+        int objCellsNeed = code.RefSlotCount + code.SiteSlotCount + 1;
+
+        Frame f;
+        lock (_framePool)
         {
-            Code = code,
-            Scope = scope,
-            Stack = new JsValue[code.MaxStack + 8],
-            Cells = new JsValue[code.SiteSlotCount],
-            // +1: the last slot is reserved for the JIT's per-frame region
-            // specialization state (see JsJit.EnsureRegionState)
-            ObjCells = new object?[code.RefSlotCount + code.SiteSlotCount + 1],
-            RefSlotBase = code.RefSlotCount,
-        };
+            f = _framePool.Count > 0 ? _framePool.Pop() : new Frame();
+        }
+        if (f.Stack is null || f.Stack.Length < stackNeed) f.Stack = new JsValue[stackNeed];
+        if (f.Cells is null || f.Cells.Length < cellsNeed) f.Cells = new JsValue[cellsNeed];
+        else if (cellsNeed > 0) Array.Clear(f.Cells, 0, cellsNeed);
+        if (f.ObjCells is null || f.ObjCells.Length < objCellsNeed) f.ObjCells = new object?[objCellsNeed];
+        else if (objCellsNeed > 0) Array.Clear(f.ObjCells, 0, objCellsNeed);
+
+        f.Code = code;
+        f.Scope = scope;
+        f.Sp = 0;
+        f.Pc = 0;
+        f.RefSlotBase = code.RefSlotCount;
+        f.ScopePushCount = 0;
+        f.CheckCountdown = 32;
+        f.Result = default;
+        f.PendingException = null;
         return f;
+    }
+
+    /// <summary>Return a finished frame to the pool. Called only after the
+    /// frame's execution (or its exception dispatch) is fully complete —
+    /// the caller must never touch the frame again afterward.</summary>
+    private void ReleaseFrame(Frame f)
+    {
+        if (f.ScopePushCount != 0)
+            UnwindFrame(f);   // defensive: an unwound path missed its exit
+        f.Code = null!;
+        f.Scope = null!;
+        lock (_framePool)
+        {
+            if (_framePool.Count < FramePoolLimit)
+                _framePool.Push(f);
+        }
     }
 
     internal void UnwindFrame(Frame f)
@@ -269,6 +311,19 @@ internal sealed class JsVm
     // docs/js-vm-design.md §6.
     // ────────────────────────────────────────────────────────────────
 
+    /// <summary>Per-engine JIT compile budget. Each DynamicMethod's first
+    // invocation costs a full RyuJIT compile (~5ms) even with the
+    // compile-time self-verification skipped, so a script that evals
+    // thousands of one-shot functions (js1_5 regress-451322 builds 200k
+    // `new Function` bodies, each called once) would burn minutes of pure
+    // compilation for code that runs once. Real 1996 pages have tens of
+    // distinct functions, never thousands. After the budget is spent the
+    // remaining functions stay on the VM (refused once, logged like any
+    // other refusal). This is also the engine's memory bound: a hostile
+    // page cannot grow an unbounded pool of compiled methods.</summary>
+    internal const int JitCompileBudget = 8192;
+    private int _jitCompilesUsed;
+
     /// <summary>Count an entry (function call or program run); compile
     /// once the code is hot. Returns the compiled entry, or null while
     /// cold / after a refusal (never retried). The steady state (already
@@ -277,11 +332,23 @@ internal sealed class JsVm
     /// count itself is a heuristic: a torn increment across engine
     /// instances only shifts when compilation fires, never what it
     /// computes, so no interlocked is spent on it.</summary>
-    private static JsJitEntry? BumpHot(JsFunctionCode code)
+    private JsJitEntry? BumpHot(JsFunctionCode code)
     {
         if (code.JitEntry is { } compiled) return compiled;
+        if (code.JitTried) return null;
+        if (_jitCompilesUsed >= JitCompileBudget)
+        {
+            code.JitTried = true;
+            code.JitRefusal = "compile budget exhausted — one-shot eval flood protection";
+            System.Threading.Interlocked.Increment(ref JsJit.StatRefused);
+            JsJit.RecordRefusal(code);
+            return null;
+        }
         long n = ++code.HotCount;
-        return n >= JsEngineOptions.JitHotThreshold ? JsJit.GetOrCompile(code) : null;
+        if (n < JsEngineOptions.JitHotThreshold) return null;
+        var entry = JsJit.GetOrCompile(code);
+        if (entry != null) _jitCompilesUsed++;
+        return entry;
     }
 
     /// <summary>Runs the frame on a compiled entry. Exceptions dispatch
@@ -502,6 +569,28 @@ internal sealed class JsVm
                 {
                     var key = stack[--f.Sp];
                     var target = stack[--f.Sp];
+                    // dense inline read: bounds-checked flat-slot load when the
+                    // key is an in-window integer and the slot is present;
+                    // every miss (hole, out of window, non-array, prototype
+                    // lookup) runs the shared full path
+                    if (key.Type == JsType.Number && target.Type is (JsType.Object or JsType.Function))
+                    {
+                        var o = target.GetObjectOrFunction();
+                        var fe = o.FastElements;
+                        if (fe != null && o.Class == "Array")
+                        {
+                            double d = key.GetNumber();
+                            if (d >= 0 && d < JsObject.DenseWindowLimit && d == (int)d)
+                            {
+                                int i = (int)d;
+                                if (i < fe.Length && o.FastElementPresent![i])
+                                {
+                                    stack[f.Sp++] = fe[i];
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if (TryFastIndex(key, target, out uint idx, out var plain))
                         stack[f.Sp++] = plain.GetElementOrDefault(idx);
                     else
@@ -512,6 +601,24 @@ internal sealed class JsVm
                 {
                     var key = stack[--f.Sp];
                     var target = stack[f.Sp - 1];
+                    if (key.Type == JsType.Number && target.Type is (JsType.Object or JsType.Function))
+                    {
+                        var oK = target.GetObjectOrFunction();
+                        var feK = oK.FastElements;
+                        if (feK != null && oK.Class == "Array")
+                        {
+                            double dK = key.GetNumber();
+                            if (dK >= 0 && dK < JsObject.DenseWindowLimit && dK == (int)dK)
+                            {
+                                int iK = (int)dK;
+                                if (iK < feK.Length && oK.FastElementPresent![iK])
+                                {
+                                    stack[f.Sp++] = feK[iK];
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if (TryFastIndex(key, target, out uint idxK, out var plainK))
                         stack[f.Sp++] = plainK.GetElementOrDefault(idxK);
                     else
@@ -533,8 +640,38 @@ internal sealed class JsVm
                 case JsOp.SetPropDyn:
                 {
                     var value = stack[--f.Sp];
-                    var key = stack[--f.Sp];
-                    var target = stack[--f.Sp];
+                    var key = stack[f.Sp - 1];
+                    var target = stack[f.Sp - 2];
+                    // dense inline write: an in-bounds present-or-hole slot whose
+                    // index is below both the backing array and the cached length
+                    // is a plain stelem — growth, sparseness and length bumps run
+                    // through SetElement, everything else through SetProperty
+                    if (key.Type == JsType.Number && target.Type is (JsType.Object or JsType.Function))
+                    {
+                        var oS = target.GetObjectOrFunction();
+                        if (oS.Class == "Array" && !oS.HasReadOnlyAttr)
+                        {
+                            double dS = key.GetNumber();
+                            if (dS >= 0 && dS < JsObject.DenseWindowLimit && dS == (int)dS)
+                            {
+                                int iS = (int)dS;
+                                var feS = oS.FastElements;
+                                if (feS != null && iS < feS.Length && iS < oS.FastLength)
+                                {
+                                    feS[iS] = value;
+                                    oS.FastElementPresent![iS] = true;
+                                    f.Sp -= 2;
+                                    stack[f.Sp++] = value;
+                                    break;
+                                }
+                                oS.SetElement((uint)iS, value);
+                                f.Sp -= 2;
+                                stack[f.Sp++] = value;
+                                break;
+                            }
+                        }
+                    }
+                    f.Sp -= 2;
                     if (TryFastIndex(key, target, out uint idxS, out var plainS))
                         plainS.SetElement(idxS, value);
                     else
