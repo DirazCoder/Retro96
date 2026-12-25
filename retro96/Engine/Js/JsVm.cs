@@ -369,7 +369,8 @@ internal sealed class JsVm
             {
                 if (!DispatchException(f, ex))
                 {
-                    if (ex is IndexOutOfRangeException or InvalidOperationException or InvalidProgramException)
+                    if (ex is IndexOutOfRangeException or InvalidOperationException or InvalidProgramException
+                        or NullReferenceException)
                         Console.Error.WriteLine($"JIT CRASH pc={f.Pc} sp={f.Sp} fn={f.Code.DebugName}: {ex.GetType().Name} {ex.Message}");
                     UnwindFrame(f);
                     throw;
