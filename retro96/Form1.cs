@@ -66,6 +66,39 @@ public static class DebugLog
         }
     }
 
+    private static readonly bool TimingEnabled =
+        Environment.GetEnvironmentVariable("RETRO96_TIMING") == "1";
+
+    /// <summary>With RETRO96_TIMING=1, logs how long the enclosing scope took
+    /// if it was slow enough to notice. Returns null otherwise.</summary>
+    public static IDisposable? Time(string label) =>
+        TimingEnabled ? new ScopeTimer(label) : null;
+
+    private sealed class ScopeTimer(string label) : IDisposable
+    {
+        private readonly long _start = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        public void Dispose()
+        {
+            double ms = System.Diagnostics.Stopwatch.GetElapsedTime(_start).TotalMilliseconds;
+            if (ms < 20) return;
+            try
+            {
+                System.IO.File.AppendAllText(
+                    System.IO.Path.Combine(AppContext.BaseDirectory, "retro96-timing.log"),
+                    $"{DateTime.Now:HH:mm:ss.fff} {label} {ms:F0} ms{Environment.NewLine}");
+            }
+            catch (System.IO.IOException ex)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                System.Diagnostics.Debug.WriteLine(ex);
+            }
+        }
+    }
+
     public static void WritePerformanceOnce(string key, string message)
     {
         if (!PerformanceDiagnosticsEnabled) return;

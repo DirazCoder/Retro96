@@ -2514,6 +2514,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private SKPicture? BuildRootDisplayList(GRContext? gpuContext)
     {
+        using var timing = Retro96.DebugLog.Time("build-display-list");
         if (_rootBox == null || _document == null ||
             _fontCache == null || _imageCache == null || _resourceLoader == null)
             return null;
@@ -2540,6 +2541,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayListSize = new SizeF(width, height);
         using var recorder = new SKPictureRecorder();
         var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height));
+        using var recordTiming = Retro96.DebugLog.Time("record-page");
         renderer.RenderToCanvas(canvas, _rootBox, _document,
             _fontCache, _imageCache, width, height, 0f, 0f,
             _lastHoveredElement, _blinkVisible, _showBoxOutlines, _document.FocusedElement,
@@ -2625,6 +2627,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float zoom,
         ref RasterizedDisplayList? rasterized)
     {
+        using var timing = Retro96.DebugLog.Time("raster-tiles");
         if (gpuContext == null)
             return false;
 
@@ -2879,6 +2882,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnPaintSurface(SKPaintGLSurfaceEventArgs e)
     {
+        using var timing = Retro96.DebugLog.Time("paint");
         base.OnPaintSurface(e);
 
         if (!_vsyncConfigured)
@@ -5499,6 +5503,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// </summary>
     private (float Width, float Height) GetDocumentContentSize()
     {
+        using var timing = Retro96.DebugLog.Time("content-size");
         var viewport = GetViewportSize();
         float layoutZoom = Math.Max(0.25f, _layoutZoom);
         if (_rootBox == null)
@@ -6071,6 +6076,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnMouseWheel(MouseEventArgs e)
     {
+        using var timing = Retro96.DebugLog.Time("wheel");
         // Ctrl+wheel is a temporary, pointer-anchored gesture. It is deliberately
         // independent from the toolbar/menu zoom ladder: it never changes
         // _layoutZoom and it is never promoted into the control zoom state by a
@@ -6221,6 +6227,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool TryScrollOverflowBox(
         LayoutBox root, float x, float y, int wheelDelta, bool horizontal)
     {
+        using var timing = Retro96.DebugLog.Time("scroll-box");
         foreach (var box in root.Descendants().Reverse())
         {
             if (box.Element is not { } element ||
@@ -8619,6 +8626,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
+        using var timing = Retro96.DebugLog.Time("mousemove");
         base.OnMouseMove(e);
         if (_selecting)
             TrackOverflowScrollHover(null);
