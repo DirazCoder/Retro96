@@ -368,7 +368,7 @@ public class JsScope
     /// with fresh value storage and a copied name index. Safe to share:
     /// eligible bodies never add bindings after entry, and a grow replaces
     /// the arrays instead of editing them in place.</summary>
-    private JsScope(JsScope parent, string[] names, HashSet<string>? declared,
+    private JsScope(JsScope? parent, string[] names, HashSet<string>? declared,
         Dictionary<string, int>? index, int count)
     {
         Parent = parent;

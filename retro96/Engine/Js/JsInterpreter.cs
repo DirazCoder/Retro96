@@ -2752,9 +2752,9 @@ public class JsInterpreter
             IdValue = fn.Body?.Id != null ? JsValue.FromFunction(fn) : JsValue.Undefined;
         }
 
-        /// <summary>Pop a pooled clone (or make one); null when a pooled
-        /// instance was mutated past its snapshot (defensive drop).</summary>
-        public JsScope? Take()
+        /// <summary>Pop a pooled clone, or make one. Pooled instances that
+        /// were mutated past the snapshot are dropped.</summary>
+        public JsScope Take()
         {
             while (_pool.Count > 0)
             {

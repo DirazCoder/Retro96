@@ -55,7 +55,7 @@ internal sealed class JsVm
     private static readonly bool _fallbackLogEnabled =
         Environment.GetEnvironmentVariable("RETRO96_VM_FALLBACK_LOG") == "1";
     internal static readonly long[] OpCounts = new long[256];
-    internal static bool _opStatsEnabled;
+    internal static bool _opStatsEnabled = false;   // set by tests/JsBench
     private static readonly bool _opTraceEnabled =
         Environment.GetEnvironmentVariable("VM_OP_TRACE") == "1";
     private static readonly bool _spTraceEnabled =

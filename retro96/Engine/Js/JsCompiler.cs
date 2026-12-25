@@ -499,7 +499,7 @@ internal static class JsCompiler
                         if (crossesFinally)
                         {
                             int j = OpI32(JsOp.Jmp, 0);
-                            finallyCtx.FinallyFixups.Add(j);
+                            finallyCtx!.FinallyFixups.Add(j);
                         }
                         Op(JsOp.LdUndef); Stack(1);
                     }
