@@ -3651,9 +3651,9 @@ public partial class Form1 : Form
         return "<html><head><title>About Retro96</title></head>" +
             "<body bgcolor=\"#c0c0c0\">" +
             "<center><img src=\"" + logoUri + "\" alt=\"Retro96 logo\"><h2>Retro96 Browser</h2>" +
-            "<p>A retro browser for the web as it was in 1996, with extra compatibility for later throwback sites.</p>" +
-            "<p><font size=\"-1\" color=\"#606060\">HTML 3.2 · CSS1 · ES3 JavaScript · " +
-            "VBScript 1.0 · Java applets</font></p>" +
+            "<p>A retro browser for the web as it was in 1999.</p>" +
+            "<p><font size=\"-1\" color=\"#606060\">HTML 4.01 · CSS2 · DOM Level 1 · ES3 JavaScript · " +
+            "VBScript 5.0 · Java applets</font></p>" +
             "</center></body></html>";
     }
 
