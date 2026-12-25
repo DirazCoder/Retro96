@@ -543,8 +543,12 @@ public sealed class VbsParser
         Advance();   // Property
 
         VbsPropertyKind kind;
-        if (Peek() is VbsIdentifierToken id &&
-            id.Name.Equals("GET", StringComparison.OrdinalIgnoreCase))
+        // GET is a keyword, so accept either token kind; the identifier
+        // fallback keeps working if a host ever removes GET from the list.
+        if (MatchKw("GET"))
+        { kind = VbsPropertyKind.Get; }
+        else if (Peek() is VbsIdentifierToken id &&
+                 id.Name.Equals("GET", StringComparison.OrdinalIgnoreCase))
         {
             kind = VbsPropertyKind.Get;
             Advance();

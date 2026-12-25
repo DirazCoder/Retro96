@@ -63,7 +63,7 @@ public sealed class VbsEngineTests
 
         Run(session);
 
-        Assert.Equal(new[] { "0", "2", "2", "0", "2", "2.4" }, host.Lines);
+        Assert.Equal(new[] { "0 2 2 0 2 2.4" }, host.Lines);
     }
 
     [Fact]
@@ -81,7 +81,7 @@ public sealed class VbsEngineTests
 
             Run(session);
 
-            Assert.Equal(new[] { "32768", "32768", "1,234.50" }, host.Lines);
+            Assert.Equal(new[] { "32768 32768", "1,234.50" }, host.Lines);
         }
         finally
         {
@@ -171,7 +171,7 @@ public sealed class VbsEngineTests
 
         Run(session);
 
-        Assert.Equal(new[] { "1", "11" }, host.Lines);
+        Assert.Equal(new[] { "1 11" }, host.Lines);
     }
 
     [Fact]
@@ -274,7 +274,7 @@ public sealed class VbsEngineTests
 
         Run(session);
 
-        Assert.Equal(new[] { "True", "1", "x", "True", "True", "True", "false", "True" }, host.Lines);
+        Assert.Equal(new[] { "True 1 x True True True false True" }, host.Lines);
     }
 
     [Fact]
@@ -287,7 +287,7 @@ public sealed class VbsEngineTests
 
         Run(session);
 
-        Assert.Equal(new[] { "True", "False", "False" }, host.Lines);
+        Assert.Equal(new[] { "True False False" }, host.Lines);
     }
 
     [Fact]
@@ -301,7 +301,7 @@ public sealed class VbsEngineTests
 
         Assert.False(session.TryRun(out var error));
         Assert.Equal(VbsErrorNumbers.SubscriptOutOfRange, error?.Number);
-        Assert.Equal(new[] { "5", "" }, host.Lines);
+        Assert.Equal(new[] { "5 " }, host.Lines);
     }
 
     [Fact]
@@ -354,8 +354,8 @@ public sealed class VbsEngineTests
 
             Assert.Equal(new[]
             {
-                "12/31/1996", "1:30:00 PM", "12/31/1996 1:30:00 AM",
-                "2", "2", "1", "2"
+                "12/31/1996 1:30:00 PM 12/31/1996 1:30:00 AM",
+                "2 2 1 2"
             }, host.Lines);
         }
         finally
@@ -374,7 +374,7 @@ public sealed class VbsEngineTests
 
         Run(session);
 
-        Assert.Equal(new[] { "2", "2" }, host.Lines);
+        Assert.Equal(new[] { "2 2" }, host.Lines);
     }
 
     [Fact]

@@ -152,6 +152,11 @@ public static class Program
     private static void TestAcmeScripts()
     {
         Console.WriteLine("\n— Acme CyberCorp scripts —");
+        // The Acme page sniffs document.layers then document.all; under the
+        // Retro96 union persona BOTH exist and the layers branch wins, so
+        // the td style write never lands. Run the IE5 persona for this page
+        // (document.all only), exactly like the comment always claimed.
+        BrowserRuntime.Apply(new UserSettings { EngineMode = RetroEngineMode.InternetExplorer5 });
         var page = new PageHarness();
         page.Load(TestdataFile("acme-cybercorp.html"));
 
@@ -237,6 +242,8 @@ public static class Program
         page.Eval("status = 'era status bar';");
         Check(page.Eval("window.status").ToJsString() == "era status bar",
             "bare status write visible as window.status");
+
+        BrowserRuntime.Apply(new UserSettings());   // restore the union default
     }
 
     /// <summary>
