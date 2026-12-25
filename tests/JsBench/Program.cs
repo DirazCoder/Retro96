@@ -151,7 +151,9 @@ public static class Program
 
         foreach (var bench in benches)
         {
-            if (filter != null && !bench.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
+            if (filter != null &&
+                !filter.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                    .Any(part => bench.Name.Contains(part, StringComparison.OrdinalIgnoreCase)))
                 continue;
             var (ok, median, min, max, allocMb) = steady ? RunBenchmarkSteady(bench, runs, warmup) : RunBenchmark(bench, runs, warmup);
             if (!ok)

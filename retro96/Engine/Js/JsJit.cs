@@ -135,9 +135,35 @@ internal static class JsJit
 
     internal static JsPropIC[] PropIcPool = Array.Empty<JsPropIC>();
     internal static JsCallIC[] CallIcPool = Array.Empty<JsCallIC>();
+    internal static JsNameSite[][] RegionSitesPool = Array.Empty<JsNameSite[]>();
+    internal static bool[][] RegionStoresPool = Array.Empty<bool[]>();
     private static readonly object _icPoolLock = new();
     private static int _propIcCount, _callIcCount;
+    private static int _regionConstCount;
     private const int IcMegamorphic = 64;
+
+    /// <summary>Reserve a (sites, stores) constant pair for one region and
+    /// store the arrays themselves — the guard previously rebuilt BOTH
+    /// arrays at run time on every loop back-edge (an allocation and a fill
+    /// loop per iteration), which made regions a net loss for any loop they
+    /// could not actually specialize.</summary>
+    private static int AllocRegionArrays(JsNameSite[] sites, bool[] stores)
+    {
+        lock (_icPoolLock)
+        {
+            int idx = _regionConstCount;
+            if (_regionConstCount >= RegionSitesPool.Length)
+            {
+                int cap = Math.Max(64, RegionSitesPool.Length * 2);
+                Array.Resize(ref RegionSitesPool, cap);
+                Array.Resize(ref RegionStoresPool, cap);
+            }
+            RegionSitesPool[idx] = sites;
+            RegionStoresPool[idx] = stores;
+            _regionConstCount = idx + 1;
+            return idx;
+        }
+    }
 
     /// <summary>Cold every inline cache. Called when a new engine instance
     /// is constructed: pool entries hold STRONG references (the cached
@@ -158,6 +184,10 @@ internal static class JsJit
                 PropIcPool[i] = new JsPropIC();
             for (int i = 0; i < _callIcCount; i++)
                 CallIcPool[i] = new JsCallIC();
+            // The region-constant pools are NOT reset: they are immutable
+            // compile-time data shared by emitted IL (never re-populated),
+            // and each entry roots only a handful of JsNameSite/bool array
+            // objects — bounded by the number of compiled regions ever.
         }
     }
 
@@ -342,6 +372,7 @@ internal static class JsJit
             ? JsInterpreter.Typeof(interp.CurrentScope.Get(site.Name))
             : "undefined");
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static void PrepAssignSite(JsInterpreter interp, JsVm.Frame f, JsNameSite site) =>
         f.ObjCells[site.RefIndex] = JsVm.ResolveAssignmentSink(interp.CurrentScope, site.Name);
 
@@ -356,6 +387,7 @@ internal static class JsJit
         return value;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static void StoreNameSite(JsInterpreter interp, JsNameSite site, JsValue value)
     {
         interp.CurrentScope.Set(site.Name, value);
@@ -1003,6 +1035,13 @@ internal static class JsJit
         public required JsNameSite[] ProbeSites;
         public required bool[] Stores;
         public required double[] Values;
+        /// <summary>Sticky deopt: once this frame has deoptimized out of
+        /// the region, the back-edge guard must stop re-probing — a loop
+        /// whose property loads feed arithmetic through TAGGED values
+        /// would otherwise probe-specialize-deopt on every single
+        /// iteration (measured: the JsBench properties shape regressed
+        /// 25% over the pre-region baseline before this flag).</summary>
+        public bool Deopted;
     }
 
     /// <summary>Guard probe for one candidate variable: seed value when the
@@ -1011,6 +1050,7 @@ internal static class JsJit
     /// false otherwise — the region then runs on the template code and the
     /// generic LdName produces whatever it would have (including the
     /// ReferenceError, at the same point in the instruction order).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static double ProbeSite(JsInterpreter interp, JsNameSite site, out bool ok)
     {
         ok = false;
@@ -1047,6 +1087,7 @@ internal static class JsJit
     /// reserved ObjCell. Sites array identity pins the cache: a frame only
     /// ever runs one specialization of a given region, so the cached state
     /// is reused across deopt re-entries and OSR transfers.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     internal static RegionState EnsureRegionState(JsVm.Frame f, int cell, JsNameSite[] sites, bool[] stores)
     {
         if (f.ObjCells[cell] is RegionState st && ReferenceEquals(st.ProbeSites, sites)) return st;
@@ -1054,6 +1095,11 @@ internal static class JsJit
         f.ObjCells[cell] = st;
         return st;
     }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    internal static bool IsRegionDeopted(JsVm.Frame f, int cell) =>
+        f.ObjCells[cell] is RegionState { Deopted: true };
+
 
     /// <summary>ToInt32 for the unboxed path — the same §9.5 math as
     /// JsInterpreter.ToInt32(JsValue), on a raw double.</summary>
@@ -1086,6 +1132,13 @@ internal static class JsJit
         public required string[] Names;
         public required JsNameSite[] ProbeSites;
         public required bool[] Stores;
+        /// <summary>Constant-pool indices of the distinct PrepAssign sites
+        /// inside the region: the guard prepares their assign sinks ONCE
+        /// per entry, because a region cannot change the scope chain (the
+        /// scope-changing ops are outside the safe set), so a sink resolved
+        /// at entry stays valid for the region's lifetime — including for a
+        /// deopt that lands in the template StorePrepared.</summary>
+        public required int[] PrepConsts;
         public required int[] Pcs;
         public required Dictionary<int, int[]> EntryKinds;
         public required HashSet<int> DeoptPcs;
@@ -1116,15 +1169,25 @@ internal static class JsJit
         // JsNameSite object per occurrence, but a variable's loads and stores
         // must share one unboxed local. Collection maps each name op's site
         // to the name's index; store shapes mark the name as stored.
+        // PrepAssign sites are collected separately: the guard resolves
+        // their sinks once per entry (see RegionPlan.PrepConsts).
         var nameIndex = new Dictionary<string, int>();
         var names = new List<string>();
         var probeSites = new List<JsNameSite>();
         var storeFlags = new List<bool>();
+        var prepConsts = new List<int>();
+        var prepSeen = new HashSet<JsNameSite>();
         int pc = head;
         while (pc <= backedge)
         {
             var op = (JsOp)buf[pc];
             int opnd = pc + 1;
+            if (op == JsOp.PrepAssign)
+            {
+                var prepSite = (JsNameSite)code.Constants[U16At(buf, opnd)]!;
+                if (prepSeen.Add(prepSite))
+                    prepConsts.Add(U16At(buf, opnd));
+            }
             JsNameSite? site = op switch
             {
                 JsOp.LdName or JsOp.StName or JsOp.StNameNoSync or JsOp.StorePrepared
@@ -1358,6 +1421,7 @@ internal static class JsJit
             Names = names.ToArray(),
             ProbeSites = probeSites.ToArray(),
             Stores = storeFlags.ToArray(),
+            PrepConsts = prepConsts.ToArray(),
             Pcs = pcs.ToArray(),
             EntryKinds = entry,
             DeoptPcs = deopt,
@@ -1554,6 +1618,11 @@ internal static class JsJit
         // before any IL referencing them exists.
         private int _propIcBase, _propIcCursor, _propIcLimit;
         private int _callIcBase, _callIcCursor, _callIcLimit;
+
+        /// <summary>Diagnostics switch: RETRO96_JIT_IC=0 emits the pre-IC
+        /// helper-only property paths (A/B perf isolation).</summary>
+        private static readonly bool _icDisabled =
+            Environment.GetEnvironmentVariable("RETRO96_JIT_IC") == "0";
 
         private int NextPropIc()
         {
@@ -1894,9 +1963,18 @@ internal static class JsJit
                 case JsOp.GetProp:
                 {
                     StorePc(opPc);
-                    PopTo(_v1);
-                    EmitPropGetIC(U16(pc), NextPropIc());
-                    PushLocal(_v2);
+                    if (_icDisabled)
+                    {
+                        PopTo(_v1);
+                        _il.Emit(OpCodes.Ldloc, _v1); ConstStringToStack(U16(pc)); Call(MiGetProperty); Stloc(_v1);
+                        PushV1();
+                    }
+                    else
+                    {
+                        PopTo(_v1);
+                        EmitPropGetIC(U16(pc), NextPropIc());
+                        PushLocal(_v2);
+                    }
                     break;
                 }
                 case JsOp.GetPropDyn:
@@ -1919,9 +1997,19 @@ internal static class JsJit
                 case JsOp.SetProp:
                 {
                     StorePc(opPc);
-                    PopTo(_v1); PopTo(_v2);
-                    EmitPropSetIC(U16(pc), NextPropIc());
-                    PushLocal(_v1);
+                    if (_icDisabled)
+                    {
+                        PopTo(_v1); PopTo(_v2);
+                        _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldloc, _v2); ConstStringToStack(U16(pc));
+                        _il.Emit(OpCodes.Ldloc, _v1); Call(MiSetPropVals);
+                        PushV1();
+                    }
+                    else
+                    {
+                        PopTo(_v1); PopTo(_v2);
+                        EmitPropSetIC(U16(pc), NextPropIc());
+                        PushLocal(_v1);
+                    }
                     break;
                 }
                 case JsOp.SetPropDyn:
@@ -2437,19 +2525,40 @@ internal static class JsJit
             var tD1 = _il.DeclareLocal(typeof(double));
             var tD2 = _il.DeclareLocal(typeof(double));
 
-            // ── guard: sp == 0, per-site probe, seed the unboxed locals ──
+            // ── guard: sp == 0, sticky-deopt check, per-site probe, seed the unboxed locals ──
             _il.MarkLabel(reg.Guard);
             {
                 var spBad = _il.DefineLabel();
                 _il.Emit(OpCodes.Ldloc, _sp);
                 _il.Emit(OpCodes.Brtrue, spBad);
 
+                // sticky deopt: a frame that already deoptimized out of
+                // this region (or whose probe already failed once) goes
+                // straight to the template — no re-probe, no per-iteration
+                // guard cost. Without this a loop that can never specialize
+                // (an object-typed candidate, a tagged value feeding
+                // arithmetic) pays probe-or-deopt on every back-edge.
+                var goProbe = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldarg_1); _il.Emit(OpCodes.Ldc_I4, stateCell);
+                Call(MiIsRegionDeopted);
+                _il.Emit(OpCodes.Brtrue, reg.TemplateHead);
+                _il.MarkLabel(goProbe);
+
+                // the (sites, stores) constants live in the region pool —
+                // the guard used to rebuild both arrays per entry
+                int regionConstIdx = AllocRegionArrays(plan.ProbeSites, plan.Stores);
                 LdFrame(); _il.Emit(OpCodes.Ldc_I4, stateCell);
-                EmitSiteArray(plan);
-                EmitStoreArray(plan);
+                _il.Emit(OpCodes.Ldsfld, FiRegionSitesPool);
+                _il.Emit(OpCodes.Ldc_I4, regionConstIdx);
+                _il.Emit(OpCodes.Ldelem_Ref);
+                _il.Emit(OpCodes.Ldsfld, FiRegionStoresPool);
+                _il.Emit(OpCodes.Ldc_I4, regionConstIdx);
+                _il.Emit(OpCodes.Ldelem_Ref);
                 Call(MiEnsureRegionState);
                 _il.Emit(OpCodes.Stloc, stLocal);
 
+                // probe failure is sticky too (see above)
+                var probeFail = _il.DefineLabel();
                 for (int i = 0; i < plan.ProbeSites.Length; i++)
                 {
                     _il.Emit(OpCodes.Ldarg_0);
@@ -2459,9 +2568,28 @@ internal static class JsJit
                     Call(MiProbeSite);
                     _il.Emit(OpCodes.Stloc, own[i]);
                     _il.Emit(OpCodes.Ldloc, okLocal);
-                    _il.Emit(OpCodes.Brfalse, reg.TemplateHead);
+                    _il.Emit(OpCodes.Brfalse, probeFail);
                 }
+
+                // resolve the region's assign sinks ONCE per entry: the
+                // region's ops cannot change the scope chain, so a sink
+                // resolved here stays valid for the whole region — and a
+                // deopt at StorePrepared lands in the template emission
+                // which reads it. (Doing this per PrepAssign op instead
+                // cost a scope walk per iteration; doing it NOT AT ALL made
+                // that deopt read a null sink and crash — regress-466262.)
+                foreach (int prepK in plan.PrepConsts)
+                {
+                    _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+                    SiteToStack(prepK);
+                    Call(MiPrepAssignSite);
+                }
+
                 _il.Emit(OpCodes.Br, reg.SpecLabels[head]);
+
+                _il.MarkLabel(probeFail);
+                _il.Emit(OpCodes.Ldloc, stLocal); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Stfld, FiRegionDeopted);
+                _il.Emit(OpCodes.Br, reg.TemplateHead);
 
                 _il.MarkLabel(spBad);
                 _il.Emit(OpCodes.Br, reg.TemplateHead);
@@ -2509,7 +2637,12 @@ internal static class JsJit
                 Call(MiSpillRegion);
             }
 
-            void DeoptTo(int opPc) { MaterializeAll(); SpillOwned(); _il.Emit(OpCodes.Br, LabelFor(opPc)); }
+            void DeoptTo(int opPc)
+            {
+                // sticky: this frame never re-enters the region
+                _il.Emit(OpCodes.Ldloc, stLocal); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Stfld, FiRegionDeopted);
+                MaterializeAll(); SpillOwned(); _il.Emit(OpCodes.Br, LabelFor(opPc));
+            }
             void ExitTo(int targetPc) { MaterializeAll(); SpillOwned(); _il.Emit(OpCodes.Br, LabelFor(targetPc)); }
 
             void ReconcileTo(int targetPc)
@@ -2600,18 +2733,11 @@ internal static class JsJit
                         break;
                     }
                     case JsOp.PrepAssign:
-                        // NOT a no-op. The sink must be prepared even in spec
-                        // mode: a deopt at the paired StorePrepared (the
-                        // stored value arrived tagged) lands in the TEMPLATE
-                        // emission, which reads f.ObjCells[site.RefIndex] — a
-                        // skipped PrepAssign leaves it null and the frame
-                        // dies with NullReferenceException (the
-                        // regress-466262 shape: for (d=0;d<3;++d) if (d==2)
-                        // e=""; the third iteration deopts).
-                        StorePc(opPc);
-                        _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
-                        SiteToStack(U16(opnd));
-                        Call(MiPrepAssignSite);
+                        // a no-op in spec mode — the guard resolved this
+                        // region's assign sinks once at entry (see
+                        // RegionPlan.PrepConsts); the scope chain cannot
+                        // change inside a region, so the sink stays valid
+                        // for the region's lifetime, including deopts.
                         break;
 
                     case JsOp.StorePrepared:
@@ -3826,6 +3952,10 @@ internal static class JsJit
         private static readonly MethodInfo MiToInt32D = typeof(JsJit).GetMethod(nameof(ToInt32D),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
         private static readonly FieldInfo FiRegionValues = typeof(RegionState).GetField(nameof(RegionState.Values))!;
+        private static readonly FieldInfo FiRegionDeopted = typeof(RegionState).GetField(nameof(RegionState.Deopted))!;
+        private static readonly MethodInfo MiIsRegionDeopted = typeof(JsJit).GetMethod(nameof(IsRegionDeopted), NPS)!;
+        private static readonly FieldInfo FiRegionSitesPool = typeof(JsJit).GetField(nameof(RegionSitesPool), NPS)!;
+        private static readonly FieldInfo FiRegionStoresPool = typeof(JsJit).GetField(nameof(RegionStoresPool), NPS)!;
         private static readonly FieldInfo FiJsDebugEnabled = typeof(Retro96.DebugLog).GetField("JsEnabled")!;
         private static readonly MethodInfo MiDebugVariableRead = typeof(JsInterpreter).GetMethod(nameof(JsInterpreter.DebugVariableRead),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!;
