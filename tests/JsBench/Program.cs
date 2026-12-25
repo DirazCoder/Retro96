@@ -84,6 +84,10 @@ public static class Program
             }
             if (Retro96.Engine.Js.JsVm._opStatsEnabled)
                 Retro96.Engine.Js.JsVm.DumpOpStats();
+            if (Retro96.Engine.Js.JsEngineOptions.ExecutionTier == JsExecutionTier.Jit)
+                Console.WriteLine($"jit: compiled={Retro96.Engine.Js.JsJit.StatCompiled} refused={Retro96.Engine.Js.JsJit.StatRefused} " +
+                                  $"attempts={Retro96.Engine.Js.JsJit.StatCompiles} regions={Retro96.Engine.Js.JsJit.StatRegions} " +
+                                  $"runs={Retro96.Engine.Js.JsJit.StatCompiledRuns} osr={Retro96.Engine.Js.JsJit.StatOsr}");
             return 0;
         }
 
