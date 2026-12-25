@@ -125,6 +125,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     private SKPicture? _rootDisplayList;
+    private readonly Dictionary<LayoutBox, Renderer.ScrollLayer> _scrollLayers = new();
+    private readonly Dictionary<LayoutBox, RasterizedDisplayList> _scrollTiles = new();
     private RasterizedDisplayList? _rootRasterizedDisplayList;
     private SizeF _rootDisplayListSize;
     private readonly Dictionary<FrameView, SKPicture> _frameDisplayLists = new();
@@ -719,6 +721,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void DisposeDisplayLists()
     {
+        ClearScrollLayers();
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
@@ -752,6 +755,46 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!_overlayBoxes.TryGetValue(root, out var boxes))
             _overlayBoxes[root] = boxes = Renderer.CollectOverlayBoxes(root);
         return boxes;
+    }
+
+    private void ClearScrollLayers()
+    {
+        foreach (var layer in _scrollLayers.Values)
+            layer.Content.Dispose();
+        _scrollLayers.Clear();
+        foreach (var tiles in _scrollTiles.Values)
+            tiles.Dispose();
+        _scrollTiles.Clear();
+    }
+
+    // Scroll boxes live outside the page picture, so scrolling one only moves
+    // its own tiles, the same way the page itself scrolls.
+    private void PaintScrollLayers(SKCanvas canvas, GRContext? gpuContext, float zoom)
+    {
+        if (_scrollLayers.Count == 0) return;
+        using var timing = Retro96.DebugLog.Time("scroll-layers");
+        using var renderer = CreateRenderer();
+        if (renderer == null) return;
+
+        foreach (var (box, layer) in _scrollLayers)
+        {
+            var area = SKRect.Create(box.X + box.BorderLeft, box.Y + box.BorderTop,
+                layer.Metrics.ViewportWidth, layer.Metrics.ViewportHeight);
+            if (canvas.QuickReject(area)) continue;
+
+            int state = canvas.Save();
+            canvas.ClipRect(area);
+            canvas.Translate(-box.ScrollOffsetX, -box.ScrollOffsetY);
+            _scrollTiles.TryGetValue(box, out var tiles);
+            if (!DrawRasterizedDisplayList(canvas, layer.Content, gpuContext,
+                    layer.Metrics.ContentRight, layer.Metrics.ContentBottom, zoom, ref tiles,
+                    SKColors.Transparent))
+                DrawPictureViaViewport(canvas, layer.Content, gpuContext);
+            if (tiles != null) _scrollTiles[box] = tiles;
+            canvas.RestoreToCount(state);
+
+            renderer.PaintScrollLayerBars(canvas, box, layer.Metrics);
+        }
     }
 
     private void InvalidateDisplayLists()
@@ -2521,6 +2564,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         var renderer = CreateRenderer();
         if (renderer == null) return null;
+        ClearScrollLayers();
+        renderer.ScrollLayers = _scrollLayers;
 
         _rootDynamicEmbeds.Clear();
         _rootDynamicEmbeds.AddRange(CollectDynamicEmbeddedContent(_rootBox));
@@ -2625,7 +2670,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float width,
         float height,
         float zoom,
-        ref RasterizedDisplayList? rasterized)
+        ref RasterizedDisplayList? rasterized,
+        SKColor? background = null)
     {
         using var timing = Retro96.DebugLog.Time("raster-tiles");
         if (gpuContext == null)
@@ -2669,7 +2715,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return false;
 
                 var tileCanvas = surface.Canvas;
-                tileCanvas.Clear(SKColors.White);
+                tileCanvas.Clear(background ?? SKColors.White);
                 tileCanvas.Translate(-left, -top);
                 tileCanvas.Scale(zoom, zoom);
                 tileCanvas.DrawPicture(picture);
@@ -2949,6 +2995,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                             _rootDisplayListSize.Width, _rootDisplayListSize.Height,
                             zoom, ref _rootRasterizedDisplayList))
                         DrawPictureViaViewport(canvas, picture, currentGpuContext);
+                    PaintScrollLayers(canvas, currentGpuContext, zoom);
                 }
                 if (_rootBox != null)
                 {
@@ -6236,7 +6283,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 !box.HitTest(x, y))
                 continue;
 
-            var metrics = box.GetOverflowScrollMetrics();
+            // The layer already measured its content; measuring walks every descendant.
+            var metrics = _scrollLayers.TryGetValue(box, out var layer)
+                ? layer.Metrics
+                : box.GetOverflowScrollMetrics();
             float amount = wheelDelta / 120f * 40f;
             if (Math.Abs(amount) < 0.01f)
                 amount = Math.Sign(wheelDelta) * 2f;
@@ -6246,7 +6296,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetX - amount, 0f, metrics.MaxScrollX);
                 if (Math.Abs(next - box.ScrollOffsetX) < 0.01f) continue;
                 box.ScrollOffsetX = next;
-                InvalidateDisplayLists();
+                if (!_scrollLayers.ContainsKey(box)) InvalidateDisplayLists();
                 return true;
             }
             if (!horizontal && metrics.HasVerticalScrollbar && metrics.MaxScrollY > 0f)
@@ -6254,10 +6304,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetY - amount, 0f, metrics.MaxScrollY);
                 if (Math.Abs(next - box.ScrollOffsetY) < 0.01f) continue;
                 box.ScrollOffsetY = next;
-                // Scrolling inside a box can't change the page's size.
-                bool extentDirty = _documentContentExtentDirty;
-                InvalidateDisplayLists();
-                _documentContentExtentDirty = extentDirty;
+                if (!_scrollLayers.ContainsKey(box))
+                {
+                    // Scrolling inside a box can't change the page's size.
+                    bool extentDirty = _documentContentExtentDirty;
+                    InvalidateDisplayLists();
+                    _documentContentExtentDirty = extentDirty;
+                }
                 return true;
             }
         }

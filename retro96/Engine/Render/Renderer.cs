@@ -35,6 +35,12 @@ public class Renderer : IDisposable
     private int _clippedPaintDepth;
     private readonly Dictionary<LayoutBox, SKRect?> _cullBounds = new();
 
+    public readonly record struct ScrollLayer(SKPicture Content, OverflowScrollMetrics Metrics);
+
+    /// <summary>When set, the contents and scrollbars of eligible scroll boxes
+    /// are left out of the page and returned here for the caller to draw.</summary>
+    public Dictionary<LayoutBox, ScrollLayer>? ScrollLayers { get; set; }
+
     private static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
     private static readonly List<string> MonospaceFamily = ["Courier New", "monospace"];
 
@@ -1331,6 +1337,28 @@ public class Renderer : IDisposable
                 SKClipOperation.Intersect);
         }
 
+        if (ScrollLayers != null && overflow is OverflowValue.Auto or OverflowValue.Scroll &&
+            CanLayer(box))
+        {
+            using var recorder = new SKPictureRecorder();
+            var recording = recorder.BeginRecording(SKRect.Create(-1e6f, -1e6f, 2e6f, 2e6f));
+            // Record every row: what's off screen now is what gets scrolled to.
+            int depth = _clippedPaintDepth;
+            _clippedPaintDepth = 0;
+            using (var layer = new SkiaRenderContext(recording, gpuContext: null))
+            {
+                PaintContent(layer, box, fonts, images, hoveredElement, focusedElement);
+                PaintBorderedInlines(layer, box);
+                foreach (var child in PaintOrder(box))
+                    PaintBox(layer, child, fonts, images, hoveredElement, blinkVisible, focusedElement,
+                        skipAnimatedContent, skipAnimatedImages, skipFixedPositioned);
+            }
+            _clippedPaintDepth = depth;
+            ScrollLayers[box] = new ScrollLayer(recorder.EndRecording(), scrollMetrics);
+            g.Restore(clipState);
+            return;
+        }
+
         if (overflow is OverflowValue.Hidden or OverflowValue.Auto or OverflowValue.Scroll)
             g.Canvas.Translate(-box.ScrollOffsetX, -box.ScrollOffsetY);
 
@@ -1376,6 +1404,49 @@ public class Renderer : IDisposable
             if (scrollMetrics.HasVerticalScrollbar || scrollMetrics.HasHorizontalScrollbar)
                 PaintOverflowScrollbars(g, box, scrollMetrics);
         }
+    }
+
+    // A layer is drawn over the finished page, so it must look the same at any
+    // scroll offset and nothing may need to paint on top of it.
+    private bool CanLayer(LayoutBox box)
+    {
+        for (var parent = box.Parent; parent != null; parent = parent.Parent)
+        {
+            if (parent.Element?.TagName is "body" or "html") continue;
+            if (parent.IsFixedPositioned ||
+                (parent.EffectiveStyle?.Overflow ?? OverflowValue.Visible) != OverflowValue.Visible &&
+                ReferenceEquals(parent.Element?.LayoutBox, parent))
+                return false;
+        }
+
+        bool plainContent = box.Descendants().All(child =>
+            !child.IsPositioned && !child.IsFloated &&
+            (child.EffectiveStyle?.ZIndex ?? 0) == 0 &&
+            // Text fragments share their owner's style without being scroll boxes.
+            (!ReferenceEquals(child.Element?.LayoutBox, child) ||
+             (child.EffectiveStyle?.Overflow ?? OverflowValue.Visible) == OverflowValue.Visible) &&
+            child.Element?.TagName is not ("marquee" or "blink" or "img" or "input" or "select" or
+                "textarea" or "button" or "embed" or "object" or "applet" or "iframe") &&
+            !InsideBlink(child.Element));
+        if (!plainContent) return false;
+
+        var area = box.BorderRect;
+        var ancestors = new HashSet<LayoutBox>();
+        var root = box;
+        for (var parent = box; parent != null; parent = parent.Parent)
+        {
+            ancestors.Add(parent);
+            root = parent;
+        }
+        return !root.Descendants().Any(other =>
+            other.IsPositioned && !ancestors.Contains(other) && other.BorderRect.IntersectsWith(area));
+    }
+
+    public void PaintScrollLayerBars(SKCanvas canvas, LayoutBox box, OverflowScrollMetrics metrics)
+    {
+        if (!metrics.HasVerticalScrollbar && !metrics.HasHorizontalScrollbar) return;
+        using var context = new SkiaRenderContext(canvas, gpuContext: null);
+        PaintOverflowScrollbars(context, box, metrics);
     }
 
     /// <summary>Everything a subtree can paint, or null when it must never be
