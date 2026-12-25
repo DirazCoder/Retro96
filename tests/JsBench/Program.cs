@@ -37,7 +37,11 @@ public static class Program
 {
     public static int Main(string[] args)
     {
-        if (args.Length > 0 && args[0] == "--exec" && args.Length > 1)
+        if (args.Length > 0 && args[0] == "--execstats" && args.Length > 1)
+        {
+            Retro96.Engine.Js.JsVm._opStatsEnabled = true;
+        }
+        if (args.Length > 0 && args[0] is "--exec" or "--execstats" && args.Length > 1)
         {
             // harness chain: root shell.js + per-dir shell.js (jstests -f order)
             string root = FindRepoRoot();
@@ -78,6 +82,8 @@ public static class Program
                 Console.WriteLine("OUTPUT:");
                 Console.WriteLine(output.ToString());
             }
+            if (Retro96.Engine.Js.JsVm._opStatsEnabled)
+                Retro96.Engine.Js.JsVm.DumpOpStats();
             return 0;
         }
 

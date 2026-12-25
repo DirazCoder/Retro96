@@ -661,6 +661,107 @@ public class JsInterpreter
         }
     }
 
+    /// <summary>True when the body contains a direct eval call or a
+    /// try-finally — the only two doors through which DYNAMIC flow
+    /// (interpreter._flow) can be observed mid-frame. When false, the
+    /// compiler elides the per-statement CheckFlow/ExitsLoop/ConsumeBreak
+    /// guards: the function's own break/continue/return are static jumps
+    /// and no nested program can inject flow.</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FunctionExpr, object> _dynamicFlow = new();
+
+    internal static bool MaySeeDynamicFlow(IReadOnlyList<Stmt> body)
+    {
+        var exprs = new Queue<Expr>();
+        foreach (var s in body) if (ScanDynamicFlowStmt(s, exprs)) return true;
+        while (exprs.Count > 0)
+        {
+            var e = exprs.Dequeue();
+            switch (e)
+            {
+                case BinaryExpr b: exprs.Enqueue(b.Left); exprs.Enqueue(b.Right); break;
+                case LogicalExpr l: exprs.Enqueue(l.Left); exprs.Enqueue(l.Right); break;
+                case UnaryExpr u: exprs.Enqueue(u.Argument); break;
+                case TypeofExpr t: exprs.Enqueue(t.Argument); break;
+                case VoidExpr v: exprs.Enqueue(v.Argument); break;
+                case UpdateExpr up: exprs.Enqueue(up.Argument); break;
+                case TernaryExpr t3: exprs.Enqueue(t3.Test); exprs.Enqueue(t3.Consequent); exprs.Enqueue(t3.Alternate); break;
+                case CallExpr c:
+                    if (c.Callee is Identifier ce && ce.Name == "eval") return true;
+                    exprs.Enqueue(c.Callee);
+                    foreach (var a in c.Arguments) exprs.Enqueue(a);
+                    break;
+                case NewExpr n:
+                    exprs.Enqueue(n.Callee);
+                    foreach (var a in n.Arguments) exprs.Enqueue(a);
+                    break;
+                case MemberExpr m: exprs.Enqueue(m.Object); exprs.Enqueue(m.Property); break;
+                case AssignmentExpr a: exprs.Enqueue(a.Left); exprs.Enqueue(a.Right); break;
+                case FunctionExpr f:
+                    foreach (var s2 in f.Body.Body) if (ScanDynamicFlowStmt(s2, exprs)) return true;
+                    break;
+                case ArrayExpr arr:
+                    foreach (var el in arr.Elements) if (el != null) exprs.Enqueue(el);
+                    break;
+                case ObjectExpr o:
+                    foreach (var p in o.Properties) { exprs.Enqueue(p.Key); exprs.Enqueue(p.Value); }
+                    break;
+                case DeleteExpr d: exprs.Enqueue(d.Argument); break;
+                case InExpr i: exprs.Enqueue(i.Left); exprs.Enqueue(i.Right); break;
+                case InstanceofExpr i2: exprs.Enqueue(i2.Left); exprs.Enqueue(i2.Right); break;
+            }
+        }
+        return false;
+    }
+
+    private static bool ScanDynamicFlowStmt(Stmt stmt, Queue<Expr> exprs)
+    {
+        switch (stmt)
+        {
+            case TryStatement tr:
+                if (tr.Finalizer != null) return true;   // FlowBreak/Return cross finallys dynamically
+                if (ScanDynamicFlowStmt(tr.Block, exprs)) return true;
+                if (tr.Handler != null && ScanDynamicFlowStmt(tr.Handler.Body, exprs)) return true;
+                return false;
+            case VarDeclaration v:
+                foreach (var d in v.Declarations) if (d.Init != null) exprs.Enqueue(d.Init);
+                return false;
+            case ExpressionStatement e2: exprs.Enqueue(e2.Expression); return false;
+            case IfStatement i3:
+                exprs.Enqueue(i3.Test);
+                return ScanDynamicFlowStmt(i3.Consequent, exprs) ||
+                       (i3.Alternate != null && ScanDynamicFlowStmt(i3.Alternate, exprs));
+            case WhileStatement w: exprs.Enqueue(w.Test); return ScanDynamicFlowStmt(w.Body, exprs);
+            case DoWhileStatement dw: exprs.Enqueue(dw.Test); return ScanDynamicFlowStmt(dw.Body, exprs);
+            case ForStatement f2:
+                if (f2.Init is ExpressionStatement ies) exprs.Enqueue(ies.Expression);
+                if (f2.Test != null) exprs.Enqueue(f2.Test);
+                if (f2.Update != null) exprs.Enqueue(f2.Update);
+                return ScanDynamicFlowStmt(f2.Body, exprs);
+            case ForInStatement fi:
+                exprs.Enqueue(fi.Right);
+                return ScanDynamicFlowStmt(fi.Body, exprs);
+            case ReturnStatement r: if (r.Argument != null) exprs.Enqueue(r.Argument); return false;
+            case SwitchStatement sw:
+                exprs.Enqueue(sw.Discriminant);
+                foreach (var c in sw.Cases)
+                {
+                    if (c.Test != null) exprs.Enqueue(c.Test);
+                    foreach (var s in c.Consequent) if (ScanDynamicFlowStmt(s, exprs)) return true;
+                }
+                return false;
+            case ThrowStatement th: exprs.Enqueue(th.Argument); return false;
+            case LabeledStatement ls: return ScanDynamicFlowStmt(ls.Body, exprs);
+            case WithStatement ws: exprs.Enqueue(ws.Object); return ScanDynamicFlowStmt(ws.Body, exprs);
+            case FunctionDeclaration fd:
+                foreach (var s in fd.Body.Body) if (ScanDynamicFlowStmt(s, exprs)) return true;
+                return false;
+            case BlockStatement blk:
+                foreach (var s in blk.Body) if (ScanDynamicFlowStmt(s, exprs)) return true;
+                return false;
+            default: return false;
+        }
+    }
+
     internal static void MarkNestedDeclaration(Stmt stmt)
     {
         switch (stmt)

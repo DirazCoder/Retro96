@@ -22,6 +22,7 @@ internal static class JsCompiler
     public static JsFunctionCode CompileFunction(FunctionExpr fn)
     {
         var c = new Compiler($"function {fn.Id?.Name ?? "<anonymous>"}");
+        c.ElideFlowGuards = !JsInterpreter.MaySeeDynamicFlow(fn.Body.Body);
         c.CompileBody(fn.Body.Body, isFunctionBody: true, allowTopLevelReturn: false);
         return c.Finish();
     }
@@ -29,6 +30,9 @@ internal static class JsCompiler
     public static JsFunctionCode CompileProgram(ProgramNode program, bool allowTopLevelReturn)
     {
         var c = new Compiler("program");
+        // top-level returns (inline handlers) hand off dynamically via
+        // FlowReturn and need the CheckFlow guards intact
+        c.ElideFlowGuards = !allowTopLevelReturn && !JsInterpreter.MaySeeDynamicFlow(program.Body);
         c.CompileBody(program.Body, isFunctionBody: false, allowTopLevelReturn: allowTopLevelReturn);
         return c.Finish();
     }
@@ -92,6 +96,14 @@ internal static class JsCompiler
         private readonly List<Ctx> _ctx = new();
         private int _stack, _maxStack, _refSlots, _siteSlots;
         private int _scopePushDepth;   // with/catch pushes active here (handler regions)
+
+        /// <summary>Flow elision: when the body cannot observe dynamic
+        /// flow (no direct eval, no try-finally), the per-statement
+        /// CheckFlow guards and the loop ExitsLoop / labeled
+        /// ConsumeBreak tails are dead code — the function's own
+        /// break/continue/return are static jumps. Loops still keep their
+        /// back-edge checkpoints (timeout budget).</summary>
+        internal bool ElideFlowGuards;
 
         public Compiler(string debugName) => _debugName = debugName;
 
@@ -285,10 +297,11 @@ internal static class JsCompiler
 
             for (int i = 0; i < body.Count; i++)
             {
-                if (i > 0) Op(JsOp.Checkpoint);   // per-statement timeout cadence
+                if (i > 0 && !ElideFlowGuards)
+                    Op(JsOp.Checkpoint);   // timeout cadence (loop ops carry it when elided)
                 CompileStatement(body[i], isFunctionBody, allowTopLevelReturn);
                 OpU16(JsOp.StashResult, resultCell); Stack(-1);
-                if (i + 1 < body.Count)
+                if (i + 1 < body.Count && !ElideFlowGuards)
                     checks.Add(OpI32(JsOp.CheckFlow, 0));
             }
 
@@ -364,13 +377,15 @@ internal static class JsCompiler
                     Op(JsOp.Checkpoint);
                     CompileStatement(w.Body, isFunctionBody, allowTopLevelReturn);
                     Op(JsOp.Pop); Stack(-1);
-                    int flowCheck = OpI32(JsOp.CheckFlow, 0);
-                    EmitExitsLoop(null, out int exitsEnd);
+                    int flowCheck = -1;
+                    if (!ElideFlowGuards) flowCheck = OpI32(JsOp.CheckFlow, 0);
+                    int exitsEnd = -1;
+                    if (!ElideFlowGuards) EmitExitsLoop(null, out exitsEnd);
                     int back = OpI32(JsOp.LoopBackedge, head);
                     int end = Here;
                     Patch(endFix, end);
-                    Patch(exitsEnd, end);
-                    Patch(flowCheck, end);
+                    if (exitsEnd >= 0) Patch(exitsEnd, end);
+                    if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
                     Op(JsOp.LdUndef); Stack(1);
                     PatchCtx(ctx, end, ctx.ContinuePc);
@@ -386,14 +401,16 @@ internal static class JsCompiler
                     Op(JsOp.Checkpoint);
                     CompileStatement(dw.Body, isFunctionBody, allowTopLevelReturn);
                     Op(JsOp.Pop); Stack(-1);
-                    int flowCheck = OpI32(JsOp.CheckFlow, 0);
-                    EmitExitsLoop(null, out int exitsEnd);
+                    int flowCheck = -1;
+                    if (!ElideFlowGuards) flowCheck = OpI32(JsOp.CheckFlow, 0);
+                    int exitsEnd = -1;
+                    if (!ElideFlowGuards) EmitExitsLoop(null, out exitsEnd);
                     ctx.ContinuePc = Here;               // continue → test
                     CompileExpr(dw.Test);
                     int back = OpI32(JsOp.JmpTrue, head); Stack(-1);
                     int end = Here;
-                    Patch(exitsEnd, end);
-                    Patch(flowCheck, end);
+                    if (exitsEnd >= 0) Patch(exitsEnd, end);
+                    if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
                     Op(JsOp.LdUndef); Stack(1);
                     PatchCtx(ctx, end, ctx.ContinuePc);
@@ -428,8 +445,10 @@ internal static class JsCompiler
                     }
                     CompileStatement(f.Body, isFunctionBody, allowTopLevelReturn);
                     Op(JsOp.Pop); Stack(-1);
-                    int flowCheck = OpI32(JsOp.CheckFlow, 0);
-                    EmitExitsLoop(null, out int exitsEnd);
+                    int flowCheck = -1;
+                    if (!ElideFlowGuards) flowCheck = OpI32(JsOp.CheckFlow, 0);
+                    int exitsEnd = -1;
+                    if (!ElideFlowGuards) EmitExitsLoop(null, out exitsEnd);
                     ctx.ContinuePc = Here;               // continue → update
                     if (f.Update != null)
                     {
@@ -439,8 +458,8 @@ internal static class JsCompiler
                     int back = OpI32(JsOp.LoopBackedge, head);
                     int end = Here;
                     if (endFix >= 0) Patch(endFix, end);
-                    Patch(exitsEnd, end);
-                    Patch(flowCheck, end);
+                    if (exitsEnd >= 0) Patch(exitsEnd, end);
+                    if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
                     Op(JsOp.LdUndef); Stack(1);
                     PatchCtx(ctx, end, ctx.ContinuePc);
@@ -708,7 +727,8 @@ internal static class JsCompiler
                         CompileLabeled(inner, isFunctionBody, allowTopLevelReturn);
                     else
                         CompileStatement(lab.Body, isFunctionBody, allowTopLevelReturn);
-                    OpU16(JsOp.ConsumeBreak, ConstName(lab.Label));
+                    if (!ElideFlowGuards)
+                        OpU16(JsOp.ConsumeBreak, ConstName(lab.Label));
                     int labelEnd = Here;
                     PatchCtx(ctx, labelEnd, -1);
                     Pop();
@@ -739,13 +759,15 @@ internal static class JsCompiler
                     Op(JsOp.Checkpoint);
                     CompileStatement(w.Body, isFunctionBody, allowTopLevelReturn);
                     Op(JsOp.Pop); Stack(-1);
-                    int flowCheck = OpI32(JsOp.CheckFlow, 0);
-                    EmitExitsLoop(labels, out int exitsEnd);
+                    int flowCheck = -1;
+                    if (!ElideFlowGuards) flowCheck = OpI32(JsOp.CheckFlow, 0);
+                    int exitsEnd = -1;
+                    if (!ElideFlowGuards) EmitExitsLoop(labels, out exitsEnd);
                     int back = OpI32(JsOp.LoopBackedge, head);
                     int end = Here;
                     Patch(endFix, end);
-                    Patch(exitsEnd, end);
-                    Patch(flowCheck, end);
+                    if (exitsEnd >= 0) Patch(exitsEnd, end);
+                    if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
                     Op(JsOp.LdUndef); Stack(1);
                     PatchCtx(ctx, end, ctx.ContinuePc);
@@ -759,14 +781,16 @@ internal static class JsCompiler
                     Op(JsOp.Checkpoint);
                     CompileStatement(dw.Body, isFunctionBody, allowTopLevelReturn);
                     Op(JsOp.Pop); Stack(-1);
-                    int flowCheck = OpI32(JsOp.CheckFlow, 0);
-                    EmitExitsLoop(labels, out int exitsEnd);
+                    int flowCheck = -1;
+                    if (!ElideFlowGuards) flowCheck = OpI32(JsOp.CheckFlow, 0);
+                    int exitsEnd = -1;
+                    if (!ElideFlowGuards) EmitExitsLoop(labels, out exitsEnd);
                     ctx.ContinuePc = Here;
                     CompileExpr(dw.Test);
                     int back = OpI32(JsOp.JmpTrue, head); Stack(-1);
                     int end = Here;
-                    Patch(exitsEnd, end);
-                    Patch(flowCheck, end);
+                    if (exitsEnd >= 0) Patch(exitsEnd, end);
+                    if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
                     Op(JsOp.LdUndef); Stack(1);
                     PatchCtx(ctx, end, ctx.ContinuePc);
@@ -798,8 +822,10 @@ internal static class JsCompiler
                     }
                     CompileStatement(f.Body, isFunctionBody, allowTopLevelReturn);
                     Op(JsOp.Pop); Stack(-1);
-                    int flowCheck = OpI32(JsOp.CheckFlow, 0);
-                    EmitExitsLoop(labels, out int exitsEnd);
+                    int flowCheck = -1;
+                    if (!ElideFlowGuards) flowCheck = OpI32(JsOp.CheckFlow, 0);
+                    int exitsEnd = -1;
+                    if (!ElideFlowGuards) EmitExitsLoop(labels, out exitsEnd);
                     ctx.ContinuePc = Here;
                     if (f.Update != null)
                     {
@@ -809,8 +835,8 @@ internal static class JsCompiler
                     int back = OpI32(JsOp.LoopBackedge, head);
                     int end = Here;
                     if (endFix >= 0) Patch(endFix, end);
-                    Patch(exitsEnd, end);
-                    Patch(flowCheck, end);
+                    if (exitsEnd >= 0) Patch(exitsEnd, end);
+                    if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
                     Op(JsOp.LdUndef); Stack(1);
                     PatchCtx(ctx, end, ctx.ContinuePc);
@@ -967,7 +993,8 @@ internal static class JsCompiler
             foreach (int c in checks) Patch(c, end);
 
             // ExecuteSwitch tail: consume an unlabeled dynamic break
-            OpU16(JsOp.ConsumeBreak, Const(null));
+            if (!ElideFlowGuards)
+                OpU16(JsOp.ConsumeBreak, Const(null));
             Op(JsOp.LdUndef); Stack(1);
             PatchCtx(ctx, end, ctx.ContinuePc);
             Pop();
@@ -1277,6 +1304,15 @@ internal static class JsCompiler
                         }
                         break;
                     }
+                    // constant-add superinstruction: a + <int literal>
+                    if (b.Operator == "+" && b.Right is NumberLiteral rn &&
+                        rn.Value >= int.MinValue + 1 && rn.Value <= int.MaxValue - 1 &&
+                        rn.Value == (int)rn.Value && TryFoldNumber(b.Left, out _))
+                    {
+                        CompileExpr(b.Left);
+                        OpI32(JsOp.AddI32, (int)rn.Value);
+                        break;
+                    }
                     CompileExpr(b.Left);
                     CompileExpr(b.Right);
                     OpB1(JsOp.Binary, (byte)BinOpOf(b.Operator)); Stack(-1);
@@ -1356,6 +1392,23 @@ internal static class JsCompiler
                 case NewExpr newExpr:
                     CompileNew(newExpr);
                     break;
+
+                case MemberExpr m when m.Computed &&
+                                        m.Object is Identifier oi &&
+                                        m.Property is Identifier pi:
+                {
+                    // fused element read: identifier[index] (the era's
+                    // dominant shape — one op instead of three)
+                    var (objK, _) = Site(oi.Name);
+                    var (idxK, _) = Site(pi.Name);
+                    _code.Add((byte)JsOp.GetIndexName);
+                    _code.Add((byte)objK);
+                    _code.Add((byte)(objK >> 8));
+                    _code.Add((byte)idxK);
+                    _code.Add((byte)(idxK >> 8));
+                    Stack(1);
+                    break;
+                }
 
                 case MemberExpr m when m.Object is MemberExpr:
                 {
@@ -1538,6 +1591,29 @@ internal static class JsCompiler
 
             if (a.Left is MemberExpr member)
             {
+                // fused computed store: obj[key] = rhs with identifier
+                // object and key — the store superinstruction pulls both
+                // from frame cells (must run BEFORE the generic paths,
+                // which evaluate the object up-front)
+                if (a.Operator == "=" && member.Computed && !IsWindowishObject(member) &&
+                    member.Object is Identifier fso && member.Property is Identifier fsk)
+                {
+                    var (fobjK, _) = Site(fso.Name);
+                    var (fkeyK, _) = Site(fsk.Name);
+                    int fobjCell = NewCell(), fkeyCell = NewCell();
+                    OpU16(JsOp.LdName, fobjK); Stack(1);
+                    OpU16(JsOp.SpillValue, fobjCell); Stack(-1);
+                    OpU16(JsOp.LdName, fkeyK); Stack(1);
+                    OpU16(JsOp.SpillValue, fkeyCell); Stack(-1);
+                    CompileExpr(a.Right);              // [value]
+                    _code.Add((byte)JsOp.SetPropCells);
+                    _code.Add((byte)fobjCell);
+                    _code.Add((byte)(fobjCell >> 8));
+                    _code.Add((byte)fkeyCell);
+                    _code.Add((byte)(fkeyCell >> 8));
+                    return;
+                }
+
                 bool computed = member.Computed;
                 int nameK = computed ? -1 : ConstName(((Identifier)member.Property).Name);
 
