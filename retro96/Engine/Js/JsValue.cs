@@ -801,7 +801,7 @@ public class JsObject
                         for (int i = limit; i < fe.Length; i++)
                         {
                             FastElementPresent![i] = false;
-                            FastElements[i] = JsValue.Undefined;
+                            fe[i] = JsValue.Undefined;
                         }
                     }
                     foreach (string key in Properties.Keys.ToArray())
@@ -869,7 +869,7 @@ public class JsObject
             if (fe != null && idx < (uint)fe.Length && FastElementPresent![idx])
             {
                 FastElementPresent[idx] = false;
-                FastElements[idx] = JsValue.Undefined;
+                fe[idx] = JsValue.Undefined;
                 return true;
             }
             return Properties.Remove(name);

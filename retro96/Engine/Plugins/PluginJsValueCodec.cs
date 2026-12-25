@@ -60,7 +60,6 @@ internal static class PluginJsValueCodec
 
     public static JsValue FromEngine(Retro96.Engine.Js.JsValue value)
     {
-        ArgumentNullException.ThrowIfNull(value);
         return value.Type switch
         {
             JsType.Null or JsType.Undefined => JsValue.Null,
