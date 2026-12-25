@@ -29,6 +29,9 @@ public static class VbsErrorNumbers
     public const int WrongNumberOfArguments = 450;
     public const int ObjectNotACollection = 451;
     public const int KeyAlreadyExists = 457;
+
+    // Scripting.Dictionary runtime errors
+    public const int ElementNotFound = 32811;
     public const int UnsupportedAutomationType = 458;
 
     // VBScript.RegExp errors (5017-5021)
@@ -87,6 +90,7 @@ public static class VbsErrorNumbers
         [1044] = "Cannot use parentheses when calling a Sub",
         [5017] = "Syntax error in regular expression",
         [5018] = "Unexpected quantifier",
+        [32811] = "Element not found",
         [5019] = "Expected ']' in regular expression",
         [5020] = "Expected ')' in regular expression",
         [5021] = "Invalid range in character set",

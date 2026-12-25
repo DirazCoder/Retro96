@@ -1253,6 +1253,82 @@ public sealed class Vbs50Tests
     // ── RegExp ───────────────────────────────────────────────────────────────
 
     [Fact]
+    public void ScriptingDictionaryFullMemberSurface()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Dim d, items, keys\n" +
+            "Set d = CreateObject(\"Scripting.Dictionary\")\n" +
+            "d.Add \"a\", 1\n" +
+            "d.Add \"b\", 2\n" +
+            "WScript.Echo d.Count, d.Exists(\"a\"), d.Exists(\"z\")\n" +
+            "items = d.Items\n" +
+            "keys = d.Keys\n" +
+            "WScript.Echo items(0), keys(0), items(1), keys(1)\n" +
+            "d(\"a\") = 41\n" +                      // default Item put
+            "WScript.Echo d(\"a\")\n" +               // default Item get
+            "d.Item(\"b\") = d.Item(\"b\") * 10\n" +
+            "WScript.Echo d(\"b\")\n" +
+            "d.Key(\"b\") = \"c\"\n" +               // rename
+            "WScript.Echo d.Exists(\"b\"), d.Exists(\"c\"), d(\"c\")\n" +
+            "d.Remove \"a\"\n" +
+            "WScript.Echo d.Count\n" +
+            "d.RemoveAll\n" +
+            "WScript.Echo d.Count",
+            host);
+        Run(session);
+        Assert.Equal(new[]
+        {
+            "2 True False",
+            "1 a 2 b",
+            "41",
+            "20",
+            "False True 20",
+            "1",
+            "0"
+        }, host.Lines);
+    }
+
+    [Fact]
+    public void ScriptingDictionaryDuplicateKeyAndCompareModeErrors()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Dim d\n" +
+            "Set d = CreateObject(\"Scripting.Dictionary\")\n" +
+            "d.CompareMode = 1\n" +                    // vbTextCompare BEFORE data
+            "d.Add \"Key\", 1\n" +
+            "WScript.Echo d.Exists(\"KEY\"), d(\"key\")\n" +
+            "On Error Resume Next\n" +
+            "d.Add \"key\", 2\n" +                    // duplicate under text compare
+            "WScript.Echo Err.Number\n" +
+            "Err.Clear\n" +
+            "d.Remove \"nope\"\n" +                   // missing -> 32811
+            "WScript.Echo Err.Number",
+            host);
+        Run(session);
+        Assert.Equal(new[] { "True 1", "457", "32811" }, host.Lines);
+    }
+
+    [Fact]
+    public void ScriptingDictionaryDeniesOtherProgIdsInPageHost()
+    {
+        // The browser host allows ONLY Scripting.Dictionary. The WSH test
+        // host shares that policy (429 for everything else).
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "On Error Resume Next\n" +
+            "Set sh = CreateObject(\"WScript.Shell\")\n" +
+            "WScript.Echo Err.Number\n" +
+            "Err.Clear\n" +
+            "Set fso = CreateObject(\"Scripting.FileSystemObject\")\n" +
+            "WScript.Echo Err.Number",
+            host);
+        Run(session);
+        Assert.Equal(new[] { "429", "429" }, host.Lines);
+    }
+
+    [Fact]
     public void RegExpRejects55SyntaxWithSyntaxError5017()
     {
         // VBScript 5.0 shipped the RegExp 1.0 engine; lazy quantifiers,
