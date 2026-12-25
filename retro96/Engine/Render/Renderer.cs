@@ -1410,7 +1410,7 @@ public class Renderer : IDisposable
         return result;
     }
 
-    private static List<LayoutBox> OverlayLayers(LayoutBox root) =>
+    internal static List<LayoutBox> OverlayLayers(LayoutBox root) =>
         root.Descendants().Where(b => b.Element?.Style is { } s &&
             ReferenceEquals(b.Element.LayoutBox, b) &&
             (s.Position is PositionValue.Absolute or PositionValue.Fixed && s.ZIndex >= 0 ||
