@@ -2319,10 +2319,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float width = Math.Max(1f, Math.Max(viewportWidth, rootBox.Width));
         float height = Math.Max(1f, Math.Max(viewportHeight, rootBox.Height));
 
+        var verticalBars = new Dictionary<LayoutBox, bool>();
         foreach (var box in rootBox.Descendants())
         {
             if (ReferenceEquals(box, rootBox)) continue;
-            width = Math.Max(width, box.ScrollableRight);
+            width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
             height = Math.Max(height, box.Y + Math.Max(0f, box.Height));
         }
 
@@ -5514,10 +5515,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             float width = Math.Max(1f, _rootBox.Width);
             float height = Math.Max(1f, _rootBox.Height);
+            var verticalBars = new Dictionary<LayoutBox, bool>();
             foreach (var box in _rootBox.Descendants())
             {
                 if (ReferenceEquals(box, _rootBox)) continue;
-                width = Math.Max(width, box.ScrollableRight);
+                width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
                 height = Math.Max(height, box.Y + Math.Max(0f, box.Height));
             }
             _documentContentExtent = new SizeF(width, height);
@@ -10775,10 +10777,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // its descendants overflows it.  Scan the laid-out descendants for
         // the true document extents instead of assuming rootBox.Width/Height
         // are the complete scrollable surface.
+        var verticalBars = new Dictionary<LayoutBox, bool>();
         foreach (var box in rootBox.Descendants())
         {
             if (ReferenceEquals(box, rootBox)) continue;
-            width = Math.Max(width, box.ScrollableRight);
+            width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
             height = Math.Max(height, box.Y + Math.Max(0f, box.Height));
         }
 
