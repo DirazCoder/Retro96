@@ -2324,7 +2324,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             if (ReferenceEquals(box, rootBox)) continue;
             width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
-            height = Math.Max(height, box.Y + Math.Max(0f, box.Height));
+            height = Math.Max(height, box.ClipBottomToAncestors(box.Y + Math.Max(0f, box.Height)));
         }
 
         return (width, height);
@@ -5520,7 +5520,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 if (ReferenceEquals(box, _rootBox)) continue;
                 width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
-                height = Math.Max(height, box.Y + Math.Max(0f, box.Height));
+                height = Math.Max(height, box.ClipBottomToAncestors(box.Y + Math.Max(0f, box.Height)));
             }
             _documentContentExtent = new SizeF(width, height);
             _documentContentExtentDirty = false;
@@ -10782,7 +10782,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             if (ReferenceEquals(box, rootBox)) continue;
             width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
-            height = Math.Max(height, box.Y + Math.Max(0f, box.Height));
+            height = Math.Max(height, box.ClipBottomToAncestors(box.Y + Math.Max(0f, box.Height)));
         }
 
         return (width, height);

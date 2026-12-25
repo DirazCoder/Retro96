@@ -206,6 +206,25 @@ public class LayoutBox
     public float ScrollableMarginRightUsing(Dictionary<LayoutBox, bool>? verticalBars) =>
         ClipRightToAncestors(MarginRect.Right, verticalBars);
 
+    // Content hidden or scrolled inside a box must not lengthen the page. An
+    // absolute box escapes ancestors that aren't its containing block.
+    public float ClipBottomToAncestors(float bottom)
+    {
+        bool escaping = IsAbsolutelyPositioned;
+        for (var ancestor = Parent; ancestor != null; ancestor = ancestor.Parent)
+        {
+            if (escaping && !ancestor.IsPositioned)
+                continue;
+            escaping = ancestor.IsAbsolutelyPositioned;
+
+            var style = ancestor.EffectiveStyle;
+            if (style != null && style.Overflow != OverflowValue.Visible &&
+                ancestor.Element?.TagName is not ("body" or "html"))
+                bottom = Math.Min(bottom, ancestor.PaddingRect.Bottom);
+        }
+        return bottom;
+    }
+
     private float ClipRightToAncestors(float right, Dictionary<LayoutBox, bool>? verticalBars)
     {
         for (var ancestor = Parent; ancestor != null; ancestor = ancestor.Parent)

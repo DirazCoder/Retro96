@@ -2207,7 +2207,8 @@ public static class LayoutEngine
             var mr = b.MarginRect;
             float scrollableRight = b.ScrollableMarginRightUsing(verticalBars);
             if (scrollableRight > maxRight) maxRight = scrollableRight;
-            if (mr.Bottom > maxBottom) maxBottom = mr.Bottom;
+            float scrollableBottom = b.ClipBottomToAncestors(mr.Bottom);
+            if (scrollableBottom > maxBottom) maxBottom = scrollableBottom;
         }
 
         root.Width = Math.Max(viewportWidth, maxRight);
