@@ -63,8 +63,14 @@ public sealed class Vbs50Tests
     }
 
     [Fact]
-    public void NestedWithResolvesInnerFirstThenFallsBackToOuter()
+    public void NestedWithMasksOuterMembersUntilFullyQualified()
     {
+        // Microsoft VBScript docs: "because members of outer With blocks are
+        // masked within the inner With blocks, you must provide a fully
+        // qualified object reference in an inner With block to any member of
+        // an object in an outer With block." The unqualified .Name inside
+        // the inner block must therefore FAIL with 438 (masked, not
+        // resolved to the outer object), and the qualified a.Name succeeds.
         var host = new RecordingHost();
         var session = CreateSession(
             "Class A\n" +
@@ -80,7 +86,7 @@ public sealed class Vbs50Tests
             "    .Name = \"outer\"\n" +
             "    With b\n" +
             "        .Title = \"inner\"\n" +
-            "        .Name = \"n\"\n" +
+            "        a.Name = \"outer2\"\n" +
             "    End With\n" +
             "End With\n" +
             "WScript.Echo a.Name, b.Title",
@@ -88,7 +94,31 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "n", "inner" }, host.Lines);
+        Assert.Equal(new[] { "outer2 inner" }, host.Lines);
+
+        // Unqualified reference to the outer object's member inside the
+        // inner block is masked -> error 438, not a silent outer fallback.
+        var maskedHost = new RecordingHost();
+        var maskedSession = CreateSession(
+            "Class A\n" +
+            "    Public Name\n" +
+            "End Class\n" +
+            "Class B\n" +
+            "    Public Title\n" +
+            "End Class\n" +
+            "Dim a, b\n" +
+            "Set a = New A\n" +
+            "Set b = New B\n" +
+            "With a\n" +
+            "    With b\n" +
+            "        .Name = \"n\"\n" +
+            "    End With\n" +
+            "End With",
+            maskedHost);
+
+        Assert.False(maskedSession.TryRun(out var error));
+        Assert.Equal(VbsErrorNumbers.ObjectDoesntSupport, error?.Number);
+        Assert.Contains("Name", error?.Description);
     }
 
     // ── Class / Property / Me / New ──────────────────────────────────────────
@@ -120,7 +150,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "2", "n:2", "True", "Counter", "True" }, host.Lines);
+        Assert.Equal(new[] { "2 n:2 True Counter True" }, host.Lines);
     }
 
     [Fact]
@@ -155,7 +185,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "5", "25" }, host.Lines);
+        Assert.Equal(new[] { "5 25" }, host.Lines);
 
         var failHost = new RecordingHost();
         var failSession = CreateSession(
@@ -209,7 +239,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "False", "True", "True", "" }, host.Lines);
+        Assert.Equal(new[] { "False", "True True " }, host.Lines);
     }
 
     [Fact]
@@ -249,7 +279,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "99", "20", "1" }, host.Lines);
+        Assert.Equal(new[] { "99 20 1" }, host.Lines);
     }
 
     [Fact]
@@ -273,7 +303,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "pos", "nonpos" }, host.Lines);
+        Assert.Equal(new[] { "pos nonpos" }, host.Lines);
     }
 
     [Fact]
@@ -296,7 +326,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "created:widget", "widget" }, host.Lines);
+        Assert.Equal(new[] { "created:widget widget" }, host.Lines);
     }
 
     [Fact]
@@ -429,12 +459,12 @@ public sealed class Vbs50Tests
 
         Assert.Equal(new[]
         {
-            "2", "1", "3",
-            "0", "banana",
+            "2 1 3",
+            "0 banana",
             "banana",
             "apple",
             "-1",
-            "255", "197121", "16711680"
+            "255 197121 16711680"
         }, host.Lines);
     }
 
@@ -460,7 +490,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "True", "False", "6", "21", "6" }, host.Lines);
+        Assert.Equal(new[] { "True False 6", "21", "6" }, host.Lines);
     }
 
     [Fact]
@@ -533,7 +563,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "42", "6", "10", "5" }, host.Lines);
+        Assert.Equal(new[] { "42 6", "10", "5" }, host.Lines);
     }
 
     // ── Err.HelpFile / HelpContext ───────────────────────────────────────────
@@ -557,9 +587,9 @@ public sealed class Vbs50Tests
 
         Assert.Equal(new[]
         {
-            "vbs5.chm", "4242",
-            "custom.chm", "77", "5",
-            "", "0", "0"
+            "vbs5.chm 4242",
+            "custom.chm 77 5",
+            " 0 0"
         }, host.Lines);
     }
 
@@ -592,11 +622,11 @@ public sealed class Vbs50Tests
 
         Assert.Equal(new[]
         {
-            "True", "False",
+            "True False",
             "aXbXc",
             "3",
-            "1", "1", "1",
-            "333", "6", "3",
+            "1 1 1",
+            "333 6 3",
             "22",
             "6"
         }, host.Lines);
@@ -759,7 +789,7 @@ public sealed class Vbs50Tests
 
         Run(session);
 
-        Assert.Equal(new[] { "VBScript", "5", "0", "6325", "5", "6325" }, host.Lines);
+        Assert.Equal(new[] { "VBScript 5 0 6325", "5 6325" }, host.Lines);
     }
 
     [Fact]

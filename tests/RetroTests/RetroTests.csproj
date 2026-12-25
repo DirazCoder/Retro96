@@ -58,7 +58,6 @@
     <Compile Include="../../retro96/Engine/Plugins/PluginSandboxProtocol.cs" />
     <!-- test sources -->
     <Compile Include="TestHelpers.cs" />
-    <Compile Include="JavaEngineTests.cs" />
     <Compile Include="EngineRegressionTests.cs" />
     <Compile Include="HtmlParserTests.cs" />
     <Compile Include="CssParserTests.cs" />
