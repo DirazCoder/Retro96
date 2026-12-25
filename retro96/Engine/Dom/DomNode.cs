@@ -48,6 +48,13 @@ public abstract class DomNode
     public void AppendChild(DomNode child)
     {
         if (child == null) return;
+        // DOM1: inserting a fragment moves its children, never the fragment.
+        if (child is DomElement { TagName: DomElement.FragmentTagName })
+        {
+            foreach (var node in child.Children.ToArray())
+                AppendChild(node);
+            return;
+        }
         if (WouldCreateCycle(child)) return;
         var oldDocument = child.OwnerDocument();
         var newDocument = OwnerDocument();
@@ -67,6 +74,12 @@ public abstract class DomNode
     public void InsertBefore(DomNode newNode, DomNode? referenceNode)
     {
         if (newNode == null) return;
+        if (newNode is DomElement { TagName: DomElement.FragmentTagName })
+        {
+            foreach (var node in newNode.Children.ToArray())
+                InsertBefore(node, referenceNode);
+            return;
+        }
         if (referenceNode == null)
         {
             AppendChild(newNode);
@@ -264,6 +277,8 @@ public class DomDocument : DomNode
 
 public class DomElement : DomNode
 {
+    public const string FragmentTagName = "#document-fragment";
+
     public string TagName { get; }
     public Dictionary<string, string> Attrs { get; } = new(StringComparer.OrdinalIgnoreCase);
 

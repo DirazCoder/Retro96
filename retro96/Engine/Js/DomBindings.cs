@@ -1356,6 +1356,10 @@ public static class DomBindings
             return JsValue.FromObject(WrapElement(element, state));
         }));
 
+        if (BrowserRuntime.SupportsGetElementById)
+            d.Set("createDocumentFragment", Fn(scope, "createDocumentFragment", (self, args) =>
+                JsValue.FromObject(WrapElement(new DomElement(DomElement.FragmentTagName), state))));
+
         // createTextNode (DOM Level 1, checklist §10). The node is detached
         // until appendChild/insertBefore graft it; nodeValue stays writable.
         if (BrowserRuntime.SupportsGetElementById)
@@ -2930,7 +2934,7 @@ public static class DomBindings
                     // IE5 and NS4.7 did.
                     return JsValue.From(_element.TagName.ToUpperInvariant());
                 case "nodeType":
-                    return JsValue.From(1);
+                    return JsValue.From(_element.TagName == DomElement.FragmentTagName ? 11 : 1);
                 case "innerHTML":
                     {
                         var sb = new System.Text.StringBuilder();
