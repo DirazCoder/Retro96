@@ -1537,6 +1537,7 @@ public class JsInterpreter
             _isExecuting = true;
             _stopwatch.Restart();
             _callDepth = 0;
+            long startedAt = Environment.TickCount64;
             try
             {
                 CallFunction(timer.Callback, GlobalThis(), Array.Empty<JsValue>());
@@ -1558,7 +1559,7 @@ public class JsInterpreter
             }
 
             if (timer.Repeat)
-                timer.NextTick = Environment.TickCount64 + timer.Interval;
+                timer.NextTick = startedAt + timer.Interval;
             else
                 _timers.Remove(timer);
         }

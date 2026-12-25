@@ -17,7 +17,7 @@ namespace Retro96.Engine.Js;
 ///
 /// Storage: most scopes hold a handful of names (params, this, arguments),
 /// so lookups use a linear array scan and only build a name index past
-/// SmallCapacity entries. Values always live in the arrays, which lets an
+/// IndexThreshold entries. Values always live in the arrays, which lets an
 /// identifier remember its slot and skip the search next time.
 ///
 /// TryGetOwn/Put/Define/Delete are virtual so object environments (the
@@ -26,6 +26,8 @@ namespace Retro96.Engine.Js;
 public class JsScope
 {
     private const int SmallCapacity = 6;
+    // Separate from SmallCapacity so small scopes don't allocate bigger arrays.
+    private const int IndexThreshold = 12;
 
     public JsScope? Parent { get; }
 
@@ -126,7 +128,7 @@ public class JsScope
         _values[_count] = value;
         _count++;
         if (_index != null) _index[name] = _count - 1;
-        else if (_count > SmallCapacity) BuildIndex();
+        else if (_count > IndexThreshold) BuildIndex();
     }
 
     private bool RemoveOwn(string name)
