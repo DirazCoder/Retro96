@@ -31,9 +31,10 @@ public enum JsExecutionTier
 }
 
 /// <summary>
-/// Engine-wide execution options. Defaults keep the historical
-/// tree-walking interpreter; the shell, tests and benchmarks can opt into
-/// the newer tiers programmatically or through environment variables:
+/// Engine-wide execution options. The engine default remains the reference
+/// interpreter (differential-test determinism); the shell, tests and
+/// benchmarks select tiers programmatically or through environment
+/// variables:
 ///
 ///   RETRO96_JS_TIER        interpreter | bytecode | jit
 ///   RETRO96_JIT_THRESHOLD  hot-function threshold (calls + loop back-edges);
@@ -43,6 +44,7 @@ public static class JsEngineOptions
 {
     private static JsExecutionTier? _tier;
     private static int? _jitThreshold;
+    private static bool _shellDefaultsApplied;
 
     /// <summary>The active execution tier. Defaults to the reference
     /// interpreter unless the environment selects another.</summary>
@@ -67,6 +69,29 @@ public static class JsEngineOptions
     /// <summary>When ExecutionTier is Bytecode/Jit this is false and the
     /// engine runs everything through the tree-walking reference.</summary>
     public static bool InterpreterOnly => ExecutionTier == JsExecutionTier.Interpreter;
+
+    /// <summary>
+    /// The browser shell's tier policy, applied once at startup: the
+    /// unboxed JIT everywhere, falling back to the bytecode VM only when
+    /// the runtime refuses dynamic code (AOT/reflection-free contexts),
+    /// and honouring an explicit RETRO96_JS_TIER override. The engine's
+    /// own default stays Interpreter so the differential test suites
+    /// (Es3Conformance, RetroTests, JsPageTests) keep their reference
+    /// baseline unless they opt in — only the shipped host opts into the
+    /// faster tiers by default.
+    /// </summary>
+    public static void ApplyShellDefaults()
+    {
+        if (_shellDefaultsApplied) return;
+        _shellDefaultsApplied = true;
+        if (!string.IsNullOrEmpty(Getenv("RETRO96_JS_TIER")))
+            return;   // explicit override wins, whatever it says
+        if (_tier.HasValue)
+            return;   // the host set a tier programmatically before startup
+        _tier = System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported
+            ? JsExecutionTier.Jit
+            : JsExecutionTier.Bytecode;
+    }
 
     private static JsExecutionTier ParseTier(string? value)
     {

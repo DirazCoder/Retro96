@@ -13,6 +13,14 @@ static class Program
         // the isolated plugin worker.
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
+        // The shipped browser runs the JIT tier everywhere (bytecode VM
+        // underneath, unboxed loop regions + inline caches on top), falling
+        // back to the bytecode VM only when the runtime refuses dynamic
+        // code, and honouring an explicit RETRO96_JS_TIER override. Applied
+        // before any host process (browser or plugin worker) can touch the
+        // engine so no page-facing subsystem starts on the reference tier.
+        Engine.Js.JsEngineOptions.ApplyShellDefaults();
+
         if (Retro96.Plugins.PluginSandboxWorker.IsInvocation(args))
         {
             Retro96.Plugins.PluginSandboxWorker.RunAsync(args).GetAwaiter().GetResult();
