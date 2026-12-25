@@ -125,6 +125,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     private SKPicture? _rootDisplayList;
+    private readonly Dictionary<LayoutBox, SKPicture> _scrollPictures = new();
     private RasterizedDisplayList? _rootRasterizedDisplayList;
     private SizeF _rootDisplayListSize;
     private readonly Dictionary<FrameView, SKPicture> _frameDisplayLists = new();
@@ -719,6 +720,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void DisposeDisplayLists()
     {
+        ClearScrollPictures();
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
@@ -754,8 +756,26 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return boxes;
     }
 
+    private void ClearScrollPictures()
+    {
+        foreach (var picture in _scrollPictures.Values)
+            picture.Dispose();
+        _scrollPictures.Clear();
+    }
+
+    // Only the box's offset changed: keep its recorded content and every
+    // tile it doesn't cover.
+    private void InvalidateForBoxScroll(LayoutBox box)
+    {
+        _rootDisplayList?.Dispose();
+        _rootDisplayList = null;
+        _rootRasterizedDisplayList?.Discard(new[] { box.BorderRect });
+        _displayListsDirty = true;
+    }
+
     private void InvalidateDisplayLists()
     {
+        ClearScrollPictures();
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
@@ -2521,19 +2541,24 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         var renderer = CreateRenderer();
         if (renderer == null) return null;
+        renderer.ScrollContentCache = _scrollPictures;
 
-        _rootDynamicEmbeds.Clear();
-        _rootDynamicEmbeds.AddRange(CollectDynamicEmbeddedContent(_rootBox));
-        _rootDynamicEmbedsCached = true;
-        _rootFixedBoxes.Clear();
-        _rootFixedBoxes.AddRange(Renderer.CollectTopLevelFixedBoxes(_rootBox));
-        _rootFixedBoxesCached = true;
-        _rootAnimatedSubtrees.Clear();
-        _rootAnimatedSubtrees.AddRange(CollectAnimatedSubtrees(_rootBox));
-        _rootAnimatedSubtreesCached = true;
-        _rootAnimatedImages.Clear();
-        _rootAnimatedImages.AddRange(CollectAnimatedImageBoxes(_rootBox, _document));
-        _rootAnimatedImagesCached = true;
+        // These lists don't depend on scroll offsets, so a box scroll keeps them.
+        if (!_rootDynamicEmbedsCached)
+        {
+            _rootDynamicEmbeds.Clear();
+            _rootDynamicEmbeds.AddRange(CollectDynamicEmbeddedContent(_rootBox));
+            _rootDynamicEmbedsCached = true;
+            _rootFixedBoxes.Clear();
+            _rootFixedBoxes.AddRange(Renderer.CollectTopLevelFixedBoxes(_rootBox));
+            _rootFixedBoxesCached = true;
+            _rootAnimatedSubtrees.Clear();
+            _rootAnimatedSubtrees.AddRange(CollectAnimatedSubtrees(_rootBox));
+            _rootAnimatedSubtreesCached = true;
+            _rootAnimatedImages.Clear();
+            _rootAnimatedImages.AddRange(CollectAnimatedImageBoxes(_rootBox, _document));
+            _rootAnimatedImagesCached = true;
+        }
 
         var logicalViewport = GetLayoutViewportSize();
         float width = Math.Max(1f, Math.Max(_rootBox.Width, logicalViewport.Width));
@@ -6246,7 +6271,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetX - amount, 0f, metrics.MaxScrollX);
                 if (Math.Abs(next - box.ScrollOffsetX) < 0.01f) continue;
                 box.ScrollOffsetX = next;
-                InvalidateDisplayLists();
+                if (ReferenceEquals(root, _rootBox)) InvalidateForBoxScroll(box);
+                else InvalidateDisplayLists();
                 return true;
             }
             if (!horizontal && metrics.HasVerticalScrollbar && metrics.MaxScrollY > 0f)
@@ -6254,10 +6280,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetY - amount, 0f, metrics.MaxScrollY);
                 if (Math.Abs(next - box.ScrollOffsetY) < 0.01f) continue;
                 box.ScrollOffsetY = next;
-                // Scrolling inside a box can't change the page's size.
-                bool extentDirty = _documentContentExtentDirty;
-                InvalidateDisplayLists();
-                _documentContentExtentDirty = extentDirty;
+                if (ReferenceEquals(root, _rootBox)) InvalidateForBoxScroll(box);
+                else InvalidateDisplayLists();
                 return true;
             }
         }
@@ -7806,6 +7830,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         if (view == null)
         {
+            ClearScrollPictures();
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
             _rootRasterizedDisplayList?.Discard(dirty);
@@ -14012,6 +14037,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Glyphs and outlines can paint slightly outside their box.
         before.Inflate(8f, 8f);
         after.Inflate(8f, 8f);
+        ClearScrollPictures();
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Discard(new[] { before, after });
