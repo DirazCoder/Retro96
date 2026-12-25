@@ -3406,6 +3406,13 @@ internal static class JsJit
                 _il.Emit(OpCodes.Br, reg.SpecLabels[targetPc]);
             }
 
+            // the debug hooks take a JsValue, and the call is verified even when
+            // logging is off, so a raw double here invalidates the whole method
+            void LoadBoxed(LocalBuilder number)
+            {
+                _il.Emit(OpCodes.Ldloc, number); Call(MiFromDouble);
+            }
+
             void EmitDebugVar(string name, Action loadValue, MethodInfo mi)
             {
                 var skip = _il.DefineLabel();
@@ -3571,7 +3578,7 @@ internal static class JsJit
                         int idx = plan.SiteIndex(site);
                         _il.Emit(OpCodes.Ldloc, own[idx]);
                         _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
-                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, _specD[sp]), MiDebugVariableRead);
+                        EmitDebugVar(site.Name, () => LoadBoxed(_specD[sp]), MiDebugVariableRead);
                         kinds = Push(KNum); sp++;
                         break;
                     }
@@ -3593,7 +3600,7 @@ internal static class JsJit
                         if (kinds[sp - 1] != KNum) { DeoptTo(opPc); break; }
                         _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
                         _il.Emit(OpCodes.Stloc, own[idx]);
-                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 1]), MiDebugVariableWrite);
+                        EmitDebugVar(site.Name, () => LoadBoxed(_specD[sp - 1]), MiDebugVariableWrite);
                         // pop+push the same value: the slot stays live
                         break;
                     }
@@ -3604,7 +3611,7 @@ internal static class JsJit
                         if (kinds[sp - 1] != KNum) { DeoptTo(opPc); break; }
                         _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
                         _il.Emit(OpCodes.Stloc, own[idx]);
-                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 1]), MiDebugVariableWrite);
+                        EmitDebugVar(site.Name, () => LoadBoxed(_specD[sp - 1]), MiDebugVariableWrite);
                         SpAdd(-1); sp--;
                         break;
                     }
@@ -3631,7 +3638,7 @@ internal static class JsJit
                             _il.Emit(OpCodes.Sub);
                         }
                         _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
-                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, own[idx]), MiDebugVariableWrite);
+                        EmitDebugVar(site.Name, () => LoadBoxed(own[idx]), MiDebugVariableWrite);
                         kinds = Push(KNum); sp++;
                         break;
                     }
