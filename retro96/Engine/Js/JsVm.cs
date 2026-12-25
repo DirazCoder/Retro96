@@ -288,6 +288,7 @@ internal sealed class JsVm
     /// fires through the same countdown checkpoints. Mirrors RunLoop.</summary>
     private void RunJitLoop(Frame f, JsJitEntry entry)
     {
+        System.Threading.Interlocked.Increment(ref JsJit.StatCompiledRuns);
         while (true)
         {
             try
@@ -1040,6 +1041,7 @@ internal sealed class JsVm
                         var entry = f.Code.JitEntry ?? BumpHot(f.Code);
                         if (entry != null)
                         {
+                            System.Threading.Interlocked.Increment(ref JsJit.StatOsr);
                             _jitTransfer = entry;
                             f.Pc = newPc;
                             return;
