@@ -208,7 +208,7 @@ public class LayoutBox
             if (style == null || style.Overflow == OverflowValue.Visible)
                 continue;
 
-            float clipRight = ancestor.PaddingRect.Right + ancestor.ScrollOffsetX;
+            float clipRight = ancestor.PaddingRect.Right;
             if (style.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
             {
                 var metrics = ancestor.GetOverflowScrollMetrics();
