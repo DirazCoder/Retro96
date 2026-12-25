@@ -106,7 +106,7 @@ public class JsScope
 
     /// <summary>Own-binding write — virtual so object scopes (with) can
     /// route assignment to their object instead of a local slot.</summary>
-    protected virtual void Put(string name, JsValue value) => PutLocal(name, value);
+    internal protected virtual void Put(string name, JsValue value) => PutLocal(name, value);
 
     /// <summary>Internal raw write used by eval hoisting (§10.2.2): no
     /// DontDelete bookkeeping, later declarations overwrite.</summary>
@@ -396,7 +396,7 @@ public sealed class JsWithScope : JsScope
         return false;
     }
 
-    protected override void Put(string name, JsValue value)
+    internal protected override void Put(string name, JsValue value)
     {
         // Assignment through the with scope lands on the object (§10.2.3)
         Object.Set(name, value);

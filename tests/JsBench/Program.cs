@@ -37,6 +37,59 @@ public static class Program
 {
     public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--exec" && args.Length > 1)
+        {
+            // harness chain: root shell.js + per-dir shell.js (jstests -f order)
+            string root = FindRepoRoot();
+            string rel = Path.GetRelativePath(Path.Combine(root, "tests/es3-conformance"), Path.GetFullPath(args[1])).Replace('\\', '/');
+            var chain = new List<string> { Path.Combine(root, "tests/es3-conformance/shell.js") };
+            string[] parts = rel.Split('/');
+            for (int i = 0; i < parts.Length - 1; i++)
+            {
+                string dirShell = Path.Combine(root, "tests/es3-conformance", string.Join('/', parts[..(i + 1)]), "shell.js");
+                if (File.Exists(dirShell)) chain.Add(dirShell);
+            }
+            chain.Add(args[1]);
+
+            var scope = new Retro96.Engine.Js.JsScope();
+            Retro96.Engine.Js.JsRuntime.PopulateGlobalScope(scope);
+            var interp = new Retro96.Engine.Js.JsInterpreter(scope, null, _ => { }, _ => { },
+                timeLimitMs: 30_000);
+            interp.PropagateTopLevelExceptions = true;
+            interp.RegisterRuntimeBuiltins();
+            var output = new System.Text.StringBuilder();
+            scope.Define("print", Retro96.Engine.Js.JsValue.FromFunction(
+                new Retro96.Engine.Js.JsFunction((self, a) =>
+                {
+                    string text = string.Join(" ", a.Select(x => x.ToJsString()));
+                    output.AppendLine(text);
+                    return Retro96.Engine.Js.JsValue.Undefined;
+                }, scope, "print")));
+            try
+            {
+                foreach (string file in chain)
+                    interp.ExecuteString(File.ReadAllText(file));
+                Console.WriteLine("OUTPUT:");
+                Console.WriteLine(output.ToString());
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("EXCEPTION: " + ex);
+                Console.WriteLine("OUTPUT:");
+                Console.WriteLine(output.ToString());
+            }
+            return 0;
+        }
+
+        if (args.Length > 0 && args[0] == "--disasm" && args.Length > 1)
+        {
+            var program = Retro96.Engine.Js.JsParser.Parse(File.ReadAllText(args[1]));
+            var code = Retro96.Engine.Js.JsCompiler.CompileProgram(program, false);
+            Console.WriteLine(Retro96.Engine.Js.JsBytecode.Disassemble(code));
+            DisasmFunctions(code, 0);
+            return 0;
+        }
+
         string? filter = null;
         string? jsonPath = null;
         int runs = 5, warmup = 1;
@@ -188,6 +241,50 @@ public static class Program
             return instance;
         },
     };
+
+    private static string FindRepoRoot()
+    {
+        for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
+            if (Directory.Exists(Path.Combine(d.FullName, "tests", "es3-conformance", "ecma")))
+                return d.FullName;
+        throw new DirectoryNotFoundException("repo root");
+    }
+
+    private static void DisasmFunctions(Retro96.Engine.Js.JsFunctionCode code, int depth)
+    {
+        string pad = new(' ', depth * 2);
+        foreach (var c in code.Constants)
+        {
+            if (c is Retro96.Engine.Js.JsFunctionInfo info)
+            {
+                try
+                {
+                    var fn = Retro96.Engine.Js.JsCompiler.CompileFunction(info.Body);
+                    Console.WriteLine($"{pad}── nested {fn.DebugName} ──");
+                    Console.WriteLine(Retro96.Engine.Js.JsBytecode.Disassemble(fn));
+                    DisasmFunctions(fn, depth + 1);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"{pad}── nested COMPILE ERROR: {ex.Message} ──");
+                }
+            }
+            else if (c is Retro96.Engine.Js.JsCompiler.FuncDeclInfo decl)
+            {
+                try
+                {
+                    var fn = Retro96.Engine.Js.JsCompiler.CompileFunction(decl.Body);
+                    Console.WriteLine($"{pad}── nested {fn.DebugName} ──");
+                    Console.WriteLine(Retro96.Engine.Js.JsBytecode.Disassemble(fn));
+                    DisasmFunctions(fn, depth + 1);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"{pad}── nested COMPILE ERROR: {ex.Message} ──");
+                }
+            }
+        }
+    }
 
     private static string IntToJs(int n) => n.ToString(System.Globalization.CultureInfo.InvariantCulture);
 

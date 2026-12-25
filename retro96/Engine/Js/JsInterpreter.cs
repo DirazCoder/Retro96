@@ -86,9 +86,14 @@ public class JsInterpreter
     public event Action<ConsoleEntry>? ConsoleMessage;
     public event Action? ScriptExecutionCompleted;
     public bool IsExecuting => _isExecuting;
+
+    /// <summary>The bytecode VM (Phase 2). Every entry point falls back to
+    /// tree-walking when the tier switch selects the interpreter or the
+    /// compiler defers a unit.</summary>
+    private readonly JsVm _vm;
     private readonly JsScope _globalScope;
     private JsScope _currentScope;
-    private readonly Action<string> _onNavigate;
+    internal readonly Action<string> _onNavigate;
     private readonly Action<string> _setStatus;
 
     private readonly int _timeLimitMs;
@@ -96,7 +101,7 @@ public class JsInterpreter
     private long _allocatedBytes;
     private readonly Stopwatch _stopwatch = new();
 
-    private int _callDepth;
+    internal int _callDepth;
     private readonly int _maxCallDepth;
     private int _timeoutPauseDepth;
     private bool _timeoutWasRunningBeforePause;
@@ -112,7 +117,7 @@ public class JsInterpreter
     // call's budget, so its next CheckTimeout() sees an effectively random
     // elapsed time depending on whether a timer happened to fire while the
     // dialog was open — this is the "random" script-timeout bug.
-    private bool _isExecuting;
+    internal bool _isExecuting;
 
     private void CompleteExecution(bool isOutermost)
     {
@@ -289,6 +294,7 @@ public class JsInterpreter
 
         // Object stringification (array join, date toString) for "" + obj
         JsObject.Stringifier = StringifyObject;
+        _vm = new JsVm(this);
         InstallPrimitiveConversion();
     }
 
@@ -304,6 +310,30 @@ public class JsInterpreter
     /// Keeps the interpreter free of any WinForms/DomBindings dependency.
     /// </summary>
     internal Func<DomElement, JsObject>? ElementWrapperHook { get; set; }
+
+    /// <summary>Active scope while a script runs (tree-walker loop state;
+    /// the VM keeps it in sync for native callbacks such as eval).</summary>
+    internal JsScope CurrentScope
+    {
+        get => _currentScope;
+        set => _currentScope = value;
+    }
+
+    /// <summary>VM access to interpreter state (kept narrow on purpose).</summary>
+    internal JsFunction? GlobalEvalFunction => _globalEvalFunction;
+    internal int CallDepth { get => _callDepth; set => _callDepth = value; }
+    internal int EvalDepth => _evalDepth;
+    internal static string TypeofValue(JsValue value) => Typeof(value);
+    internal static HashSet<FunctionDeclaration> NestedDeclarations => _nestedFnDeclarations;
+    internal static System.Runtime.CompilerServices.ConditionalWeakTable<JsObject, ArgumentsBinding> ArgumentsBindingsByObj => _argumentsBindingsByObj;
+    internal void Navigate(string url) => _onNavigate(url);
+    internal void SetFlowValue(JsValue value) => _flowValue = value;
+    internal void RestoreFlow(Flow kind, string? label, JsValue value)
+    {
+        _flow = kind;
+        _flowLabel = label;
+        _flowValue = value;
+    }
 
     /// <summary>
     /// Shell-runner opt-in (conformance harness): when true, uncaught
@@ -330,7 +360,7 @@ public class JsInterpreter
         return $"Class={obj.Class}@{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj)}";
     }
 
-    private static string DescribeJsValue(JsValue value)
+    internal static string DescribeJsValue(JsValue value)
     {
         if (value.Type == JsType.String)
             return $"string:'{value.ToJsString()}'";
@@ -395,13 +425,26 @@ public class JsInterpreter
         }
         try
         {
-            Hoist(program.Body, _currentScope);
-
             JsValue result = JsValue.Undefined;
-            foreach (var stmt in program.Body)
+
+            // Bytecode/JIT tiers: compile once per ProgramNode and run on
+            // the VM. The VM leaves _flow set for pending top-level flow
+            // exactly like the statement loop below, so the shared tail
+            // (propagation, TakeReturnValue) is identical.
+            if (!JsEngineOptions.InterpreterOnly &&
+                _vm.TryRunProgram(program, _currentScope, ref result))
             {
-                result = ExecuteStatement(stmt);
-                if (_flow != Flow.None) break;
+                if (_flow == Flow.None) return result;
+            }
+            else
+            {
+                Hoist(program.Body, _currentScope);
+
+                foreach (var stmt in program.Body)
+                {
+                    result = ExecuteStatement(stmt);
+                    if (_flow != Flow.None) break;
+                }
             }
             if (_flow == Flow.None) return result;
 
@@ -492,16 +535,16 @@ public class JsInterpreter
 
     /// <summary>Depth of DIRECT eval — §10.2.2: bindings created by eval
     /// code carry no DontDelete (delete of an eval'd var is true).</summary>
-    private int _evalDepth;
+    internal int _evalDepth;
 
     /// <summary>Function declarations NESTED inside blocks/if/loops — the
     /// era "function statement" semantics rebind them when their block
     /// executes (if (1) function f(){...} — fe-001), while DIRECT body
     /// declarations bind once at instantiation (§10.1.3) and their later
     /// statement execution must not clobber prototype mutations.</summary>
-    private static readonly HashSet<FunctionDeclaration> _nestedFnDeclarations = new();
+    internal static readonly HashSet<FunctionDeclaration> _nestedFnDeclarations = new();
 
-    private static void MarkNestedDeclaration(Stmt stmt)
+    internal static void MarkNestedDeclaration(Stmt stmt)
     {
         switch (stmt)
         {
@@ -514,7 +557,7 @@ public class JsInterpreter
     /// <summary>§10.1.8 mapped-arguments bookkeeping — argument index ↔
     /// parameter name, keyed by the arguments object and by the function
     /// scope so both write directions find the pairing cheaply.</summary>
-    private sealed class ArgumentsBinding
+    internal sealed class ArgumentsBinding
     {
         public JsScope Scope = null!;
         public JsObject ArgsObj = null!;
@@ -522,12 +565,12 @@ public class JsInterpreter
         public readonly Dictionary<string, string> ParamToIndex = new(StringComparer.Ordinal);
     }
 
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<JsObject, ArgumentsBinding> _argumentsBindingsByObj = new();
-    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<JsScope, ArgumentsBinding> _argumentsBindingsByScope = new();
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<JsObject, ArgumentsBinding> _argumentsBindingsByObj = new();
+    internal static readonly System.Runtime.CompilerServices.ConditionalWeakTable<JsScope, ArgumentsBinding> _argumentsBindingsByScope = new();
 
     /// <summary>Propagate a parameter write to the mapped arguments slot
     /// (§10.1.8: arguments[i] and the parameter share their value).</summary>
-    private static void SyncArgumentsFromParam(JsScope from, string name, JsValue value)
+    internal static void SyncArgumentsFromParam(JsScope from, string name, JsValue value)
     {
         for (var scope = from; scope != null; scope = scope.Parent)
         {
@@ -928,8 +971,14 @@ public class JsInterpreter
             }
             try
             {
-                Hoist(program.Body, scope);
                 JsValue last = JsValue.Undefined;
+                if (!JsEngineOptions.InterpreterOnly &&
+                    _vm.TryRunProgram(program, scope, ref last, allowTopLevelReturn: true))
+                {
+                    return _flow == Flow.None ? last : TakeReturnValue();
+                }
+
+                Hoist(program.Body, scope);
                 foreach (var stmt in program.Body)
                 {
                     last = ExecuteStatement(stmt);
@@ -1039,7 +1088,7 @@ public class JsInterpreter
     /// (regress-334807: `Object = Array` must not give arguments a join).</summary>
     private JsObject? _realmObjectPrototype;
 
-    private JsObject? GetRealmObjectPrototype()
+    internal JsObject? GetRealmObjectPrototype()
     {
         if (_realmObjectPrototype != null) return _realmObjectPrototype;
         var objectCtor = _globalScope.Get("Object");
@@ -1286,15 +1335,15 @@ public class JsInterpreter
     // Statements
     // ─────────────────────────────────────────────────────────────────────
 
-    private enum Flow { None, Break, Continue, Return }
+    internal enum Flow { None, Break, Continue, Return }
 
     // A pending break, continue or return. Every statement sequence stops while
     // one is set; exceptions are too slow for something this routine.
-    private Flow _flow;
-    private string? _flowLabel;
-    private JsValue _flowValue = JsValue.Undefined;
+    internal Flow _flow;
+    internal string? _flowLabel;
+    internal JsValue _flowValue = JsValue.Undefined;
 
-    private JsValue SetFlow(Flow flow, string? label = null)
+    internal JsValue SetFlow(Flow flow, string? label = null)
     {
         _flow = flow;
         _flowLabel = label;
@@ -1303,7 +1352,7 @@ public class JsInterpreter
 
     /// <summary>Clears any pending flow at a function or program boundary and
     /// returns the value a return statement left, or undefined.</summary>
-    private JsValue TakeReturnValue()
+    internal JsValue TakeReturnValue()
     {
         var value = _flow == Flow.Return ? _flowValue : JsValue.Undefined;
         _flow = Flow.None;
@@ -1757,7 +1806,7 @@ public class JsInterpreter
     /// primitives: a fresh wrapper object with the right [[Class]] and
     /// prototype so inherited members resolve (§12.10 step 3, §12.6.4).
     /// String wrappers carry the read-only length (§15.5.5.1).</summary>
-    private JsObject BoxPrimitive(JsValue v)
+    internal JsObject BoxPrimitive(JsValue v)
     {
         switch (v.Type)
         {
@@ -1830,13 +1879,13 @@ public class JsInterpreter
     private static bool IsDebugVariable(string name) =>
         name is "btn2" or "btn3" or "d" or "element";
 
-    private void DebugVariableRead(string name, JsValue value)
+    internal void DebugVariableRead(string name, JsValue value)
     {
         if (Retro96.DebugLog.JsEnabled && IsDebugVariable(name))
             Retro96.DebugLog.JsWrite($"VAR_GET name='{name}' -> {DescribeJsValue(value)}");
     }
 
-    private void DebugVariableWrite(string name, JsValue value)
+    internal void DebugVariableWrite(string name, JsValue value)
     {
         if (Retro96.DebugLog.JsEnabled && IsDebugVariable(name))
             Retro96.DebugLog.JsWrite($"VAR_SET name='{name}' value={DescribeJsValue(value)}");
@@ -1946,7 +1995,7 @@ public class JsInterpreter
         throw new JsInterpreterException("Invalid left side in assignment");
     }
 
-    private JsValue ApplyCompound(JsValue left, JsValue right, string op) => op switch
+    internal JsValue ApplyCompound(JsValue left, JsValue right, string op) => op switch
     {
         "+=" => Add(left, right),
         "-=" => JsValue.From(left.ToNumber() - right.ToNumber()),
@@ -2440,57 +2489,18 @@ public class JsInterpreter
 
         try
         {
-            var funcScope = func.ClosureScope.NewChild();
-            // §10.1.8: the arguments object has [[Class]] "Arguments" and
-            // the standard Object.prototype (with(this) coercion used to
-            // hit a prototype-less object and die on ToString)
-            var argsObj = new JsObject { Class = "Arguments", Prototype = GetRealmObjectPrototype() };
-            for (int i = 0; i < args.Length; i++)
-                argsObj.Set(i.ToString(), args[i]);
-            argsObj.Set("length", JsValue.From(args.Length));
-            argsObj.Set("callee", JsValue.FromFunction(func));
-            argsObj.Attrs ??= new System.Collections.Generic.Dictionary<string, JsObject.PropAttr>();
-            argsObj.Attrs["length"] = JsObject.PropAttr.DontEnum;
-            argsObj.Attrs["callee"] = JsObject.PropAttr.DontEnum;
-            // §10.1.8 mapped arguments: arguments[i] SHARES the value of
-            // parameter Params[i] (the LAST occurrence when names repeat —
-            // f7(x,x,x,x){ x = 999 } makes arguments[3] === 999)
-            var binding = new ArgumentsBinding { Scope = funcScope, ArgsObj = argsObj };
-            bool anyMapping = false;
-            for (int i = 0; i < func.Params.Count && i < args.Length; i++)
-            {
-                // last occurrence of a repeated name owns the mapping
-                int last = i;
-                for (int j = func.Params.Count - 1; j > i; j--)
-                    if (func.Params[j] == func.Params[i]) { last = j; break; }
-                if (last != i) continue;
-                binding.IndexToParam[i.ToString()] = func.Params[i];
-                binding.ParamToIndex[func.Params[i]] = i.ToString();
-                anyMapping = true;
-            }
-            if (anyMapping)
-            {
-                funcScope.HasArgumentsBinding = true;
-                _argumentsBindingsByObj.Add(argsObj, binding);
-                _argumentsBindingsByScope.Add(funcScope, binding);
-            }
-            funcScope.Define("arguments", JsValue.FromObject(argsObj));
-            for (int i = 0; i < func.Params.Count; i++)
-                funcScope.Define(func.Params[i],
-                    i < args.Length ? args[i] : JsValue.Undefined);
-            // §10.2.3: a bare call (or an explicit null/undefined thisArg via
-            // call/apply) receives the global object as `this`
-            funcScope.Define("this", thisValue.Type is (JsType.Undefined or JsType.Null)
-                ? GlobalThis() : thisValue);
+            var funcScope = CreateFunctionScope(func, thisValue, args);
 
             var body = func.Body ?? throw new JsInterpreterException("Function body is missing");
-            // §13 (named function expression): the function's OWN name is
-            // bound inside its scope to the function object — `var x =
-            // function g(){ return g; }` — for declarations the same binding
-            // resolves identically through the closure, so bind always
-            if (body.Id != null)
-                funcScope.Define(body.Id.Name, JsValue.FromFunction(func));
-            ApplyHoistPlan(GetHoistPlan(body), funcScope);
+
+            // Bytecode/JIT tiers: the script body runs on the VM (it
+            // swaps _currentScope itself); anything the compiler defers
+            // falls back to the tree-walker below.
+            if (!JsEngineOptions.InterpreterOnly &&
+                _vm.TryRunFunctionBody(func, body, funcScope, out var vmResult))
+            {
+                return vmResult;
+            }
 
             var old = _currentScope;
             _currentScope = funcScope;
@@ -2514,6 +2524,69 @@ public class JsInterpreter
         }
     }
 
+    /// <summary>
+    /// The per-call environment construction shared by both engines:
+    /// closure child scope, the Arguments object (§10.1.8) with mapped
+    /// parameter bindings, parameter defines, the §10.2.3 `this`
+    /// conversion, the named-function-expression self binding and the
+    /// hoist plan. Extracted from CallFunction so the bytecode VM builds
+    /// byte-for-byte the same scope the tree-walker does.
+    /// </summary>
+    internal JsScope CreateFunctionScope(JsFunction func, JsValue thisValue, JsValue[] args)
+    {
+        var funcScope = func.ClosureScope.NewChild();
+        // §10.1.8: the arguments object has [[Class]] "Arguments" and
+        // the standard Object.prototype (with(this) coercion used to
+        // hit a prototype-less object and die on ToString)
+        var argsObj = new JsObject { Class = "Arguments", Prototype = GetRealmObjectPrototype() };
+        for (int i = 0; i < args.Length; i++)
+            argsObj.Set(i.ToString(), args[i]);
+        argsObj.Set("length", JsValue.From(args.Length));
+        argsObj.Set("callee", JsValue.FromFunction(func));
+        argsObj.Attrs ??= new System.Collections.Generic.Dictionary<string, JsObject.PropAttr>();
+        argsObj.Attrs["length"] = JsObject.PropAttr.DontEnum;
+        argsObj.Attrs["callee"] = JsObject.PropAttr.DontEnum;
+        // §10.1.8 mapped arguments: arguments[i] SHARES the value of
+        // parameter Params[i] (the LAST occurrence when names repeat —
+        // f7(x,x,x,x){ x = 999 } makes arguments[3] === 999)
+        var binding = new ArgumentsBinding { Scope = funcScope, ArgsObj = argsObj };
+        bool anyMapping = false;
+        for (int i = 0; i < func.Params.Count && i < args.Length; i++)
+        {
+            // last occurrence of a repeated name owns the mapping
+            int last = i;
+            for (int j = func.Params.Count - 1; j > i; j--)
+                if (func.Params[j] == func.Params[i]) { last = j; break; }
+            if (last != i) continue;
+            binding.IndexToParam[i.ToString()] = func.Params[i];
+            binding.ParamToIndex[func.Params[i]] = i.ToString();
+            anyMapping = true;
+        }
+        if (anyMapping)
+        {
+            funcScope.HasArgumentsBinding = true;
+            _argumentsBindingsByObj.Add(argsObj, binding);
+            _argumentsBindingsByScope.Add(funcScope, binding);
+        }
+        funcScope.Define("arguments", JsValue.FromObject(argsObj));
+        for (int i = 0; i < func.Params.Count; i++)
+            funcScope.Define(func.Params[i],
+                i < args.Length ? args[i] : JsValue.Undefined);
+        // §10.2.3: a bare call (or an explicit null/undefined thisArg via
+        // call/apply) receives the global object as `this`
+        funcScope.Define("this", thisValue.Type is (JsType.Undefined or JsType.Null)
+            ? GlobalThis() : thisValue);
+
+        // §13 (named function expression): the function's OWN name is
+        // bound inside its scope to the function object — `var x =
+        // function g(){ return g; }` — for declarations the same binding
+        // resolves identically through the closure, so bind always
+        if (func.Body?.Id != null)
+            funcScope.Define(func.Body.Id.Name, JsValue.FromFunction(func));
+        ApplyHoistPlan(GetHoistPlan(func.Body!), funcScope);
+        return funcScope;
+    }
+
     // ─────────────────────────────────────────────────────────────────────
     // Property access (strings/numbers/booleans get their prototypes)
     // ─────────────────────────────────────────────────────────────────────
@@ -2535,7 +2608,7 @@ public class JsInterpreter
         return ((Identifier)member.Property).Name;
     }
 
-    private static JsValue GetProperty(JsValue target, string name)
+    internal static JsValue GetProperty(JsValue target, string name)
     {
         if (Retro96.DebugLog.JsEnabled &&
             (name.Equals("setAttribute", StringComparison.OrdinalIgnoreCase) ||
@@ -2586,7 +2659,7 @@ public class JsInterpreter
         }
     }
 
-    private static void SetProperty(JsValue target, string name, JsValue value)
+    internal static void SetProperty(JsValue target, string name, JsValue value)
     {
         if (Retro96.DebugLog.JsEnabled &&
             (name.Equals("setAttribute", StringComparison.OrdinalIgnoreCase) ||
@@ -2615,7 +2688,7 @@ public class JsInterpreter
     // Operators / conversions
     // ─────────────────────────────────────────────────────────────────────
 
-    private JsValue GlobalThis()
+    internal JsValue GlobalThis()
     {
         var w = _globalScope.Get("window");
         if (w.Type == JsType.Object) return w;
@@ -2638,7 +2711,7 @@ public class JsInterpreter
     /// receiver's own valueOf/toString methods in the spec order, unlike the
     /// engine-level JsValue.ToPrimitive shortcut (which exists for paths
     /// outside the interpreter).</summary>
-    private JsValue ToPrimitiveV(JsValue v, bool preferString)
+    internal JsValue ToPrimitiveV(JsValue v, bool preferString)
     {
         if (v.Type is not (JsType.Object or JsType.Function)) return v;
         var obj = v.GetObjectOrFunction();
@@ -2657,7 +2730,7 @@ public class JsInterpreter
         throw new JsTypeErrorException("Cannot convert object to primitive value");
     }
 
-    private JsValue Add(JsValue left, JsValue right)
+    internal JsValue Add(JsValue left, JsValue right)
     {
         // §11.6.1: ToPrimitive with no hint — a Date prefers its string form
         // (so date + 0 is string concatenation, the era suite's pinned
@@ -2686,7 +2759,7 @@ public class JsInterpreter
     }
 
     /// <summary>JS ToInt32: NaN/Inf → 0, wraps modulo 2^32 into signed range.</summary>
-    private static int ToInt32(JsValue v)
+    internal static int ToInt32(JsValue v)
     {
         double d = v.ToNumber();
         if (double.IsNaN(d) || double.IsInfinity(d)) return 0;
@@ -2704,9 +2777,9 @@ public class JsInterpreter
     /// conversions still run in SOURCE order (left operand first) — the
     /// order real engines implement and ES5 later made explicit.
     /// </summary>
-    private enum Cmp3 { True, False, Undefined }
+    internal enum Cmp3 { True, False, Undefined }
 
-    private Cmp3 RelationalCmp(JsValue left, JsValue right, bool swap)
+    internal Cmp3 RelationalCmp(JsValue left, JsValue right, bool swap)
     {
         // §11.8.5: ToPrimitive with hint Number, left-then-right in source
         // order (valueOf first — a Date compares numerically here, unlike +)
@@ -2723,7 +2796,7 @@ public class JsInterpreter
         return an < bn ? Cmp3.True : Cmp3.False;
     }
 
-    private static string Typeof(JsValue value) => value.Type switch
+    internal static string Typeof(JsValue value) => value.Type switch
     {
         JsType.Undefined => "undefined",
         JsType.Null => "object",       // the famous quirk
@@ -2809,7 +2882,7 @@ public class JsInterpreter
     // Hoisting
     // ─────────────────────────────────────────────────────────────────────
 
-    private void Hoist(IReadOnlyList<Stmt> stmts, JsScope targetScope)
+    internal void Hoist(IReadOnlyList<Stmt> stmts, JsScope targetScope)
     {
         foreach (var stmt in stmts)
             HoistOne(stmt, targetScope);
@@ -2821,14 +2894,14 @@ public class JsInterpreter
     // hundreds of nested calls per assertion). The walk's result depends
     // only on the AST, so the plan is computed once per FunctionExpr node
     // and replayed per call; closure creation still happens per call.
-    private sealed class HoistPlan
+    internal sealed class HoistPlan
     {
         public readonly List<object> Items = new();   // FunctionDeclaration or var-name string
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FunctionExpr, HoistPlan> HoistPlans = new();
 
-    private static HoistPlan GetHoistPlan(FunctionExpr fn)
+    internal static HoistPlan GetHoistPlan(FunctionExpr fn)
     {
         if (!HoistPlans.TryGetValue(fn, out var plan))
         {
@@ -2880,7 +2953,7 @@ public class JsInterpreter
         }
     }
 
-    private void ApplyHoistPlan(HoistPlan plan, JsScope targetScope)
+    internal void ApplyHoistPlan(HoistPlan plan, JsScope targetScope)
     {
         foreach (var item in plan.Items)
         {
@@ -2906,7 +2979,7 @@ public class JsInterpreter
         }
     }
 
-    private void HoistOne(Stmt stmt, JsScope targetScope)
+    internal void HoistOne(Stmt stmt, JsScope targetScope)
     {
         switch (stmt)
         {
@@ -2981,11 +3054,11 @@ public class JsInterpreter
 
     /// <summary>The global eval — needed to detect INDIRECT eval calls
     /// (this.eval(s), [eval][0](s)) which run in the global scope (§15.1.2.1).</summary>
-    private JsFunction? _globalEvalFunction;
+    internal JsFunction? _globalEvalFunction;
 
     private readonly Dictionary<string, JsObject?> _realmErrorPrototypes = new(StringComparer.Ordinal);
 
-    private JsObject? GetRealmErrorPrototype(string name)
+    internal JsObject? GetRealmErrorPrototype(string name)
     {
         if (_realmErrorPrototypes.TryGetValue(name, out var cached)) return cached;
         var ctor = _globalScope.Get(name);
@@ -3005,7 +3078,7 @@ public class JsInterpreter
         return result;
     }
 
-    private void CheckTimeout()
+    internal void CheckTimeout()
     {
         // Sampled: the stopwatch read dominated hot expression loops, and
         // sub-millisecond timeout precision serves no purpose on a 5-10s
@@ -3016,7 +3089,7 @@ public class JsInterpreter
             throw new JsTimeoutException();
     }
 
-    private void TrackAlloc(long bytes)
+    internal void TrackAlloc(long bytes)
     {
         _allocatedBytes += bytes;
         if (_allocatedBytes > _heapLimitBytes)
