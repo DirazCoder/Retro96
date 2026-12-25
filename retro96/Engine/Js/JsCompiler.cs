@@ -1077,8 +1077,127 @@ internal static class JsCompiler
 
         // ── expressions ────────────────────────────────────────────────
 
+        // ── compile-time constant folding ────────────────────────────
+        // Only folds shapes whose VM execution is pure and identical:
+        // number/number arithmetic+bitwise+shifts+comparisons, string
+        // concatenation of two string literals, typeof of literals and
+        // unary minus/plus/bitwise-not/logical-not of number literals.
+
+        private static bool TryFoldNumber(Expr e, out double v)
+        {
+            switch (e)
+            {
+                case NumberLiteral n: v = n.Value; return true;
+                case UnaryExpr u when u.Argument is NumberLiteral n2 && u.Operator == "-": v = -n2.Value; return true;
+                case UnaryExpr u2 when u2.Argument is NumberLiteral n3 && u2.Operator == "+": v = n3.Value; return true;
+                default: v = 0; return false;
+            }
+        }
+
+        private static bool TryFoldString(Expr e, out string s)
+        {
+            if (e is StringLiteral lit) { s = lit.Value; return true; }
+            s = ""; return false;
+        }
+
+        /// <summary>Fold a binary operation on two number literals using
+        /// the same arithmetic the VM applies (double math for + - * / %,
+        /// ToInt32 semantics for bitwise/shifts).</summary>
+        private static bool TryFoldBinaryNumber(JsBinOp op, double l, double r, out double result)
+        {
+            switch (op)
+            {
+                case JsBinOp.Add: result = l + r; return true;
+                case JsBinOp.Sub: result = l - r; return true;
+                case JsBinOp.Mul: result = l * r; return true;
+                case JsBinOp.Div: result = l / r; return true;
+                case JsBinOp.Mod: result = l % r; return true;
+                case JsBinOp.BitAnd: result = ToInt32(l) & ToInt32(r); return true;
+                case JsBinOp.BitOr: result = ToInt32(l) | ToInt32(r); return true;
+                case JsBinOp.BitXor: result = ToInt32(l) ^ ToInt32(r); return true;
+                case JsBinOp.Shl: result = ToInt32(l) << (ToInt32(r) & 31); return true;
+                case JsBinOp.Shr: result = ToInt32(l) >> (ToInt32(r) & 31); return true;
+                case JsBinOp.UShr: result = (uint)ToInt32(l) >> (ToInt32(r) & 31); return true;
+                default: result = 0; return false;
+            }
+        }
+
+        private static int ToInt32(double d)
+        {
+            if (double.IsNaN(d) || double.IsInfinity(d)) return 0;
+            d = System.Math.Truncate(d);
+            double m = d % 4294967296.0;
+            if (m < 0) m += 4294967296.0;
+            if (m >= 2147483648.0) return (int)(m - 4294967296.0);
+            return (int)m;
+        }
+
+        /// <summary>Returns the folded constant, or null when the
+        /// expression is not foldable.</summary>
+        private static JsValue? TryFold(Expr expr)
+        {
+            switch (expr)
+            {
+                case NumberLiteral n:
+                    return JsValue.From(n.Value);
+                case StringLiteral s:
+                    return JsValue.From(s.Value);
+                case BoolLiteral b:
+                    return b.Value ? JsValue.True : JsValue.False;
+
+                case UnaryExpr u when u.Operator == "typeof":
+                    if (u.Argument is NumberLiteral) return JsValue.From("number");
+                    if (u.Argument is StringLiteral) return JsValue.From("string");
+                    if (u.Argument is BoolLiteral) return JsValue.From("boolean");
+                    if (u.Argument is NullLiteral) return JsValue.From("object");
+                    return null;
+                case UnaryExpr u2 when u2.Operator == "!" && u2.Argument is BoolLiteral b2:
+                    return b2.Value ? JsValue.False : JsValue.True;
+
+                case BinaryExpr bin:
+                {
+                    var op = BinOpOf(bin.Operator);
+                    if (TryFoldNumber(bin.Left, out double l) && TryFoldNumber(bin.Right, out double r))
+                    {
+                        if (TryFoldBinaryNumber(op, l, r, out double result))
+                            return JsValue.From(result);
+                        // comparisons on two numbers
+                        return op switch
+                        {
+                            JsBinOp.Lt => JsValue.From(l < r),
+                            JsBinOp.Gt => JsValue.From(l > r),
+                            JsBinOp.Le => JsValue.From(l <= r),
+                            JsBinOp.Ge => JsValue.From(l >= r),
+                            JsBinOp.Seq => JsValue.From(l == r),
+                            JsBinOp.Sne => JsValue.From(l != r),
+                            _ => null,
+                        };
+                    }
+                    if (op == JsBinOp.Add &&
+                        TryFoldString(bin.Left, out string sl) && TryFoldString(bin.Right, out string sr))
+                        return JsValue.From(sl + sr);
+                    return null;
+                }
+
+                default:
+                    return null;
+            }
+        }
+
         private void CompileExpr(Expr expr)
         {
+            // constant folding: the folded value compiles to one Ldc
+            if (TryFold(expr) is { } folded)
+            {
+                if (folded.Type == JsType.Number &&
+                    folded.GetNumber() >= int.MinValue + 1 && folded.GetNumber() <= int.MaxValue - 1 &&
+                    folded.GetNumber() == (int)folded.GetNumber())
+                    OpI32(JsOp.LdcI32, (int)folded.GetNumber());
+                else
+                    OpU16(JsOp.Ldc, Const(folded));
+                Stack(1);
+                return;
+            }
             switch (expr)
             {
                 case NumberLiteral num:
