@@ -50,6 +50,34 @@ internal delegate void JsJitEntry(JsInterpreter interp, JsVm.Frame f);
 internal static class JsJit
 {
     // ═══════════════════════════════════════════════════════════════════════
+    // Tier activity counters — the transparency channel the bench harness
+    // reads. The lesson of the six-silent-refusals bug: a tier that reports
+    // success while never running compiled code looks EXACTLY like a slow
+    // tier. Benchmarks print these after every run; a nonzero refusal count
+    // or a zero compiled-run count invalidates the numbers.
+    // ═══════════════════════════════════════════════════════════════════════
+    internal static long StatCompiles;       // compilations attempted
+    internal static long StatCompiled;       // entries handed out (compiled OK)
+    internal static long StatRefused;        // refused after attempt (never retried)
+    internal static long StatSmallLeaf;      // refused before attempt (small leaf)
+    internal static long StatCompiledRuns;   // RunJitLoop invocations
+    internal static long StatOsr;            // VM->compiled loop transfers
+    internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Refusals =
+        new(System.StringComparer.Ordinal);
+
+    internal static void ResetStats()
+    {
+        StatCompiles = StatCompiled = StatRefused = StatSmallLeaf = StatCompiledRuns = StatOsr = 0;
+        Refusals.Clear();
+    }
+
+    internal static void RecordRefusal(JsFunctionCode code)
+    {
+        string key = code.DebugName + ": " + (code.JitRefusal ?? "?");
+        Refusals.AddOrUpdate(key, 1, (_, n) => n + 1);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
     // Runtime helpers — verbatim copies of the VM's case bodies (the
     // differential gates — full Mozilla sweep under interpreter/bytecode/
     // jit with identical per-test categories — keep them in sync).
@@ -709,14 +737,25 @@ internal static class JsJit
         {
             code.JitTried = true;
             code.JitRefusal = "small loop-free unit — the VM dispatch wins on leaf code";
+            System.Threading.Interlocked.Increment(ref StatSmallLeaf);
             if (_fallbackLogEnabled)
                 Retro96.DebugLog.JsWrite($"JIT_REFUSED {code.DebugName}: {code.JitRefusal}");
             return null;
         }
         code.JitTried = true;
+        System.Threading.Interlocked.Increment(ref StatCompiles);
         var entry = TryCompile(code);
-        if (entry is null && _fallbackLogEnabled)
-            Retro96.DebugLog.JsWrite($"JIT_REFUSED {code.DebugName}: {code.JitRefusal}");
+        if (entry is null)
+        {
+            System.Threading.Interlocked.Increment(ref StatRefused);
+            RecordRefusal(code);
+            if (_fallbackLogEnabled)
+                Retro96.DebugLog.JsWrite($"JIT_REFUSED {code.DebugName}: {code.JitRefusal}");
+        }
+        else
+        {
+            System.Threading.Interlocked.Increment(ref StatCompiled);
+        }
         code.JitEntry = entry;
         return entry;
     }
@@ -780,17 +819,21 @@ internal static class JsJit
             var entry = dm.CreateDelegate(typeof(JsJitEntry)) as JsJitEntry;
             if (entry is null) return null;
 
-            // SELF-VERIFICATION: force a full (tier-1 grade) JIT of the
-            // emitted IL NOW, while a refusal is still cheap. The quick
-            // tier-0 JIT tolerates IL defects (wrong call argument types,
-            // stack mismatches) that later surface as InvalidProgramException
-            // when the runtime tiers the method up mid-execution — i.e. a
-            // page crash minutes after the code "worked". PrepareMethod runs
-            // the strict path up front; a defective compilation becomes a
-            // logged refusal and the function keeps running on the VM.
+            // SELF-VERIFICATION: force a full JIT of the emitted IL NOW,
+            // while a refusal is still cheap. The quick tier-0 JIT tolerates
+            // IL defects (wrong call argument types, stack shape errors)
+            // that later surface as InvalidProgramException when the runtime
+            // tiers the method up mid-execution — i.e. a page crash minutes
+            // after the code "worked". PrepareDelegate JIT-compiles the
+            // delegate's target on the strict path; a defective compilation
+            // becomes a logged refusal and the function keeps running on
+            // the VM. (PrepareMethod does not support DynamicMethod —
+            // PrepareDelegate does, and throws InvalidProgramException for
+            // exactly this defect class: verified with a mismatched-argument
+            // probe before trusting it.)
             try
             {
-                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(dm.MethodHandle);
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(entry);
             }
             catch (Exception vex)
             {

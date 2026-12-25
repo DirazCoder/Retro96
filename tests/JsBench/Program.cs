@@ -99,6 +99,7 @@ public static class Program
         string? filter = null;
         string? jsonPath = null;
         int runs = 5, warmup = 1;
+        bool steady = false;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -112,16 +113,33 @@ public static class Program
                 case "--runs" when i + 1 < args.Length: runs = int.Parse(args[++i]); break;
                 case "--warmup" when i + 1 < args.Length: warmup = int.Parse(args[++i]); break;
                 case "--json" when i + 1 < args.Length: jsonPath = args[++i]; break;
+                case "--mode" when i + 1 < args.Length:
+                    switch (args[++i])
+                    {
+                        case "cold": steady = false; break;
+                        case "steady": steady = true; break;
+                        default: Console.Error.WriteLine($"unknown mode: {args[i]}"); return 2;
+                    }
+                    break;
                 default:
                     Console.Error.WriteLine($"unknown argument: {args[i]}");
-                    Console.Error.WriteLine("usage: JsBench [--tier interpreter|bytecode|jit] [--filter s] [--runs n] [--warmup n] [--json path]");
+                    Console.Error.WriteLine("usage: JsBench [--tier interpreter|bytecode|jit] [--mode cold|steady] [--filter s] [--runs n] [--warmup n] [--json path]");
                     return 2;
             }
         }
 
+        if (steady && JsEngineOptions.ExecutionTier == JsExecutionTier.Jit)
+        {
+            // Steady state by construction: compile on the first warmup call,
+            // then every timed call runs already-compiled code with zero
+            // parse/compile/tiering inside the measurement.
+            JsEngineOptions.JitHotThreshold = 1;
+        }
+
         Console.WriteLine($"JsBench — tier={JsEngineOptions.ExecutionTier} jit-threshold={JsEngineOptions.JitHotThreshold} " +
-                          $"runs={runs} warmup={warmup}");
+                          $"mode={(steady ? "steady" : "cold")} runs={runs} warmup={warmup}");
         Console.WriteLine();
+        JsJit.ResetStats();
 
         var results = new List<(string Name, double MedianMs, double MinMs, double MaxMs, double AllocMb)>();
         var benches = new List<Benchmark>
@@ -135,7 +153,7 @@ public static class Program
         {
             if (filter != null && !bench.Name.Contains(filter, StringComparison.OrdinalIgnoreCase))
                 continue;
-            var (ok, median, min, max, allocMb) = RunBenchmark(bench, runs, warmup);
+            var (ok, median, min, max, allocMb) = steady ? RunBenchmarkSteady(bench, runs, warmup) : RunBenchmark(bench, runs, warmup);
             if (!ok)
             {
                 Console.WriteLine($"{bench.Name,-12} CHECKSUM MISMATCH — numbers not reported");
@@ -146,6 +164,18 @@ public static class Program
         }
 
         Console.WriteLine();
+        if (JsEngineOptions.ExecutionTier == JsExecutionTier.Jit)
+        {
+            // Transparency: these numbers are meaningless if the tier never
+            // ran compiled code. The six-silent-refusals bug shipped a 'JIT'
+            // that was the VM plus overhead — identical checksums, honest-
+            // looking timings, zero compiled instructions executed.
+            Console.WriteLine($"jit activity: compiled={JsJit.StatCompiled} refused={JsJit.StatRefused} " +
+                              $"small-leaf={JsJit.StatSmallLeaf} attempts={JsJit.StatCompiles} " +
+                              $"compiled-runs={JsJit.StatCompiledRuns} osr={JsJit.StatOsr}");
+            foreach (var (reason, count) in JsJit.Refusals.OrderByDescending(r => r.Value).Take(10))
+                Console.WriteLine($"  refused ×{count}: {reason}");
+        }
         Console.WriteLine("All checksums verified against independent C# twins.");
 
         if (jsonPath != null)
@@ -205,6 +235,55 @@ public static class Program
 
     // ─────────────────────────────────────────────────────────────────────
 
+    /// <summary>Steady-state measurement: ONE setup, ONE parse, ONE
+    /// compile — then timed calls of the benchmark body through the
+    /// engine's own call path. Nothing that belongs to the tiering decision
+    /// (parse, bytecode compile, IL emission, delegate creation) is inside
+    /// the timed region, so 'jit' numbers here are pure compiled-code
+    /// throughput and cannot be flattered or dragged by startup costs.
+    /// The body scripts are self-initializing, so every call computes the
+    /// same checksum.</summary>
+    private static (bool Ok, double Median, double Min, double Max, double AllocMb)
+        RunBenchmarkSteady(Benchmark bench, int runs, int warmup)
+    {
+        using var run = bench.MakeSetup();
+        run.Interpreter.ExecuteString(bench.FnScript);
+        var fnValue = run.Scope.Get("__benchFn");
+        if (fnValue.Type != JsType.Function)
+            return (false, 0, 0, 0, 0);
+        var fn = fnValue.GetFunction();
+        var args = Array.Empty<JsValue>();
+        var thisValue = run.Interpreter.GlobalThis();
+
+        for (int w = 0; w < warmup; w++)
+        {
+            double got = run.Interpreter.CallFunction(fn, thisValue, args).ToNumber();
+            if (!bench.Verify(got)) return (false, 0, 0, 0, 0);
+        }
+
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+        GC.WaitForPendingFinalizers();
+        long allocStart = GC.GetAllocatedBytesForCurrentThread();
+
+        var samples = new List<double>();
+        for (int r = 0; r < runs; r++)
+        {
+            var sw = Stopwatch.StartNew();
+            double got = run.Interpreter.CallFunction(fn, thisValue, args).ToNumber();
+            sw.Stop();
+            if (!bench.Verify(got)) return (false, 0, 0, 0, 0);
+            samples.Add(sw.Elapsed.TotalMilliseconds);
+        }
+
+        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocStart;
+        double allocMb = allocDelta / (1024.0 * 1024.0) / runs;
+        samples.Sort();
+        double median = samples.Count % 2 == 1
+            ? samples[samples.Count / 2]
+            : (samples[samples.Count / 2 - 1] + samples[samples.Count / 2]) / 2;
+        return (true, median, samples[0], samples[^1], allocMb);
+    }
+
     private sealed class BenchInstance : IDisposable
     {
         public JsScope Scope = null!;
@@ -224,14 +303,22 @@ public static class Program
     {
         public string Name = "";
         public string Script = "";
+        /// <summary>Function form for steady mode: defines __benchFn wrapping
+        /// the same body and returning the same checksum expression.</summary>
+        public string FnScript = "";
         public Func<double, bool> Verify = _ => false;
         public Func<BenchInstance> MakeSetup = () => throw new InvalidOperationException();
     }
 
-    private static Benchmark Pure(string name, string script, double expected) => new()
+    /// <summary>Builds both forms from one source of truth: `body` (the
+    /// statements) and `result` (the checksum expression). The program form
+    /// ends with the expression as the program completion value; the fn form
+    /// returns it.</summary>
+    private static Benchmark Pure(string name, string body, string result, double expected) => new()
     {
         Name = name,
-        Script = script,
+        Script = body + "\n" + result + ";",
+        FnScript = "function __benchFn(){\n" + body + "\nreturn (" + result + ");\n}",
         Verify = got => Math.Abs(got - expected) < 1e-6 && !double.IsNaN(got),
         MakeSetup = () =>
         {
@@ -313,8 +400,7 @@ var s = 0;
 for (var i = 0; i < {IntToJs(n)}; i++) {{
   s = (s + i * 3 - 1) | 0;
   if (s > 1000000) s = s - 1000000;
-}}
-s;", s);
+}}", "s", s);
         }
 
         // ── calls: small function throughput ────────────────────────────
@@ -328,8 +414,7 @@ s;", s);
             return Pure("calls", $@"
 function add3(a, b, c) {{ return a + b + c; }}
 var t = 0;
-for (var i = 0; i < {IntToJs(n)}; i++) t = add3(t, i, 1);
-t;", t);
+for (var i = 0; i < {IntToJs(n)}; i++) t = add3(t, i, 1);", "t", t);
         }
 
         // ── recursion: fib tree ──────────────────────────────────────────
@@ -341,8 +426,7 @@ t;", t);
             return Pure("recursion", $@"
 function fib(n) {{ return n < 2 ? n : fib(n - 1) + fib(n - 2); }}
 var r = 0;
-for (var k = 0; k < {IntToJs(reps)}; k++) r += fib({IntToJs(fibN)});
-r;", expected);
+for (var k = 0; k < {IntToJs(reps)}; k++) r += fib({IntToJs(fibN)});", "r", expected);
         }
 
         // ── closures: two live closures per iteration ────────────────────
@@ -360,8 +444,7 @@ function mk(start) {{
 }}
 var c1 = mk(0), c2 = mk(500000);
 var s = 0;
-for (var i = 0; i < {IntToJs(n)}; i++) s += c1(2) + c2(-1);
-s;", s);
+for (var i = 0; i < {IntToJs(n)}; i++) s += c1(2) + c2(-1);", "s", s);
         }
 
         // ── properties: object get/set round-trips ──────────────────────
@@ -384,8 +467,7 @@ for (var i = 0; i < {IntToJs(n)}; i++) {{
   o.b = o.a - 1;
   o.c = o.b + o.a;
   s += o.c;
-}}
-s;", s);
+}}", "s", s);
         }
 
         // ── globals: bare global read/write ──────────────────────────────
@@ -399,8 +481,7 @@ s;", s);
             return Pure("globals", $@"
 var gv = 1;
 var t = 0;
-for (var i = 0; i < {IntToJs(n)}; i++) {{ gv = gv + i; t = t + gv; }}
-t;", t);
+for (var i = 0; i < {IntToJs(n)}; i++) {{ gv = gv + i; t = t + gv; }}", "t", t);
         }
 
         // ── arrays: indexed reads + writes ───────────────────────────────
@@ -431,8 +512,7 @@ for (var k = 0; k < {IntToJs(ArrayN)}; k++)
   for (var i = 0; i < n; i++) {{
     s += arr[i];
     arr[i] = arr[i] + 1;
-  }}
-s;", s);
+  }}", "s", s);
         }
 
         // ── strings: bounded building ────────────────────────────────────
@@ -456,8 +536,7 @@ for (var i = 0; i < {IntToJs(n)}; i++) {{
   s += 'x';
   if (s.length > 48) s = s.substring(1);
   csum += s.length;
-}}
-csum;", csum);
+}}", "csum", csum);
         }
 
         // ── dom: DOM-0 wrapper loops (live bindings) ─────────────────────
@@ -468,25 +547,27 @@ csum;", csum);
         public static Benchmark Dom() => new()
         {
             Name = "dom",
-            Script = $@"
-var imgs = document.images;
-var links = document.links;
-var s = 0;
-for (var k = 0; k < {IntToJs(DomN)}; k++) {{
-  for (var i = 0; i < imgs.length; i++) {{
-    var w = imgs[i].width;
-    imgs[i].width = w;
-    s += imgs[i].width;
-  }}
-  for (var i = 0; i < links.length; i++) {{
-    s += links[i].href.length;
-  }}
-  document.title = 'tick' + (k % 10);
-}}
-s;",
+            Script = DomBody + "\ns;",
+            FnScript = "function __benchFn(){\n" + DomBody + "\nreturn (s);\n}",
             Verify = got => Math.Abs(got - ExpectedDom()) < 1e-6 && !double.IsNaN(got),
             MakeSetup = MakeDomSetup,
         };
+
+        private const string DomBody = @"
+var imgs = document.images;
+var links = document.links;
+var s = 0;
+for (var k = 0; k < 1500; k++) {
+  for (var i = 0; i < imgs.length; i++) {
+    var w = imgs[i].width;
+    imgs[i].width = w;
+    s += imgs[i].width;
+  }
+  for (var i = 0; i < links.length; i++) {
+    s += links[i].href.length;
+  }
+  document.title = 'tick' + (k % 10);
+}";
 
         private static double _domExpected = double.NaN;
         private static double ExpectedDom()
