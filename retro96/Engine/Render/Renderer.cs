@@ -182,7 +182,7 @@ public class Renderer : IDisposable
         public void SetClip(Region region, SKClipOperation operation = SKClipOperation.Intersect)
         {
             if (region == null) throw new ArgumentNullException(nameof(region));
-            Canvas.ClipPath(region.Path, operation);
+            Canvas.ClipPath(region.Path, operation, antialias: true);
         }
 
         public void FillRectangle(SKPaint paint, RectangleF rect) =>
