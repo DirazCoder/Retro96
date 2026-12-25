@@ -877,6 +877,38 @@ public class JsFunction : JsObject
     /// <summary>Original source text (§15.3.4.2) — null for builtins.</summary>
     public string? SourceText { get; }
 
+    // ── zero-array fast-call template (see JsInterpreter.FastCallN) ─────
+    internal JsInterpreter.FastScopeTemplate? _fastScopeTemplate;
+    internal bool _fastScopeTried;
+
+    /// <summary>Eligibility check + template, computed once per function:
+    /// null keeps the generic CallScriptFunction path. Eligible = a
+    /// compiled body that never aliases its activation scope (no closures
+    /// — MakeFunc/FuncDecl, no arguments object, no with, no direct eval —
+    /// UsesArgumentsObject covers the last two conservatively).</summary>
+    internal JsInterpreter.FastScopeTemplate? EnsureFastScopeTemplate(JsInterpreter interp)
+    {
+        if (_fastScopeTried) return _fastScopeTemplate;
+        _fastScopeTried = true;
+        if (Body is null) return null;
+        if (JsInterpreter.UsesArgumentsObject(Body)) return null;
+        var plan = JsInterpreter.GetHoistPlan(Body);
+        foreach (var item in plan.Items)
+            if (item is not string) return null;   // nested function declarations
+        var code = interp.GetCompiledFunctionCode(Body);
+        if (code is null) return null;
+        var buf = code.Code;
+        int p = 0;
+        while (p < buf.Length)
+        {
+            var op = (JsOp)buf[p];
+            if (op is JsOp.MakeFunc or JsOp.FuncDecl or JsOp.WithEnter) return null;
+            p += 1 + JsBytecode.OperandSize(op);
+        }
+        _fastScopeTemplate = new JsInterpreter.FastScopeTemplate(interp, this, code);
+        return _fastScopeTemplate;
+    }
+
     /// <summary>
     /// Some legacy host callables are themselves callable collection objects.
     /// Old IE treated document.all(...) / element.all(...) as invoking the

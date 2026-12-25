@@ -338,6 +338,56 @@ public class JsScope
 
     public JsScope NewChild() => new(this);
 
+    // ── fast function-scope pooling (see JsInterpreter.FastCallN) ───────
+    // A script function whose body provably never aliases its activation
+    // scope (no closures, no arguments object, no with, no direct eval)
+    // can REUSE one scope object across calls: the binding layout is a
+    // per-function constant, only the values change. This is the scope
+    // half of that pooling — JsInterpreter owns the eligibility check
+    // and the call sequence.
+
+    /// <summary>Clone sharing the immutable layout (names, declared set)
+    /// with fresh value storage and a copied name index. Safe to share:
+    /// eligible bodies never add bindings after entry, and a grow replaces
+    /// the arrays instead of editing them in place.</summary>
+    private JsScope(JsScope parent, string[] names, HashSet<string>? declared,
+        Dictionary<string, int>? index, int count)
+    {
+        Parent = parent;
+        _names = names;
+        _declared = declared;
+        _index = index;
+        _count = count;
+        _values = new JsValue[Math.Max(count, 1)];
+    }
+
+    internal JsScope FastClone() =>
+        new(Parent, _names, _declared, _index != null ? new Dictionary<string, int>(_index) : null, _count);
+
+    internal int FastCount => _count;
+
+    /// <summary>Slot index of an own binding (-1 when absent) — used by
+    /// the template snapshot to locate params/this.</summary>
+    internal int FastSlotOf(string name) => IndexOf(name);
+
+    /// <summary>Write an own slot directly (template reset path — the
+    /// slot is known valid).</summary>
+    internal void FastSetSlot(int slot, JsValue value) => _values[slot] = value;
+
+    /// <summary>Reset for the next call: every binding to undefined, the
+    /// this binding to the converted receiver, the named-function-
+    /// expression self binding back to its constant. Returns false when
+    /// the binding count changed since the snapshot (impossible for
+    /// eligible bodies — defensive: the caller drops the scope).</summary>
+    internal bool FastReset(int count, int thisSlot, int idSlot, JsValue convertedThis, JsValue idValue)
+    {
+        if (_count != count) return false;
+        Array.Clear(_values, 0, _count);
+        _values[thisSlot] = convertedThis;
+        if (idSlot >= 0) _values[idSlot] = idValue;
+        return true;
+    }
+
     /// <summary>
     /// Receiver for a bare-name call (§10.2.3): the object of the first
     /// with-environment that has the name — null when the name resolves as
