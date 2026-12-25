@@ -1531,7 +1531,7 @@ public static class TableLayout
             {
                 m = Math.Max(m, run);
                 run = 0f;
-                m = Math.Max(m, MeasureMin(child));
+                m = Math.Max(m, MeasureBlockChild(child, MeasureMin));
             }
             else if (child.Element?.TagName is "br" or "wbr")
             {
@@ -1646,7 +1646,7 @@ public static class TableLayout
                 run = 0f;
                 runHasContent = false;
                 pendingSpace = 0f;
-                p = Math.Max(p, MeasurePref(child));
+                p = Math.Max(p, MeasureBlockChild(child, MeasurePref));
                 continue;
             }
 
@@ -1736,6 +1736,23 @@ public static class TableLayout
         return box.Width + box.MarginLeft + box.MarginRight +
             box.BorderLeft + box.BorderRight +
             box.PaddingLeft + box.PaddingRight;
+    }
+
+    // A block child needs room for its own margin, border and padding, or a
+    // float around a padded display:block link wraps its text.
+    private static float MeasureBlockChild(
+        LayoutBox child, Func<LayoutBox, bool, bool, float> measure)
+    {
+        // Tables and lists already account for their own box.
+        if (child.BoxType is not (BoxType.Block or BoxType.ListItem) ||
+            child.Element?.TagName is "ul" or "ol" or "menu" or "dir")
+            return measure(child, false, true);
+
+        float chrome = child.MarginLeft + child.MarginRight
+            + child.BorderLeft + child.BorderRight
+            + child.PaddingLeft + child.PaddingRight;
+        return Math.Max(MeasureSpecifiedOuterWidth(child, false),
+            measure(child, false, false) + chrome);
     }
 
     private static string TrimAsciiEdgeWhitespace(string text)
