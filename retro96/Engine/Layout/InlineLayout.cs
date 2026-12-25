@@ -1658,7 +1658,8 @@ public static class InlineLayout
 
             if (el != null && ControlNaturalSize(el, el.Style, out float nw, out float nh))
             {
-                if (nw > 0f && !el.HasAttr("width") && !box.ShrinkToFitCell)
+                if (nw > 0f && !el.HasAttr("width") && !box.ShrinkToFitCell &&
+                    el.Style?.Width == null && el.Style?.WidthPercent == null)
                     box.Width = cw = Math.Max(cw, nw);
                 if (nh > 0f && !el.HasAttr("height")) box.Height = ch = Math.Max(ch, nh);
             }
