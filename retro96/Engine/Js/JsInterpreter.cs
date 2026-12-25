@@ -296,6 +296,11 @@ public class JsInterpreter
         JsObject.Stringifier = StringifyObject;
         _vm = new JsVm(this);
         InstallPrimitiveConversion();
+        // Prime the realm's ORIGINAL Object.prototype now, before any
+        // script can rebind `Object` (regress-334807: Object = Array must
+        // not leak into arguments objects built later — §10.1.8 keeps the
+        // original prototype even after rebinding).
+        GetRealmObjectPrototype();
     }
 
     /// <summary>The global window object, if DOM bindings registered one.</summary>
@@ -543,6 +548,118 @@ public class JsInterpreter
     /// declarations bind once at instantiation (§10.1.3) and their later
     /// statement execution must not clobber prototype mutations.</summary>
     internal static readonly HashSet<FunctionDeclaration> _nestedFnDeclarations = new();
+
+    /// <summary>True when the function's AST references the arguments
+    /// object as an identifier anywhere, or contains a direct eval call
+    /// (eval'd code may reference it through the scope chain). Cached per
+    /// FunctionExpr — drives the lazy arguments construction.</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<FunctionExpr, object> _usesArguments = new();
+
+    internal static bool UsesArgumentsObject(FunctionExpr fn)
+    {
+        if (_usesArguments.TryGetValue(fn, out var cached)) return (bool)cached;
+        bool uses = ScanUsesArguments(fn);
+        _usesArguments.Add(fn, uses);
+        return uses;
+    }
+
+    private static bool ScanUsesArguments(FunctionExpr fn)
+    {
+        var exprs = new Queue<Expr>();
+        foreach (var s in fn.Body.Body) { if (StmtUsesArguments(s, exprs)) return true; }
+        while (exprs.Count > 0)
+        {
+            var e = exprs.Dequeue();
+            switch (e)
+            {
+                case Identifier id:
+                    if (id.Name == "arguments") return true;
+                    break;
+                case BinaryExpr b: exprs.Enqueue(b.Left); exprs.Enqueue(b.Right); break;
+                case LogicalExpr l: exprs.Enqueue(l.Left); exprs.Enqueue(l.Right); break;
+                case UnaryExpr u: exprs.Enqueue(u.Argument); break;
+                case TypeofExpr t3: exprs.Enqueue(t3.Argument); break;
+                case VoidExpr v3: exprs.Enqueue(v3.Argument); break;
+                case UpdateExpr up: exprs.Enqueue(up.Argument); break;
+                case TernaryExpr t: exprs.Enqueue(t.Test); exprs.Enqueue(t.Consequent); exprs.Enqueue(t.Alternate); break;
+                case CallExpr c:
+                    if (c.Callee is Identifier ce && ce.Name == "eval") return true;
+                    exprs.Enqueue(c.Callee);
+                    foreach (var a in c.Arguments) exprs.Enqueue(a);
+                    break;
+                case NewExpr n:
+                    exprs.Enqueue(n.Callee);
+                    foreach (var a in n.Arguments) exprs.Enqueue(a);
+                    break;
+                case MemberExpr m: exprs.Enqueue(m.Object); exprs.Enqueue(m.Property); break;
+                case AssignmentExpr a: exprs.Enqueue(a.Left); exprs.Enqueue(a.Right); break;
+                case FunctionExpr f:
+                    foreach (var s2 in f.Body.Body) { if (StmtUsesArguments(s2, exprs)) return true; }
+                    break;
+                case ArrayExpr arr:
+                    foreach (var el in arr.Elements) if (el != null) exprs.Enqueue(el);
+                    break;
+                case ObjectExpr o:
+                    foreach (var p in o.Properties) { exprs.Enqueue(p.Key); exprs.Enqueue(p.Value); }
+                    break;
+                case DeleteExpr d: exprs.Enqueue(d.Argument); break;
+                case InExpr i: exprs.Enqueue(i.Left); exprs.Enqueue(i.Right); break;
+                case InstanceofExpr i2: exprs.Enqueue(i2.Left); exprs.Enqueue(i2.Right); break;
+            }
+        }
+        return false;
+    }
+
+    private static bool StmtUsesArguments(Stmt stmt, Queue<Expr> exprs)
+    {
+        switch (stmt)
+        {
+            case VarDeclaration v:
+                foreach (var d in v.Declarations)
+                {
+                    if (d.Id.Name == "arguments") return true;
+                    if (d.Init != null) exprs.Enqueue(d.Init);
+                }
+                return false;
+            case ExpressionStatement e: exprs.Enqueue(e.Expression); return false;
+            case IfStatement i: exprs.Enqueue(i.Test); return StmtUsesArguments(i.Consequent, exprs) || (i.Alternate != null && StmtUsesArguments(i.Alternate, exprs));
+            case WhileStatement w: exprs.Enqueue(w.Test); return StmtUsesArguments(w.Body, exprs);
+            case DoWhileStatement dw: exprs.Enqueue(dw.Test); return StmtUsesArguments(dw.Body, exprs);
+            case ForStatement f:
+                if (f.Init is ExpressionStatement ies) exprs.Enqueue(ies.Expression);
+                if (f.Test != null) exprs.Enqueue(f.Test);
+                if (f.Update != null) exprs.Enqueue(f.Update);
+                return StmtUsesArguments(f.Body, exprs);
+            case ForInStatement fi:
+                exprs.Enqueue(fi.Right);
+                if (fi.Left is ExpressionStatement les) exprs.Enqueue(les.Expression);
+                return StmtUsesArguments(fi.Body, exprs);
+            case ReturnStatement r: if (r.Argument != null) exprs.Enqueue(r.Argument); return false;
+            case SwitchStatement sw:
+                exprs.Enqueue(sw.Discriminant);
+                foreach (var c in sw.Cases)
+                {
+                    if (c.Test != null) exprs.Enqueue(c.Test);
+                    foreach (var s in c.Consequent) if (StmtUsesArguments(s, exprs)) return true;
+                }
+                return false;
+            case ThrowStatement th: exprs.Enqueue(th.Argument); return false;
+            case TryStatement tr:
+                if (StmtUsesArguments(tr.Block, exprs)) return true;
+                if (tr.Handler != null && StmtUsesArguments(tr.Handler.Body, exprs)) return true;
+                if (tr.Finalizer != null && StmtUsesArguments(tr.Finalizer, exprs)) return true;
+                return false;
+            case LabeledStatement ls: return StmtUsesArguments(ls.Body, exprs);
+            case WithStatement ws: exprs.Enqueue(ws.Object); return StmtUsesArguments(ws.Body, exprs);
+            case FunctionDeclaration fd:
+                foreach (var s in fd.Body.Body) if (StmtUsesArguments(s, exprs)) return true;
+                return false;
+            case BlockStatement blk:
+                foreach (var s in blk.Body) if (StmtUsesArguments(s, exprs)) return true;
+                return false;
+            default: return false;
+        }
+    }
 
     internal static void MarkNestedDeclaration(Stmt stmt)
     {
@@ -2535,40 +2652,47 @@ public class JsInterpreter
     internal JsScope CreateFunctionScope(JsFunction func, JsValue thisValue, JsValue[] args)
     {
         var funcScope = func.ClosureScope.NewChild();
-        // §10.1.8: the arguments object has [[Class]] "Arguments" and
-        // the standard Object.prototype (with(this) coercion used to
-        // hit a prototype-less object and die on ToString)
-        var argsObj = new JsObject { Class = "Arguments", Prototype = GetRealmObjectPrototype() };
-        for (int i = 0; i < args.Length; i++)
-            argsObj.Set(i.ToString(), args[i]);
-        argsObj.Set("length", JsValue.From(args.Length));
-        argsObj.Set("callee", JsValue.FromFunction(func));
-        argsObj.Attrs ??= new System.Collections.Generic.Dictionary<string, JsObject.PropAttr>();
-        argsObj.Attrs["length"] = JsObject.PropAttr.DontEnum;
-        argsObj.Attrs["callee"] = JsObject.PropAttr.DontEnum;
-        // §10.1.8 mapped arguments: arguments[i] SHARES the value of
-        // parameter Params[i] (the LAST occurrence when names repeat —
-        // f7(x,x,x,x){ x = 999 } makes arguments[3] === 999)
-        var binding = new ArgumentsBinding { Scope = funcScope, ArgsObj = argsObj };
-        bool anyMapping = false;
-        for (int i = 0; i < func.Params.Count && i < args.Length; i++)
+
+        // §10.1.8: the arguments object is built lazily — a function that
+        // never references `arguments` (the common case) skips the object,
+        // its property dictionary and the mapped-argument binding tables.
+        // The static analysis (UsesArgumentsObject) is conservative: any
+        // identifier reference, var binding, or direct eval forces the
+        // eager construction.
+        if (UsesArgumentsObject(func.Body!))
         {
-            // last occurrence of a repeated name owns the mapping
-            int last = i;
-            for (int j = func.Params.Count - 1; j > i; j--)
-                if (func.Params[j] == func.Params[i]) { last = j; break; }
-            if (last != i) continue;
-            binding.IndexToParam[i.ToString()] = func.Params[i];
-            binding.ParamToIndex[func.Params[i]] = i.ToString();
-            anyMapping = true;
+            var argsObj = new JsObject { Class = "Arguments", Prototype = GetRealmObjectPrototype() };
+            for (int i = 0; i < args.Length; i++)
+                argsObj.Set(JsObject.IndexString((uint)i), args[i]);
+            argsObj.Set("length", JsValue.From(args.Length));
+            argsObj.Set("callee", JsValue.FromFunction(func));
+            argsObj.Attrs ??= new System.Collections.Generic.Dictionary<string, JsObject.PropAttr>();
+            argsObj.Attrs["length"] = JsObject.PropAttr.DontEnum;
+            argsObj.Attrs["callee"] = JsObject.PropAttr.DontEnum;
+            // §10.1.8 mapped arguments: arguments[i] SHARES the value of
+            // parameter Params[i] (the LAST occurrence when names repeat —
+            // f7(x,x,x,x){ x = 999 } makes arguments[3] === 999)
+            var binding = new ArgumentsBinding { Scope = funcScope, ArgsObj = argsObj };
+            bool anyMapping = false;
+            for (int i = 0; i < func.Params.Count && i < args.Length; i++)
+            {
+                // last occurrence of a repeated name owns the mapping
+                int last = i;
+                for (int j = func.Params.Count - 1; j > i; j--)
+                    if (func.Params[j] == func.Params[i]) { last = j; break; }
+                if (last != i) continue;
+                binding.IndexToParam[i.ToString()] = func.Params[i];
+                binding.ParamToIndex[func.Params[i]] = i.ToString();
+                anyMapping = true;
+            }
+            if (anyMapping)
+            {
+                funcScope.HasArgumentsBinding = true;
+                _argumentsBindingsByObj.Add(argsObj, binding);
+                _argumentsBindingsByScope.Add(funcScope, binding);
+            }
+            funcScope.Define("arguments", JsValue.FromObject(argsObj));
         }
-        if (anyMapping)
-        {
-            funcScope.HasArgumentsBinding = true;
-            _argumentsBindingsByObj.Add(argsObj, binding);
-            _argumentsBindingsByScope.Add(funcScope, binding);
-        }
-        funcScope.Define("arguments", JsValue.FromObject(argsObj));
         for (int i = 0; i < func.Params.Count; i++)
             funcScope.Define(func.Params[i],
                 i < args.Length ? args[i] : JsValue.Undefined);
