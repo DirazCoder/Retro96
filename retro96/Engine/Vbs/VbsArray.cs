@@ -4,13 +4,15 @@ using System.Collections.Generic;
 namespace Retro96.Engine.Vbs;
 
 /// <summary>
-/// VBScript array: 0-based (LBound always 0), up to many dimensions, row-major
+/// VBScript 5 array: 0-based (LBound always 0), 1..60 dimensions, row-major
 /// storage. Fixed arrays come from `Dim a(5)` (6 elements); dynamic arrays
 /// from `Dim a()` + `ReDim`. Erase clears fixed arrays and deallocates
 /// dynamic ones. ReDim Preserve may only change the LAST dimension.
 /// </summary>
 public sealed class VbsArray
 {
+    private const int MaxDimensions = 60;
+
     private int[] _lengths = Array.Empty<int>();
     private VbsVariant[] _elements = Array.Empty<VbsVariant>();
 
@@ -21,35 +23,51 @@ public sealed class VbsArray
     private VbsArray() { }
 
     /// <summary>Dynamic, unallocated (`Dim a()` — usable only after ReDim).</summary>
-    public static VbsArray Unallocated()
-    {
-        var a = new VbsArray { IsDynamic = true, Erased = true };
-        return a;
-    }
+    public static VbsArray Unallocated() => new() { IsDynamic = true, Erased = true };
 
     public static VbsArray Allocate(bool dynamic, params int[] lengths)
     {
+        ArgumentNullException.ThrowIfNull(lengths);
+
+        if (lengths.Length == 0 || lengths.Length > MaxDimensions)
+            throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
+                "Subscript out of range");
+
         long total = 1;
-        foreach (int n in lengths)
+        try
         {
-            if (n < 0)
-                throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
-                    "Subscript out of range");
-            total *= n;
-            if (total > int.MaxValue)
-                throw new VbsRuntimeException(VbsErrorNumbers.OutOfMemory, "Out of memory");
+            checked
+            {
+                foreach (int n in lengths)
+                {
+                    if (n < 0)
+                        throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
+                            "Subscript out of range");
+                    total *= n;
+                    if (total > int.MaxValue)
+                        throw new VbsRuntimeException(VbsErrorNumbers.OutOfMemory,
+                            "Out of memory");
+                }
+            }
         }
+        catch (OverflowException)
+        {
+            throw new VbsRuntimeException(VbsErrorNumbers.OutOfMemory,
+                "Out of memory");
+        }
+
         return new VbsArray
         {
             IsDynamic = dynamic,
+            Erased = false,
             _lengths = (int[])lengths.Clone(),
-            _elements = new VbsVariant[total]
+            _elements = new VbsVariant[(int)total]
         };
     }
 
     public int GetLength(int dim)
     {
-        if (dim < 0 || dim >= Rank)
+        if (Erased || dim < 0 || dim >= Rank)
             throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
                 "Subscript out of range");
         return _lengths[dim];
@@ -74,7 +92,7 @@ public sealed class VbsArray
         foreach (var e in _elements) yield return e;
     }
 
-    /// <summary>Erase: fixed → reset every element to Empty; dynamic → deallocate.</summary>
+    /// <summary>Erase: fixed → reset every element; dynamic → deallocate.</summary>
     public void Erase()
     {
         if (IsDynamic)
@@ -90,15 +108,28 @@ public sealed class VbsArray
     }
 
     /// <summary>ReDim without Preserve — fresh contents, still dynamic.</summary>
-    public VbsArray Redim(int[] newLengths) => Allocate(true, newLengths);
+    public VbsArray Redim(int[] newLengths)
+    {
+        ArgumentNullException.ThrowIfNull(newLengths);
+        if (!IsDynamic)
+            throw new VbsRuntimeException(VbsErrorNumbers.ArrayIsFixedOrLocked,
+                "This array is fixed or temporarily locked");
+        return Allocate(true, newLengths);
+    }
 
     /// <summary>ReDim Preserve — only the last dimension may change (error 10).</summary>
     public VbsArray RedimPreserve(int[] newLengths)
     {
-        if (Erased) return Redim(newLengths);
+        ArgumentNullException.ThrowIfNull(newLengths);
+        if (!IsDynamic)
+            throw new VbsRuntimeException(VbsErrorNumbers.ArrayIsFixedOrLocked,
+                "This array is fixed or temporarily locked");
+        if (Erased)
+            return Allocate(true, newLengths);
         if (newLengths.Length != Rank)
             throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
                 "Subscript out of range");
+
         for (int d = 0; d < Rank - 1; d++)
         {
             if (newLengths[d] != _lengths[d])
@@ -107,37 +138,48 @@ public sealed class VbsArray
         }
 
         var result = Allocate(true, newLengths);
-        // Copy row by row: each "row" is one value of the first Rank-1 dims.
-        int oldLast = _lengths[^1];
-        int newLast = newLengths[^1];
-        int rows = 1;
-        for (int d = 0; d < Rank - 1; d++) rows *= _lengths[d];
-        int copy = Math.Min(oldLast, newLast);
-        for (int row = 0; row < rows; row++)
+
+        long oldLast = _lengths[^1];
+        long newLast = newLengths[^1];
+        long rows = 1;
+        try
         {
-            int oldBase = row * oldLast;
-            int newBase = row * newLast;
-            for (int i = 0; i < copy; i++)
-                result._elements[newBase + i] = _elements[oldBase + i];
+            checked
+            {
+                for (int d = 0; d < Rank - 1; d++)
+                    rows *= _lengths[d];
+
+                long copy = Math.Min(oldLast, newLast);
+                for (long row = 0; row < rows; row++)
+                {
+                    long oldBase = row * oldLast;
+                    long newBase = row * newLast;
+                    for (long i = 0; i < copy; i++)
+                        result._elements[newBase + i] = _elements[oldBase + i];
+                }
+            }
         }
+        catch (OverflowException)
+        {
+            throw new VbsRuntimeException(VbsErrorNumbers.OutOfMemory,
+                "Out of memory");
+        }
+
         return result;
     }
 
     private void Validate(int[] indices)
     {
-        if (Erased)
+        ArgumentNullException.ThrowIfNull(indices);
+
+        if (Erased || Rank == 0 || indices.Length != Rank)
             throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
                 "Subscript out of range");
-        if (indices.Length != Rank)
-            throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
-                "Subscript out of range");
+
         for (int dim = 0; dim < indices.Length; dim++)
         {
             int i = indices[dim];
-            if (i < 0)
-                throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
-                    "Subscript out of range");
-            if (i >= _lengths[dim])
+            if (i < 0 || i >= _lengths[dim])
                 throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
                     "Subscript out of range");
         }
@@ -145,20 +187,16 @@ public sealed class VbsArray
 
     private int Linear(int[] indices)
     {
-        int linear = indices[0];
+        long linear = indices[0];
         for (int d = 1; d < Rank; d++)
         {
-            if (indices[d] >= _lengths[d])
-                throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
-                    "Subscript out of range");
             linear = linear * _lengths[d] + indices[d];
         }
-        if (linear >= _lengths[0])
+
+        if (linear < 0 || linear >= _elements.Length)
             throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
                 "Subscript out of range");
-        if (linear >= _elements.Length)
-            throw new VbsRuntimeException(VbsErrorNumbers.SubscriptOutOfRange,
-                "Subscript out of range");
-        return linear;
+
+        return (int)linear;
     }
 }

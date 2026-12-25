@@ -44,7 +44,7 @@ public readonly struct VbsVariant
     public static VbsVariant Of(IVbsDispatchObject? v) => new(VbVarType.Object, v);
     public static VbsVariant Of(VbsArray v) => new(VbVarType.Array, v);
 
-    /// <summary>Integer → Integer subtype if it fits, else Long; beyond Long → Overflow.</summary>
+    /// <summary>Integer -> Integer subtype if it fits, else Long; beyond Long -> Overflow.</summary>
     public static VbsVariant FromLong(long v)
     {
         if (v is >= short.MinValue and <= short.MaxValue) return new(VbVarType.Integer, (short)v);
@@ -80,7 +80,7 @@ public readonly struct VbsVariant
 
     // ── Conversions (VBScript coercion rules) ─────────────────────────────
 
-    /// <summary>Object → its default property, if any.</summary>
+    /// <summary>Object -> its default property, if any.</summary>
     public bool TryDefault(out VbsVariant value)
     {
         value = default;
@@ -89,8 +89,8 @@ public readonly struct VbsVariant
         return obj != null && obj.TryGetDefault(out value);
     }
 
-    /// <summary>Numeric coercion for arithmetic. Empty→0, Boolean→-1/0,
-    /// Date→OLE date, String→parsed number, Null→error 94, object→default.</summary>
+    /// <summary>Numeric coercion for arithmetic. Empty->0, Boolean->-1/0,
+    /// Date->OLE date, String->parsed number, Null->error 94, object->default.</summary>
     public double ToDoubleMath()
     {
         switch (Type)
@@ -199,9 +199,17 @@ public readonly struct VbsVariant
     {
         if (Type == VbVarType.Currency) return this;
         double d = ToDoubleMath();
-        if (Math.Abs(d) > 922_337_203_685_477.0)
+        if (double.IsNaN(d) || double.IsInfinity(d) || Math.Abs(d) > 922_337_203_685_477.5807)
             throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
-        return Of(Math.Round((decimal)d, 4, MidpointRounding.ToEven));
+        try
+        {
+            decimal rounded = Math.Round((decimal)d, 4, MidpointRounding.ToEven);
+            return Of(rounded);
+        }
+        catch (OverflowException)
+        {
+            throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
+        }
     }
 
     public bool ToBoolVariant()
@@ -376,14 +384,14 @@ public readonly struct VbsVariant
         return neg ? "-" + result : result;
     }
 
-    /// <summary>String → number. Accepts &amp;H / &amp;O literals; whitespace-trimmed.</summary>
+    /// <summary>String -> number. Accepts &amp;H / &amp;O literals; whitespace-trimmed.</summary>
     public static bool TryParseNumeric(string s, out double value)
     {
         value = 0;
         if (string.IsNullOrWhiteSpace(s)) return false;
         string t = s.Trim();
 
-        if (t.Length > 2 && (t.StartsWith("&H", StringComparison.OrdinalIgnoreCase)))
+        if (t.Length > 2 && t.StartsWith("&H", StringComparison.OrdinalIgnoreCase))
         {
             long v = 0;
             foreach (char c in t[2..])
@@ -402,13 +410,14 @@ public readonly struct VbsVariant
             value = v;
             return true;
         }
-        if (t.Length > 2 && (t.StartsWith("&O", StringComparison.OrdinalIgnoreCase)))
+        if (t.Length > 2 && t.StartsWith("&O", StringComparison.OrdinalIgnoreCase))
         {
             long v = 0;
             foreach (char c in t[2..])
             {
                 if (c is < '0' or > '7') return false;
-                v = v * 8 + (c - '0');
+                try { v = checked(v * 8 + (c - '0')); }
+                catch (OverflowException) { return false; }
             }
             value = v;
             return true;
@@ -419,10 +428,10 @@ public readonly struct VbsVariant
 
 /// <summary>
 /// All VBScript binary/unary operator semantics. Type selection rules:
-/// Currency + Currency → Currency; any Double or String operand → Double;
-/// any Single → Single; otherwise checked Long arithmetic with Integer/Long
+/// Currency + Currency -> Currency; any Double or String operand -> Double;
+/// any Single -> Single; otherwise checked Long arithmetic with Integer/Long
 /// result promotion. Null propagates through everything. Date arithmetic:
-/// Date ± number → Date (days); Date − Date → Double (days); Date + Date → 13.
+/// Date +- number -> Date (days); Date - Date -> Double (days); Date + Date -> 13.
 /// </summary>
 public static class VbsOps
 {
@@ -449,7 +458,7 @@ public static class VbsOps
                 return FromLong(n);
             }
             default:
-                return VbsVariant.Of(-v.ToDoubleMath());   // String etc. → Double
+                return VbsVariant.Of(-v.ToDoubleMath());   // String etc. -> Double
         }
     }
 
@@ -521,7 +530,7 @@ public static class VbsOps
     }
 
     /// <summary>" / " — always floating point: Single if both Single-ish,
-    /// otherwise Double (4/2 → 2 as Double). Division by zero → error 11.</summary>
+    /// otherwise Double (4/2 -> 2 as Double). Division by zero -> error 11.</summary>
     public static VbsVariant Divide(VbsVariant l, VbsVariant r)
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
@@ -547,7 +556,7 @@ public static class VbsOps
         return VbsVariant.Of(l.ToDoubleMath() / d);
     }
 
-    /// <summary>" \\ " — operands rounded (banker's) to Long, integer quotient.</summary>
+    /// <summary>" \ " — operands rounded (banker's) to Long, integer quotient.</summary>
     public static VbsVariant IntDivide(VbsVariant l, VbsVariant r)
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
@@ -570,10 +579,16 @@ public static class VbsOps
     public static VbsVariant Power(VbsVariant l, VbsVariant r)
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
-        return VbsVariant.Of(Math.Pow(l.ToDoubleMath(), r.ToDoubleMath()));
+        double res = Math.Pow(l.ToDoubleMath(), r.ToDoubleMath());
+        if (double.IsNaN(res))
+            throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                "Invalid procedure call or argument");
+        if (double.IsInfinity(res))
+            throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
+        return VbsVariant.Of(res);
     }
 
-    /// <summary>"&amp;" — string concatenation; Null propagates; Empty → "".</summary>
+    /// <summary>"&amp;" — string concatenation; Null propagates; Empty -> "".</summary>
     public static VbsVariant Concat(VbsVariant l, VbsVariant r)
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
@@ -622,7 +637,7 @@ public static class VbsOps
         return VbsVariant.Of(res);
     }
 
-    /// <summary>Is — object identity. Non-object operand → error 424.</summary>
+    /// <summary>Is — object identity. Non-object operand -> error 424.</summary>
     public static VbsVariant IsOp(VbsVariant l, VbsVariant r)
     {
         if (l.Type != VbVarType.Object || r.Type != VbVarType.Object)
@@ -687,7 +702,7 @@ public static class VbsOps
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null)
         {
-            // Null Imp True = True; False Imp Null = True; anything else → Null
+            // Null Imp True = True; False Imp Null = True; anything else -> Null
             if (r.Type == VbVarType.Boolean && r.AsBoolean()) return VbsVariant.Of(true);
             if (l.Type == VbVarType.Boolean && !l.AsBoolean()) return VbsVariant.Of(true);
             return VbsVariant.Null;
@@ -729,6 +744,8 @@ public static class VbsDateUtil
     /// <summary>OLE Automation epoch — the "time only" base.</summary>
     public static readonly DateTime TimeBase = new(1899, 12, 30);
 
+    private const int MaxDateInputLength = 128;
+
     private static readonly string[] _formats =
     {
         "M/d/yyyy H:mm:ss", "M/d/yyyy h:mm:ss tt", "M/d/yyyy H:mm", "M/d/yyyy h:mm tt",
@@ -739,7 +756,7 @@ public static class VbsDateUtil
     public static bool TryParseDate(string s, out DateTime value)
     {
         value = default;
-        if (string.IsNullOrWhiteSpace(s)) return false;
+        if (string.IsNullOrWhiteSpace(s) || s.Length > MaxDateInputLength) return false;
         string t = s.Trim();
         foreach (string fmt in _formats)
         {

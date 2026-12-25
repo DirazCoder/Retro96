@@ -5,8 +5,8 @@ namespace Retro96.Engine.Vbs;
 
 /// <summary>
 /// VBScript 5.0 recursive-descent parser.
-/// Precedence (high→low): ^, unary -, * /, \\, Mod, + -, &amp;, comparisons
-/// (+ Is), Not, And, Or, Xor, Eqv, Imp.
+/// Precedence (high->low): ^ (right-assoc), unary +/-, * /, \, Mod, + -, &amp;,
+/// comparisons (+ Is), Not, And, Or, Xor, Eqv, Imp.
 /// Handles single-line vs block If, Select Case (Is/To/comma lists), all four
 /// Do/Loop forms, While/Wend, For/For Each, the `f x` / `f(x)` / `Call f(x)`
 /// calling conventions, Set vs implicit Let, and Option Explicit placement.
@@ -19,6 +19,16 @@ public sealed class VbsParser
     private int _doDepth, _forDepth, _withDepth;
     private bool _inClass;
     private int _propertyDepth;
+    private bool _sawOptionExplicit;
+
+    [Flags]
+    private enum PropertyAccessorFlags
+    {
+        None = 0,
+        Get = 1,
+        Let = 2,
+        Set = 4
+    }
 
     private VbsParser(IReadOnlyList<VbsToken> tokens) =>
         _tokens = tokens ?? throw new ArgumentNullException(nameof(tokens));
@@ -95,7 +105,7 @@ public sealed class VbsParser
             "Expected identifier", t.Line, t.Column);
     }
 
-    /// <summary>After '.', keywords are legal member names (obj.Step, obj.Error …).</summary>
+    /// <summary>After '.', keywords are legal member names (obj.Step, obj.Error ...).</summary>
     private string ExpectMemberName()
     {
         if (Peek() is VbsIdentifierToken id) { Advance(); return id.Name; }
@@ -118,24 +128,21 @@ public sealed class VbsParser
         {
             if (CheckKw("OPTION"))
             {
+                var t = Peek();
                 if (body.Count > 0)
-                {
-                    var t = Peek();
                     throw Syntax(VbsErrorNumbers.SyntaxError,
                         "Option Explicit must be the first statement", t.Line, t.Column);
-                }
-                // also reject a second Option Explicit
-                var peekNext = Peek(1);
-                if (peekNext is VbsKeywordToken pk && pk.Keyword == "EXPLICIT" && _sawOptionExplicit)
-                {
+                if (_sawOptionExplicit)
                     throw Syntax(VbsErrorNumbers.SyntaxError,
-                        "Option Explicit already specified", peekNext.Line, peekNext.Column);
-                }
-                _sawOptionExplicit = true;
+                        "Option Explicit already specified", t.Line, t.Column);
             }
+
             var stmt = ParseStatementCore();
             body.Add(stmt);
-            if (stmt is VbsSubStatement sub)
+
+            if (stmt is VbsOptionExplicitStatement)
+                _sawOptionExplicit = true;
+            else if (stmt is VbsSubStatement sub)
             {
                 if (!procNames.Add(sub.Name))
                     throw Syntax(VbsErrorNumbers.NameRedefined,
@@ -145,7 +152,6 @@ public sealed class VbsParser
         }
         return new VbsScript(body);
     }
-    private bool _sawOptionExplicit;
 
     // ── Statements ─────────────────────────────────────────────────────────
 
@@ -260,7 +266,7 @@ public sealed class VbsParser
 
     private VbsStmt ParseConst(int line)
     {
-        Advance();   // Const (or already past Public Const via caller? no — caller passes Const intact)
+        ExpectKw("CONST");
         var decls = new List<VbsConstDecl>();
         do
         {
@@ -391,7 +397,7 @@ public sealed class VbsParser
         return new VbsSubStatement(line, name, parameters, body, isFunction);
     }
 
-    /// <summary>`( [ByVal|ByRef] name [, …] )` — shared by Sub/Function and
+    /// <summary>`( [ByVal|ByRef] name [, ...] )` — shared by Sub/Function and
     /// Property Get/Let/Set declarations.</summary>
     private List<VbsParam> ParseParameters()
     {
@@ -436,7 +442,7 @@ public sealed class VbsParser
         return new VbsWithStatement(line, obj, body);
     }
 
-    /// <summary>`.Member…` at statement position inside With — call or
+    /// <summary>`.Member...` at statement position inside With — call or
     /// assignment against the With object.</summary>
     private VbsStmt ParseWithQualifiedStatement(int line, bool isSet)
     {
@@ -468,6 +474,7 @@ public sealed class VbsParser
 
         var members = new List<VbsClassMemberDecl>();
         var memberNames = new Dictionary<string, char>(StringComparer.OrdinalIgnoreCase);
+        var propertyFlags = new Dictionary<string, PropertyAccessorFlags>(StringComparer.OrdinalIgnoreCase);
 
         bool wasInClass = _inClass;
         _inClass = true;
@@ -482,7 +489,7 @@ public sealed class VbsParser
             if (CheckKwPair("END", "CLASS")) { Advance(); Advance(); break; }
 
             members.Add(ParseClassMember(Peek().Line, Peek().Column));
-            RegisterMemberNames(memberNames, members[^1]);
+            RegisterMemberNames(memberNames, propertyFlags, members[^1]);
             ConsumeSeparators();
         }
 
@@ -572,34 +579,52 @@ public sealed class VbsParser
     }
 
     /// <summary>Duplicate member detection (compile error 1041). Kind chars:
-    /// 'F' field, 'M' method, 'P' property accessor — a property may repeat
-    /// its name across Get/Let/Set, nothing else may repeat.</summary>
-    private static void RegisterMemberNames(Dictionary<string, char> names, VbsClassMemberDecl member)
+    /// 'F' field, 'M' method, 'P' property accessor — a property may combine
+    /// distinct Get/Let/Set accessors, but cannot repeat the same accessor.</summary>
+    private static void RegisterMemberNames(
+        Dictionary<string, char> names,
+        Dictionary<string, PropertyAccessorFlags> propertyFlags,
+        VbsClassMemberDecl member)
     {
-        void Add(string name, char kind)
+        void AddNonProperty(string name, char kind)
         {
-            if (names.TryGetValue(name, out char existing))
-            {
-                bool ok = existing == 'P' && kind == 'P';
-                if (!ok)
-                    throw Syntax(VbsErrorNumbers.NameRedefined,
-                        $"Name redefined: '{name}'", member.Line, 0);
-            }
-            else
-                names[name] = kind;
+            if (names.ContainsKey(name))
+                throw Syntax(VbsErrorNumbers.NameRedefined,
+                    $"Name redefined: '{name}'", member.Line, 0);
+            names[name] = kind;
         }
 
         switch (member)
         {
             case VbsClassFieldDecl f:
-                foreach (var d in f.Fields) Add(d.Name, 'F');
+                foreach (var d in f.Fields) AddNonProperty(d.Name, 'F');
                 break;
             case VbsClassMethodDecl m:
-                Add(m.Name, 'M');
+                AddNonProperty(m.Name, 'M');
                 break;
             case VbsClassPropertyDecl p:
-                Add(p.Name, 'P');
+            {
+                if (names.TryGetValue(p.Name, out char existing) && existing != 'P')
+                    throw Syntax(VbsErrorNumbers.NameRedefined,
+                        $"Name redefined: '{p.Name}'", member.Line, 0);
+
+                var flag = p.Kind switch
+                {
+                    VbsPropertyKind.Get => PropertyAccessorFlags.Get,
+                    VbsPropertyKind.Let => PropertyAccessorFlags.Let,
+                    VbsPropertyKind.Set => PropertyAccessorFlags.Set,
+                    _ => PropertyAccessorFlags.None
+                };
+
+                propertyFlags.TryGetValue(p.Name, out var current);
+                if ((current & flag) != 0)
+                    throw Syntax(VbsErrorNumbers.NameRedefined,
+                        $"Name redefined: '{p.Name}'", member.Line, 0);
+
+                names[p.Name] = 'P';
+                propertyFlags[p.Name] = current | flag;
                 break;
+            }
         }
     }
 
@@ -859,15 +884,15 @@ public sealed class VbsParser
     /// <summary>
     /// The shared tail of statement parsing after a callee expression
     /// (`name[.member]*` or a With-qualified `.member` chain):
-    ///   callee = expr                → Let assignment
-    ///   callee(i, …) = expr          → array-element assignment
-    ///   Set callee = expr            → object assignment
-    ///   callee arg1, arg2            → Sub call without parentheses (ByRef works)
-    ///   Call callee(args)            → Sub call (ByRef works)
-    ///   callee(arg)                  → Sub call — ONE parenthesized argument is
+    ///   callee = expr                -> Let assignment
+    ///   callee(i, ...) = expr        -> array-element assignment
+    ///   Set callee = expr            -> object assignment
+    ///   callee arg1, arg2            -> Sub call without parentheses (ByRef works)
+    ///   Call callee(args)            -> Sub call (ByRef works)
+    ///   callee(arg)                  -> Sub call — ONE parenthesized argument is
     ///                                 forced ByVal (the classic quirk)
-    ///   callee(arg, arg2)            → syntax error 1041
-    ///   callee (arg), arg2           → bare call whose first arg is a paren group
+    ///   callee(arg, arg2)            -> syntax error 1041
+    ///   callee (arg), arg2           -> bare call whose first arg is a paren group
     /// </summary>
     private VbsStmt ParseCalleeTail(int line, int col, VbsExpr callee, bool isSet)
     {
@@ -957,7 +982,7 @@ public sealed class VbsParser
         return args;
     }
 
-    // ── Expressions (precedence climbing, high → low) ──────────────────────
+    // ── Expressions (precedence climbing, high -> low) ──────────────────────
 
     private VbsExpr ParseExpression() => ParseImp();
 
@@ -1108,16 +1133,22 @@ public sealed class VbsParser
     private VbsExpr ParsePower()
     {
         var l = ParseUnary();
-        while (CheckPunct("^"))
+        if (CheckPunct("^"))
         {
+            int line = Peek().Line;
             Advance();
-            l = new VbsBinaryExpr(l.Line, "^", l, ParseUnary());
+            return new VbsBinaryExpr(line, "^", l, ParsePower());
         }
         return l;
     }
 
     private VbsExpr ParseUnary()
     {
+        if (CheckPunct("+"))
+        {
+            Advance();
+            return ParseUnary();
+        }
         if (CheckPunct("-"))
         {
             int line = Peek().Line;

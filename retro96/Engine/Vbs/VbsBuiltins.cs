@@ -111,16 +111,25 @@ public static class VbsBuiltins
     }
 
     /// <summary>vbBinaryCompare / vbTextCompare argument → StringComparison.</summary>
-    private static StringComparison Cmp(VbsVariant[] a, int i) =>
-        i < a.Length && a[i].Type != VbVarType.Empty && a[i].ToLongMath() == 1
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
+    private static StringComparison Cmp(VbsVariant[] a, int i)
+    {
+        if (i >= a.Length || a[i].Type == VbVarType.Empty)
+            return StringComparison.Ordinal;
+        long mode = a[i].ToLongMath();
+        return mode switch
+        {
+            0 => StringComparison.Ordinal,
+            1 => StringComparison.OrdinalIgnoreCase,
+            _ => throw Err5()
+        };
+    }
 
     // ── Constants ───────────────────────────────────────────────────────────
 
     private static void RegisterConstants()
     {
         void C(string n, short v) => Constants[n] = VbsVariant.Of(v);
+        void CL(string n, int v) => Constants[n] = VbsVariant.Of(v);
         void CS(string n, string v) => Constants[n] = VbsVariant.Of(v);
 
         // Control characters
@@ -140,13 +149,16 @@ public static class VbsBuiltins
         C("vbUseSystem", 0); C("vbFirstJan1", 1);
         C("vbFirstFourDays", 2); C("vbFirstFullWeek", 3);
 
-        // MsgBox buttons
+        // MsgBox buttons & options
         C("vbOKOnly", 0); C("vbOKCancel", 1); C("vbAbortRetryIgnore", 2);
         C("vbYesNoCancel", 3); C("vbYesNo", 4); C("vbRetryCancel", 5);
         C("vbCritical", 16); C("vbQuestion", 32); C("vbExclamation", 48); C("vbInformation", 64);
         C("vbDefaultButton1", 0); C("vbDefaultButton2", 256);
         C("vbDefaultButton3", 512); C("vbDefaultButton4", 768);
         C("vbApplicationModal", 0); C("vbSystemModal", 4096);
+        CL("vbMsgBoxHelpButton", 16384);
+        CL("vbMsgBoxRight", 524288);
+        CL("vbMsgBoxRtlReading", 1048576);
 
         // MsgBox results
         C("vbOK", 1); C("vbCancel", 2); C("vbAbort", 3); C("vbRetry", 4);
@@ -162,6 +174,13 @@ public static class VbsBuiltins
         // FormatDateTime named formats
         C("vbGeneralDate", 0); C("vbLongDate", 1); C("vbShortDate", 2);
         C("vbLongTime", 3); C("vbShortTime", 4);
+
+        // File attributes
+        C("vbNormal", 0); C("vbReadOnly", 1); C("vbHidden", 2); C("vbSystem", 4);
+        C("vbVolume", 8); C("vbDirectory", 16); C("vbArchive", 32);
+
+        // CallByName call types
+        C("vbMethod", 1); C("vbGet", 2); C("vbLet", 4); C("vbSet", 8);
 
         // TriState
         C("vbUseDefault", -2); C("vbTrue", -1); C("vbFalse", 0);
@@ -211,10 +230,18 @@ public static class VbsBuiltins
         long n = v.ToLongMath();
         if (n < 0)
         {
-            ulong masked = v.Type == VbVarType.Integer ? (ushort)(short)n : (uint)(int)n;
+            if (v.Type == VbVarType.Integer)
+            {
+                ushort u16 = (ushort)(short)Math.Clamp(n, short.MinValue, short.MaxValue);
+                return radix == 16
+                    ? u16.ToString("X")
+                    : Convert.ToString(u16, 8).ToUpperInvariant();
+            }
+
+            uint u32 = (uint)(int)Math.Clamp(n, int.MinValue, int.MaxValue);
             return radix == 16
-                ? masked.ToString("X")
-                : Convert.ToString((long)masked, radix).ToUpperInvariant();
+                ? u32.ToString("X")
+                : Convert.ToString(u32, 8).ToUpperInvariant();
         }
         return radix == 16
             ? n.ToString("X")
@@ -274,9 +301,8 @@ public static class VbsBuiltins
             return VbsVariant.Of(s.Substring(begin, count));
         };
 
-        // InStr([start,] s1, s2 [, compare]) — the 3-argument form is the
-        // classic ambiguity: a STRING first argument means (s1, s2, compare),
-        // a numeric one means (start, s1, s2).
+        // InStr([start,] s1, s2 [, compare]) — when 3 args are passed and the
+        // 1st arg is a string, treat as (s1, s2, compare); otherwise (start, s1, s2).
         Table["InStr"] = (ctx, a) =>
         {
             long start = 1;
@@ -313,7 +339,7 @@ public static class VbsBuiltins
         };
 
         // InStrRev(s1, s2 [, start] [, compare]) — start is 1-based; -1 (or
-        // omitted) searches from the end.
+        // omitted) searches from the end; 0 or < -1 raises Invalid procedure call.
         Table["InStrRev"] = (ctx, a) =>
         {
             if (a.Length < 2) throw Err5();
@@ -325,14 +351,13 @@ public static class VbsBuiltins
 
             if (a.Length == 3)
             {
-                // 3-arg ambiguity: 0/1 is a compare mode, anything else a start
-                long third = a[2].Type == VbVarType.Empty ? -1 : a[2].ToLongMath();
-                if (third is 0 or 1) cmp = Cmp(a, 2);
-                else start = third;
+                start = a[2].Type == VbVarType.Empty ? -1 : a[2].ToLongMath();
+                if (start == 0 || start < -1) throw Err5();
             }
             else if (a.Length >= 4)
             {
                 start = L(a, 2, -1);
+                if (start == 0 || start < -1) throw Err5();
                 cmp = Cmp(a, 3);
             }
 
@@ -356,7 +381,7 @@ public static class VbsBuiltins
             long start = L(a, 3, 1);
             long count = L(a, 4, -1);
             StringComparison cmp = Cmp(a, 5);
-            if (start < 1) throw Err5();
+            if (start < 1 || count < -1) throw Err5();
             if (start > expr.Length) return VbsVariant.Of("");
 
             string head = expr[..(int)(start - 1)];
@@ -684,11 +709,11 @@ public static class VbsBuiltins
             {
                 DateTime r = iv switch
                 {
-                    "yyyy" => d.AddYears((int)n),
-                    "q" => d.AddMonths((int)(3 * n)),
-                    "m" => d.AddMonths((int)n),
+                    "yyyy" => d.AddYears(checked((int)n)),
+                    "q" => d.AddMonths(checked((int)(3L * n))),
+                    "m" => d.AddMonths(checked((int)n)),
                     "y" or "d" or "w" => d.AddDays(n),
-                    "ww" => d.AddDays(7 * n),
+                    "ww" => d.AddDays(7.0 * n),
                     "h" => d.AddHours(n),
                     "n" => d.AddMinutes(n),
                     "s" => d.AddSeconds(n),
@@ -697,6 +722,8 @@ public static class VbsBuiltins
                 return VbsVariant.Of(r);
             }
             catch (ArgumentOutOfRangeException)
+            { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
+            catch (OverflowException)
             { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
             catch (ArgumentException)
             { throw Err5(); }
@@ -721,10 +748,10 @@ public static class VbsBuiltins
                        ((d2.Month - 1) / 3 - (d1.Month - 1) / 3),
                 "m" => (d2.Year - d1.Year) * 12 + (d2.Month - d1.Month),
                 "y" or "d" => (long)(d2.Date - d1.Date).TotalDays,
-                // "w": occurrences of date1's weekday; "ww": calendar weeks
-                // measured from firstdayofweek — both count STRICTLY after d1.
+                // "w": occurrences of date1's weekday strictly after d1 up to d2.
                 "w" => CountWeekday(d1.DayOfWeek, d1, d2),
-                "ww" => CountWeekday((DayOfWeek)((firstDay - 1 + 7) % 7), d1, d2),
+                // "ww": calendar weeks between start-of-week boundaries.
+                "ww" => CountCalendarWeeks(d1, d2, (DayOfWeek)((firstDay - 1) % 7)),
                 "h" => (long)(d2 - d1).TotalHours,
                 "n" => (long)(d2 - d1).TotalMinutes,
                 "s" => (long)(d2 - d1).TotalSeconds,
@@ -888,16 +915,28 @@ public static class VbsBuiltins
         return s;
     }
 
-    /// <summary>Occurrences of `target` weekday STRICTLY after d1 and up to d2
-    /// — the shared core of DateDiff "w" and "ww".</summary>
+    /// <summary>Occurrences of `target` weekday STRICTLY after d1 and up to d2.</summary>
     private static long CountWeekday(DayOfWeek target, DateTime d1, DateTime d2)
     {
         int days = (int)(d2.Date - d1.Date).TotalDays;
         if (days <= 0) return 0;
         int offset = ((int)target - (int)d1.DayOfWeek + 7) % 7;
-        if (offset == 0) offset = 7;   // strictly after d1
+        if (offset == 0) offset = 7;
         if (days < offset) return 0;
         return 1 + (days - offset) / 7;
+    }
+
+    private static DateTime StartOfWeek(DateTime d, DayOfWeek firstDay)
+    {
+        int diff = ((int)d.DayOfWeek - (int)firstDay + 7) % 7;
+        return d.Date.AddDays(-diff);
+    }
+
+    private static long CountCalendarWeeks(DateTime d1, DateTime d2, DayOfWeek firstDay)
+    {
+        DateTime w1 = StartOfWeek(d1, firstDay);
+        DateTime w2 = StartOfWeek(d2, firstDay);
+        return (long)((w2 - w1).TotalDays / 7);
     }
 
     private static int WeekOfYear(DateTime d, int firstDayOfWeek, int firstWeekRule)
@@ -981,7 +1020,7 @@ public static class VbsBuiltins
             string prompt = Need1(a).ToStringVariant();
             int buttons = (int)L(a, 1, 0);
             string title = a.Length > 2 ? S(a[2]) : "";
-            var result = ctx.Host.MsgBox(prompt, (VbsMsgBoxButtons)(buttons & 0xF), title);
+            var result = ctx.Host.MsgBox(prompt, (VbsMsgBoxButtons)buttons, title);
             return VbsVariant.Of((int)result);
         };
 

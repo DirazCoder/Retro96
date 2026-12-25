@@ -30,36 +30,50 @@ internal sealed class VbsClass
 
     public static VbsClass Build(VbsClassStatement decl)
     {
+        ArgumentNullException.ThrowIfNull(decl);
+
         var cls = new VbsClass { Name = decl.Name };
+        var declaredNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var member in decl.Members)
         {
             switch (member)
             {
                 case VbsClassFieldDecl f:
                     foreach (var d in f.Fields)
-                        cls.Fields.Add(new VbsClassField(d.Name, d.Bounds, d.IsArray, f.IsPublic));
+                    {
+                        if (!declaredNames.Add(d.Name))
+                            Duplicate(d.Name, f.Line);
+                        cls.Fields.Add(new VbsClassField(d.Name, d.Bounds.ToList(), d.IsArray, f.IsPublic));
+                    }
                     break;
 
                 case VbsClassMethodDecl m:
                 {
                     var proc = new VbsProcedure(m.Name, m.IsFunction,
-                        m.Params.Select(p => (p.Name, p.ByVal)).ToList(), m.Body);
+                        m.Params.Select(p => (p.Name, p.ByVal)).ToList(), m.Body.ToList());
                     if (m.Name.Equals("Class_Initialize", StringComparison.OrdinalIgnoreCase))
                     {
                         if (cls.Initialize != null)
-                            throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
-                                $"Name redefined: '{m.Name}'", m.Line);
+                            Duplicate(m.Name, m.Line);
+                        if (m.IsFunction || m.Params.Count > 0)
+                            throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                                "Class_Initialize cannot take arguments or be a Function", m.Line);
                         cls.Initialize = proc;
                     }
                     else if (m.Name.Equals("Class_Terminate", StringComparison.OrdinalIgnoreCase))
                     {
                         if (cls.Terminate != null)
-                            throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
-                                $"Name redefined: '{m.Name}'", m.Line);
+                            Duplicate(m.Name, m.Line);
+                        if (m.IsFunction || m.Params.Count > 0)
+                            throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                                "Class_Terminate cannot take arguments or be a Function", m.Line);
                         cls.Terminate = proc;
                     }
                     else
                     {
+                        if (cls.Properties.ContainsKey(m.Name) || !declaredNames.Add(m.Name))
+                            Duplicate(m.Name, m.Line);
                         cls.Methods[m.Name] = new VbsClassMethod(proc, m.IsPublic);
                     }
                     break;
@@ -67,6 +81,10 @@ internal sealed class VbsClass
 
                 case VbsClassPropertyDecl p:
                 {
+                    if (cls.Methods.ContainsKey(p.Name))
+                        Duplicate(p.Name, p.Line);
+                    declaredNames.Add(p.Name);
+
                     if (!cls.Properties.TryGetValue(p.Name, out var prop))
                     {
                         prop = new VbsClassProperty();
@@ -75,7 +93,7 @@ internal sealed class VbsClass
                     // A Get is function-like (the property name is its return
                     // variable); Let/Set are Sub-like, value as last parameter.
                     var proc = new VbsProcedure(p.Name, p.Kind == VbsPropertyKind.Get,
-                        p.Params.Select(pr => (pr.Name, pr.ByVal)).ToList(), p.Body);
+                        p.Params.Select(pr => (pr.Name, pr.ByVal)).ToList(), p.Body.ToList());
                     var slot = new VbsClassMethod(proc, p.IsPublic);
                     switch (p.Kind)
                     {
@@ -141,8 +159,8 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsIndexedPropertyAs
 
     internal VbsClassInstance(VbsClass cls, VbsInterpreter interpreter)
     {
-        _class = cls;
-        _interpreter = interpreter;
+        _class = cls ?? throw new ArgumentNullException(nameof(cls));
+        _interpreter = interpreter ?? throw new ArgumentNullException(nameof(interpreter));
     }
 
     public string VbsTypeName => _class.Name;
@@ -180,7 +198,11 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsIndexedPropertyAs
     {
         if (Fields.TryGetValue(name, out var cell))
         {
-            if (!CanAccess(_fieldIsPublic[name])) { value = default; return false; }
+            if (!_fieldIsPublic.TryGetValue(name, out bool isPub) || !CanAccess(isPub))
+            {
+                value = default;
+                return false;
+            }
             value = cell.Value;
             return true;
         }
@@ -206,7 +228,8 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsIndexedPropertyAs
     {
         if (Fields.TryGetValue(name, out var cell))
         {
-            if (!CanAccess(_fieldIsPublic[name])) return false;
+            if (!_fieldIsPublic.TryGetValue(name, out bool isPub) || !CanAccess(isPub))
+                return false;
             cell.Value = value;
             return true;
         }
@@ -249,7 +272,7 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsIndexedPropertyAs
         return false;
     }
 
-    /// <summary>`obj.Prop(i) = v` / `Set obj.Prop(i) = o` → Property Let/Set
+    /// <summary>`obj.Prop(i) = v` / `Set obj.Prop(i) = o` -> Property Let/Set
     /// with indices; the value is the accessor's LAST parameter.</summary>
     public bool TryAssignIndexed(string name, VbsVariant[] indices, VbsVariant value, bool isSet)
     {

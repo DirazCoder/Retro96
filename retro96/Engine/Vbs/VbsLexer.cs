@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Text;
 
 namespace Retro96.Engine.Vbs;
 
@@ -55,7 +56,11 @@ public sealed class VbsLexer
             LexPunct();
         }
 
-        if (_lineHasToken && !_continuation)
+        if (_continuation)
+            throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError,
+                "Invalid character '_'", _line, _col);
+
+        if (_lineHasToken)
             _tokens.Add(new VbsEndOfLineToken(_line, _col));
         _tokens.Add(new VbsEofToken(_line, _col));
         return _tokens;
@@ -74,13 +79,15 @@ public sealed class VbsLexer
     /// continues the statement onto the next physical line.</summary>
     private void LexContinuation()
     {
+        int startCol = _col;
         int j = _pos + 1;
         while (j < _s.Length && (_s[j] == ' ' || _s[j] == '\t')) j++;
-        if (j < _s.Length && _s[j] is not ('\n' or '\r'))
-            throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError, "Invalid character '_'", _line, _col);
+        if (j >= _s.Length || _s[j] is not ('\n' or '\r'))
+            throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError,
+                "Invalid character '_'", _line, startCol);
         _col += j - _pos;
         _pos = j;
-        _continuation = true;   // the upcoming newline must NOT emit an EOL token
+        _continuation = true;
     }
 
     private bool AtStatementStart =>
@@ -113,7 +120,7 @@ public sealed class VbsLexer
     {
         int line = _line, col = _col;
         _pos++; _col++;
-        var sb = new System.Text.StringBuilder();
+        var sb = new StringBuilder();
         while (true)
         {
             if (_pos >= _s.Length || _s[_pos] is '\n' or '\r')
@@ -122,7 +129,7 @@ public sealed class VbsLexer
             char c = _s[_pos];
             if (c == '"')
             {
-                if (_pos + 1 < _s.Length && _s[_pos + 1] == '"')   // "" → escaped quote
+                if (_pos + 1 < _s.Length && _s[_pos + 1] == '"')   // "" -> escaped quote
                 {
                     sb.Append('"');
                     _pos += 2; _col += 2;
@@ -168,22 +175,24 @@ public sealed class VbsLexer
     {
         int line = _line, col = _col;
         _pos += 2; _col += 2;   // skip &H / &O
-        long value = 0;
+        ulong value = 0;
         int digits = 0;
+        const ulong maxVal = 0xFFFFFFFFUL;
         while (_pos < _s.Length && IsRadixDigit(_s[_pos], radix))
         {
             int d = DigitValue(_s[_pos]);
-            try { value = checked(value * radix + d); }
-            catch (OverflowException)
-            { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
+            if (value > (maxVal - (ulong)d) / (ulong)radix)
+                throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow", line);
+            value = value * (ulong)radix + (ulong)d;
             digits++; _pos++; _col++;
         }
         if (digits == 0)
             throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError, "Invalid number", line, col);
-        _tokens.Add(new VbsLiteralToken(
-            value is >= short.MinValue and <= short.MaxValue
-                ? VbsVariant.Of((short)value)
-                : VbsVariant.Of((int)value), line, col));
+
+        VbsVariant lit = value <= 0xFFFFUL
+            ? VbsVariant.Of((short)(ushort)value)
+            : VbsVariant.Of((int)(uint)value);
+        _tokens.Add(new VbsLiteralToken(lit, line, col));
         _lineHasToken = true;
     }
 
@@ -212,7 +221,8 @@ public sealed class VbsLexer
 
         if (_pos < _s.Length && (_s[_pos] is 'e' or 'E'))
         {
-            int save = _pos;
+            int savePos = _pos;
+            int saveCol = _col;
             _pos++; _col++;
             if (_pos < _s.Length && (_s[_pos] is '+' or '-')) { _pos++; _col++; }
             if (_pos < _s.Length && char.IsDigit(_s[_pos]))
@@ -220,17 +230,23 @@ public sealed class VbsLexer
                 isFloat = true;
                 while (_pos < _s.Length && char.IsDigit(_s[_pos])) { _pos++; _col++; }
             }
-            else { _pos = save; _col -= _pos - save; }
+            else
+            {
+                _pos = savePos;
+                _col = saveCol;
+            }
         }
 
         string text = _s[start.._pos];
         VbsVariant value;
         if (isFloat)
         {
-            value = VbsVariant.Of(double.Parse(text, NumberStyles.Float,
-                CultureInfo.InvariantCulture));
+            double d = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+            if (double.IsInfinity(d))
+                throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow", line);
+            value = VbsVariant.Of(d);
         }
-        else if (long.TryParse(text, out long lv))
+        else if (long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long lv))
         {
             value = lv is >= short.MinValue and <= short.MaxValue
                 ? VbsVariant.Of((short)lv)
@@ -240,8 +256,10 @@ public sealed class VbsLexer
         }
         else
         {
-            value = VbsVariant.Of(double.Parse(text, NumberStyles.Float,
-                CultureInfo.InvariantCulture));
+            double d = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+            if (double.IsInfinity(d))
+                throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow", line);
+            value = VbsVariant.Of(d);
         }
         _tokens.Add(new VbsLiteralToken(value, line, col));
         _lineHasToken = true;

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Text;
 using System.Threading;
 
 namespace Retro96.Engine.Vbs;
@@ -52,63 +53,81 @@ public sealed class VbsErrObject : IVbsDispatchObject
 
     public string VbsTypeName => "ErrObject";
 
+    private static int ToInt32Checked(VbsVariant v)
+    {
+        long val = v.ToLongMath();
+        if (val is < int.MinValue or > int.MaxValue)
+            throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
+        return (int)val;
+    }
+
     public bool TryGetMember(string name, out VbsVariant value)
     {
-        switch (name.ToLowerInvariant())
-        {
-            case "number": value = VbsVariant.FromLong(Number); return true;
-            case "description": value = VbsVariant.Of(Description); return true;
-            case "source": value = VbsVariant.Of(Source); return true;
-            case "helpfile": value = VbsVariant.Of(HelpFile); return true;
-            case "helpcontext": value = VbsVariant.FromLong(HelpContext); return true;
-        }
+        if (name.Equals("Number", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.FromLong(Number); return true; }
+        if (name.Equals("Description", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(Description); return true; }
+        if (name.Equals("Source", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(Source); return true; }
+        if (name.Equals("HelpFile", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.Of(HelpFile); return true; }
+        if (name.Equals("HelpContext", StringComparison.OrdinalIgnoreCase))
+        { value = VbsVariant.FromLong(HelpContext); return true; }
+
         value = default;
         return false;
     }
 
     public bool TrySetMember(string name, VbsVariant value)
     {
-        switch (name.ToLowerInvariant())
-        {
-            case "number": Number = checked((int)value.ToLongMath()); return true;
-            case "description": Description = value.ToStringVariant(); return true;
-            case "source": Source = value.ToStringVariant(); return true;
-            case "helpfile": HelpFile = value.ToStringVariant(); return true;
-            case "helpcontext": HelpContext = checked((int)value.ToLongMath()); return true;
-        }
+        if (name.Equals("Number", StringComparison.OrdinalIgnoreCase))
+        { Number = ToInt32Checked(value); return true; }
+        if (name.Equals("Description", StringComparison.OrdinalIgnoreCase))
+        { Description = value.ToStringVariant(); return true; }
+        if (name.Equals("Source", StringComparison.OrdinalIgnoreCase))
+        { Source = value.ToStringVariant(); return true; }
+        if (name.Equals("HelpFile", StringComparison.OrdinalIgnoreCase))
+        { HelpFile = value.ToStringVariant(); return true; }
+        if (name.Equals("HelpContext", StringComparison.OrdinalIgnoreCase))
+        { HelpContext = ToInt32Checked(value); return true; }
+
         return false;
     }
 
     public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
     {
         result = VbsVariant.Empty;
-        switch (name.ToLowerInvariant())
+        if (name.Equals("Clear", StringComparison.OrdinalIgnoreCase))
         {
-            case "clear":
-                Clear();
-                return true;
-
-            // Raise number, source, description, helpfile, helpcontext
-            case "raise":
-                if (args.Length == 0)
-                    throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
-                        "Invalid procedure call or argument");
-                int number = checked((int)args[0].ToLongMath());
-                string source = args.Length > 1 ? args[1].ToStringVariant() : "";
-                string desc = args.Length > 2 && args[2].Type != VbVarType.Empty
-                    ? args[2].ToStringVariant()
-                    : VbsErrorNumbers.Describe(number);
-                string helpFile = args.Length > 3 && args[3].Type != VbVarType.Empty
-                    ? args[3].ToStringVariant() : "";
-                int helpContext = args.Length > 4 && args[4].Type != VbVarType.Empty
-                    ? checked((int)args[4].ToLongMath()) : 0;
-                Number = number;
-                Description = desc;
-                Source = source;
-                HelpFile = helpFile;
-                HelpContext = helpContext;
-                throw new VbsRuntimeException(number, desc, errSource: source);
+            Clear();
+            return true;
         }
+
+        if (name.Equals("Raise", StringComparison.OrdinalIgnoreCase))
+        {
+            if (args.Length == 0)
+                throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                    "Invalid procedure call or argument");
+
+            int number = ToInt32Checked(args[0]);
+            string source = args.Length > 1 && args[1].Type != VbVarType.Empty
+                ? args[1].ToStringVariant() : "";
+            string desc = args.Length > 2 && args[2].Type != VbVarType.Empty
+                ? args[2].ToStringVariant()
+                : VbsErrorNumbers.Describe(number);
+            string helpFile = args.Length > 3 && args[3].Type != VbVarType.Empty
+                ? args[3].ToStringVariant() : "";
+            int helpContext = args.Length > 4 && args[4].Type != VbVarType.Empty
+                ? ToInt32Checked(args[4]) : 0;
+
+            Number = number;
+            Description = desc;
+            Source = source;
+            HelpFile = helpFile;
+            HelpContext = helpContext;
+            throw new VbsRuntimeException(number, desc, errSource: source);
+        }
+
         return false;
     }
 
@@ -187,8 +206,8 @@ public sealed class VbsGetRefObject : IVbsDispatchObject
 
     internal VbsGetRefObject(VbsInterpreter interpreter, VbsProcedure proc)
     {
-        _interpreter = interpreter;
-        _proc = proc;
+        _interpreter = interpreter ?? throw new ArgumentNullException(nameof(interpreter));
+        _proc = proc ?? throw new ArgumentNullException(nameof(proc));
     }
 
     /// <summary>The referenced procedure's name.</summary>
@@ -198,7 +217,7 @@ public sealed class VbsGetRefObject : IVbsDispatchObject
 
     public bool TryGetMember(string name, out VbsVariant value)
     {
-        if (name.ToLowerInvariant() == "name")
+        if (name.Equals("Name", StringComparison.OrdinalIgnoreCase))
         {
             value = VbsVariant.Of(_proc.Name);
             return true;
@@ -234,9 +253,10 @@ public sealed class VbsGetRefObject : IVbsDispatchObject
 public sealed class VbsDebugObject : IVbsDispatchObject
 {
     private readonly IVbsScriptHost _host;
-    private readonly System.Text.StringBuilder _pending = new();
+    private readonly StringBuilder _pending = new();
 
-    internal VbsDebugObject(IVbsScriptHost host) => _host = host;
+    internal VbsDebugObject(IVbsScriptHost host) =>
+        _host = host ?? throw new ArgumentNullException(nameof(host));
 
     public string VbsTypeName => "Debug";
 
@@ -252,17 +272,18 @@ public sealed class VbsDebugObject : IVbsDispatchObject
     public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
     {
         result = VbsVariant.Empty;
-        switch (name.ToLowerInvariant())
+        if (name.Equals("Write", StringComparison.OrdinalIgnoreCase))
         {
-            case "write":
-                _pending.Append(ArgText(args));
-                return true;
-            case "writeline":
-            case "print":   // Debug.Print = WriteLine in classic VB
-                _pending.Append(ArgText(args));
-                _host.WriteLine(_pending.ToString());
-                _pending.Clear();
-                return true;
+            _pending.Append(ArgText(args));
+            return true;
+        }
+        if (name.Equals("WriteLine", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Print", StringComparison.OrdinalIgnoreCase))
+        {
+            _pending.Append(ArgText(args));
+            _host.WriteLine(_pending.ToString());
+            _pending.Clear();
+            return true;
         }
         return false;
     }
@@ -286,19 +307,22 @@ public class WshStyleVbsHost : SandboxedVbsHost
     private sealed class WshScriptObject : IVbsDispatchObject
     {
         private readonly IVbsScriptHost _host;
-        public WshScriptObject(IVbsScriptHost host) => _host = host;
+        public WshScriptObject(IVbsScriptHost host) =>
+            _host = host ?? throw new ArgumentNullException(nameof(host));
 
         public string VbsTypeName => "WScript";
 
         public bool TryGetMember(string name, out VbsVariant value)
         {
-            switch (name.ToLowerInvariant())
-            {
-                case "scriptengine": value = VbsVariant.Of("VBScript"); return true;
-                case "scriptenginemajorversion": value = VbsVariant.Of(VbsBuiltins.EngineMajor); return true;
-                case "scriptengineminorversion": value = VbsVariant.Of(VbsBuiltins.EngineMinor); return true;
-                case "scriptenginebuildversion": value = VbsVariant.Of(VbsBuiltins.EngineBuild); return true;
-            }
+            if (name.Equals("ScriptEngine", StringComparison.OrdinalIgnoreCase))
+            { value = VbsVariant.Of("VBScript"); return true; }
+            if (name.Equals("ScriptEngineMajorVersion", StringComparison.OrdinalIgnoreCase))
+            { value = VbsVariant.Of(VbsBuiltins.EngineMajor); return true; }
+            if (name.Equals("ScriptEngineMinorVersion", StringComparison.OrdinalIgnoreCase))
+            { value = VbsVariant.Of(VbsBuiltins.EngineMinor); return true; }
+            if (name.Equals("ScriptEngineBuildVersion", StringComparison.OrdinalIgnoreCase))
+            { value = VbsVariant.Of(VbsBuiltins.EngineBuild); return true; }
+
             value = default;
             return false;
         }
@@ -308,26 +332,50 @@ public class WshStyleVbsHost : SandboxedVbsHost
         public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
         {
             result = VbsVariant.Empty;
-            switch (name.ToLowerInvariant())
+            if (name.Equals("Echo", StringComparison.OrdinalIgnoreCase))
             {
-                case "echo":
-                    foreach (var a in args)
-                        _host.WriteLine(a.Type == VbVarType.Null ? "" : a.ToStringVariant());
-                    return true;
-
-                case "quit":
-                    int code = args.Length > 0 ? checked((int)args[0].ToLongMath()) : 0;
-                    throw new VbsQuitException(code);
-
-                case "sleep":
-                    if (args.Length > 0)
-                    {
-                        int ms = checked((int)args[0].ToLongMath());
-                        Thread.Sleep(Math.Clamp(ms, 0, 10_000));
-                    }
-                    return true;
+                if (args.Length == 0)
+                {
+                    _host.WriteLine("");
+                }
+                else
+                {
+                    var parts = new string[args.Length];
+                    for (int i = 0; i < args.Length; i++)
+                        parts[i] = args[i].Type == VbVarType.Null ? "" : args[i].ToStringVariant();
+                    _host.WriteLine(string.Join(" ", parts));
+                }
+                return true;
             }
+
+            if (name.Equals("Quit", StringComparison.OrdinalIgnoreCase))
+            {
+                int code = args.Length > 0 ? ToInt32Checked(args[0]) : 0;
+                throw new VbsQuitException(code);
+            }
+
+            if (name.Equals("Sleep", StringComparison.OrdinalIgnoreCase))
+            {
+                if (args.Length > 0)
+                {
+                    long ms = args[0].ToLongMath();
+                    if (ms < 0)
+                        throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                            "Invalid procedure call or argument");
+                    Thread.Sleep((int)Math.Min(ms, 10_000));
+                }
+                return true;
+            }
+
             return false;
+        }
+
+        private static int ToInt32Checked(VbsVariant v)
+        {
+            long val = v.ToLongMath();
+            if (val is < int.MinValue or > int.MaxValue)
+                throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
+            return (int)val;
         }
 
         public bool TryGetDefault(out VbsVariant value) { value = default; return false; }

@@ -1,0 +1,74 @@
+[
+  {
+    "name": "arithmetic",
+    "medianMs": 5.429,
+    "minMs": 5.378,
+    "maxMs": 6.955,
+    "allocMb": 0.001,
+    "tier": "Jit"
+  },
+  {
+    "name": "calls",
+    "medianMs": 89.457,
+    "minMs": 87.308,
+    "maxMs": 95.763,
+    "allocMb": 7.635,
+    "tier": "Jit"
+  },
+  {
+    "name": "recursion",
+    "medianMs": 28.063,
+    "minMs": 27.637,
+    "maxMs": 29.796,
+    "allocMb": 0.038,
+    "tier": "Jit"
+  },
+  {
+    "name": "closures",
+    "medianMs": 154.62,
+    "minMs": 145.955,
+    "maxMs": 156.213,
+    "allocMb": 17.178,
+    "tier": "Jit"
+  },
+  {
+    "name": "properties",
+    "medianMs": 16.12,
+    "minMs": 16.003,
+    "maxMs": 16.661,
+    "allocMb": 0.005,
+    "tier": "Jit"
+  },
+  {
+    "name": "globals",
+    "medianMs": 2.646,
+    "minMs": 2.644,
+    "maxMs": 2.666,
+    "allocMb": 0.001,
+    "tier": "Jit"
+  },
+  {
+    "name": "arrays",
+    "medianMs": 142.859,
+    "minMs": 141.122,
+    "maxMs": 144.907,
+    "allocMb": 0.772,
+    "tier": "Jit"
+  },
+  {
+    "name": "strings",
+    "medianMs": 32.142,
+    "minMs": 31.424,
+    "maxMs": 33.544,
+    "allocMb": 19.217,
+    "tier": "Jit"
+  },
+  {
+    "name": "dom",
+    "medianMs": 33.968,
+    "minMs": 32.959,
+    "maxMs": 34.162,
+    "allocMb": 2.861,
+    "tier": "Jit"
+  }
+]
