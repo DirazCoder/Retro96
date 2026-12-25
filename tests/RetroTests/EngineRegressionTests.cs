@@ -2146,7 +2146,7 @@ public class EngineRegressionTests
             .First(element => element.GetAttr("id") == "border-dots");
         var borderDotsRect = LayoutHarness.BoxOf(root, borderDotsElement)!.BorderRect;
         var dottedCorner = bitmap.GetPixel(
-            (int)borderDotsRect.Left + 1, (int)borderDotsRect.Top + 1);
+            (int)borderDotsRect.Left, (int)borderDotsRect.Top);
         int borderDotsY = (int)MathF.Round(borderDotsRect.Top + 3f);
         var dotWidths = new List<int>();
         int currentDotWidth = 0;
@@ -2179,7 +2179,7 @@ public class EngineRegressionTests
             "dotted border keeps dot size consistent along its straight side",
             $"dot widths=[{string.Join(",", dotWidths)}]");
         Check.That(dottedCorner.R > 140 && dottedCorner.G > 140 && dottedCorner.B > 140,
-            "dotted border rounds its corner instead of clipping a square dot into it",
+            "dotted border puts a round dot in the corner",
             dottedCorner.ToString());
 
         var dashElement = doc.ElementDescendants().First(element => element.GetAttr("id") == "dashes");

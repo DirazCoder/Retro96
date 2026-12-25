@@ -2075,22 +2075,6 @@ public class Renderer : IDisposable
         Color leftColor = BorderColorFor(BorderColorOrBlack(style.BorderLeftColor),
             style.BorderLeftStyle, style.OwnBorderLeftStyle, isTableCell, localBackground);
 
-        if (box.BorderTop > 0f &&
-            box.BorderTop.Equals(box.BorderRight) &&
-            box.BorderTop.Equals(box.BorderBottom) &&
-            box.BorderTop.Equals(box.BorderLeft) &&
-            style.BorderTopStyle == style.BorderRightStyle &&
-            style.BorderTopStyle == style.BorderBottomStyle &&
-            style.BorderTopStyle == style.BorderLeftStyle &&
-            topColor.Equals(rightColor) &&
-            topColor.Equals(bottomColor) &&
-            topColor.Equals(leftColor) &&
-            style.BorderTopStyle == BorderStyleValue.Dotted)
-        {
-            PaintPatternedBorder(g, borderRect, box.BorderTop, style.BorderTopStyle, topColor);
-            return;
-        }
-
         if (box.BorderTop >= 3f &&
             box.BorderTop.Equals(box.BorderRight) &&
             box.BorderTop.Equals(box.BorderBottom) &&
@@ -2213,17 +2197,6 @@ public class Renderer : IDisposable
     private static bool SameBorderEdge(float widthA, BorderStyleValue styleA, Color colorA,
         float widthB, BorderStyleValue styleB, Color colorB) =>
         widthA.Equals(widthB) && styleA == styleB && colorA.Equals(colorB);
-
-    private static void PaintPatternedBorder(
-        SkiaRenderContext g, RectangleF rect, float borderWidth,
-        BorderStyleValue style, Color color)
-    {
-        float width = Math.Max(1f, borderWidth);
-        if (style != BorderStyleValue.Dotted) return;
-        PaintDottedPerimeter(g,
-            rect.Left + width / 2f, rect.Top + width / 2f,
-            rect.Width - width, rect.Height - width, width, color);
-    }
 
     private static float BorderCornerInset(float width, BorderStyleValue style, Color color,
         float adjacentWidth, BorderStyleValue adjacentStyle, Color adjacentColor)
@@ -2939,7 +2912,7 @@ public class Renderer : IDisposable
 
     private static void PaintDottedSide(
         SkiaRenderContext g, RectangleF rect, float diameter, Color color,
-        BorderSide side, float nearCornerWidth, float farCornerWidth)
+        BorderSide side)
     {
         bool horizontal = side is BorderSide.Top or BorderSide.Bottom;
         float axisStart = horizontal ? rect.Left : rect.Top;
@@ -2952,17 +2925,16 @@ public class Renderer : IDisposable
             _ => rect.Right - diameter
         };
 
-        float span = axisEnd - axisStart;
-        float pitch = diameter * 2f;
-        float inset = Math.Max(diameter,
-            Math.Max(nearCornerWidth, farCornerWidth));
-        float centerSpan = Math.Max(0f, span - 2f * inset);
-        int dotCount = Math.Max(1, (int)MathF.Floor(centerSpan / pitch) + 1);
-        float occupied = (dotCount - 1) * pitch;
-        float firstCenter = axisStart + (span - occupied) / 2f;
+        // Centre a dot on each corner so adjacent sides share it.
+        float centerSpan = Math.Max(0f, axisEnd - axisStart - diameter);
+        int gaps = centerSpan > 0f
+            ? Math.Max(1, (int)MathF.Round(centerSpan / (diameter * 2f)))
+            : 0;
+        float pitch = gaps > 0 ? centerSpan / gaps : 0f;
+        float firstCenter = axisStart + diameter / 2f;
         using var brush = CreateFillPaint(color);
 
-        for (int i = 0; i < dotCount; i++)
+        for (int i = 0; i <= gaps; i++)
         {
             float center = firstCenter + i * pitch;
             if (horizontal)
@@ -3001,8 +2973,7 @@ public class Renderer : IDisposable
             g.SetClip(clip, SKClipOperation.Intersect);
             if (style == BorderStyleValue.Dotted)
             {
-                PaintDottedSide(g, rect, w, color, side,
-                    nearCornerWidth, farCornerWidth);
+                PaintDottedSide(g, rect, w, color, side);
             }
             else if (style == BorderStyleValue.Dashed)
             {
