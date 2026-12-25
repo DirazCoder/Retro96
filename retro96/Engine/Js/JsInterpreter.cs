@@ -321,6 +321,11 @@ public class JsInterpreter
     /// </summary>
     internal Func<DomElement, JsObject>? ElementWrapperHook { get; set; }
 
+    /// <summary>VBScript event dispatch hook — installed by the shell so a
+    /// page's Sub &lt;id&gt;_OnClick handlers fire on the same DOM dispatch
+    /// as JS handlers. Returns true when a VBScript handler ran.</summary>
+    internal Func<DomElement, string, bool>? VbsEventHook { get; set; }
+
     /// <summary>Active scope while a script runs (tree-walker loop state;
     /// the VM keeps it in sync for native callbacks such as eval).</summary>
     internal JsScope CurrentScope
@@ -1074,6 +1079,12 @@ public class JsInterpreter
 
         bool handled = false;
         JsValue last = JsValue.Undefined;
+
+        // VBScript implicit handlers (Sub <id>_OnClick) run first: they are
+        // registered in the page's VBS session, not in any JS slot, and IE5
+        // dispatches them on the same event. The shell's hook decides.
+        if (VbsEventHook?.Invoke(target, normalizedEvent) == true)
+            return (JsValue.Undefined, Handled: true);
 
         // The DOM-0 slot: JS-assigned function (element.onclick = fn),
         // a wrapper property, or the inline attribute source — first one

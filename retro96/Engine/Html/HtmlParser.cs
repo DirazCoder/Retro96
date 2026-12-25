@@ -1364,6 +1364,34 @@ public static class HtmlParser
             if (string.IsNullOrEmpty(source))
                 return "";
 
+            // IE's <script for="id" event="onclick"> binds the block to the
+            // named element's event. VBScript pages wrote a bare body (or a
+            // full Sub) here; for the bare-body form, wrap it so the VBS
+            // implicit-handler wiring (id_OnClick) can dispatch it later.
+            if (vbScript && scriptElement.HasAttr("for") && scriptElement.HasAttr("event"))
+            {
+                string forId = scriptElement.GetAttrOrDefault("for", "").Trim();
+                string ev = scriptElement.GetAttrOrDefault("event", "").Trim()
+                    .Trim('(', ')').Trim();
+                if (forId.Length > 0 && ev.Length > 0)
+                {
+                    string body = source.TrimEnd();
+                    bool bareBody = !body.Contains("\nSub ", StringComparison.OrdinalIgnoreCase) &&
+                                    !body.Contains("\nFunction ", StringComparison.OrdinalIgnoreCase) &&
+                                    !body.StartsWith("Sub ", StringComparison.OrdinalIgnoreCase) &&
+                                    !body.StartsWith("Function ", StringComparison.OrdinalIgnoreCase);
+                    if (bareBody)
+                    {
+                        string evName = ev.StartsWith("on", StringComparison.OrdinalIgnoreCase)
+                            ? ev[2..] : ev;
+                        string handler = char.ToUpperInvariant(evName[0]) +
+                                         evName[1..].ToLowerInvariant();
+                        body = "Sub " + forId + "_" + handler + "()\n" + body + "\nEnd Sub";
+                    }
+                    source = body;
+                }
+            }
+
             try
             {
                 return _onScript(_doc, source, vbScript) ?? "";

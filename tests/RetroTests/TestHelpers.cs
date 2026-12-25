@@ -9,6 +9,7 @@ using Retro96.Engine.Dom;
 using Retro96.Engine.Html;
 using Retro96.Engine.Js;
 using Retro96.Engine.Network;
+using Retro96.Engine.Vbs;
 using Xunit.Sdk;
 
 // Deterministic, sequentially executed tests (shared engine singletons
@@ -72,6 +73,9 @@ public sealed class PageHarness
     public BrowserCanvas Canvas = new();
     public DomDocument Document = null!;
     public List<string> ScriptErrors = new();
+    public VbsSession? VbsSession;
+    public StringBuilder? VbsOutput;
+    public List<string> VbsDialogs = new();
 
     public DomDocument LoadHtml(string html, string url = "file:///C:/web/page.htm",
                                 int executionLimitMs = 5000,
@@ -87,7 +91,7 @@ public sealed class PageHarness
         Interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, State);
 
         Document = HtmlParser.Parse(html, parsed, cookieStore ?? new CookieStore(),
-            (doc, src, _) => RunInlineScript(doc, src));
+            (doc, src, isVbScript) => RunInlineScript(doc, src, isVbScript));
 
         // The shell re-registers the DOM bindings after the parse completes
         // (pages with NO <script> must still see document/window objects).
@@ -105,8 +109,48 @@ public sealed class PageHarness
         return LoadHtml(html, "file://" + Path.GetFullPath(path));
     }
 
-    private string RunInlineScript(DomDocument document, string scriptSource)
+    private string RunInlineScript(DomDocument document, string scriptSource,
+                                  bool isVbScript = false)
     {
+        if (isVbScript)
+        {
+            // Mirrors BrowserCanvas.RunVbsScript: one VbsSession per
+            // document, document.write buffer, JS interop registration.
+            VbsOutput ??= new StringBuilder();
+            try
+            {
+                if (VbsSession == null)
+                {
+                    VbsSession = VbsSession.Create(scriptSource,
+                        new HarnessVbsHost(this),
+                        new Dictionary<string, IVbsDispatchObject>
+                        {
+                            ["WScript"] = ((WshStyleVbsHost)new HarnessVbsHost(this)).CreateWScriptObject()
+                        });
+                    VbsSession.TryRun(out _);
+                }
+                else
+                {
+                    VbsSession.TryRun(scriptSource, out _);
+                }
+                foreach (string procedure in VbsSession.ProcedureNames)
+                {
+                    string name = procedure;
+                    Interpreter.GlobalScope.Define(name, JsValue.FromFunction(
+                        new JsFunction((_, args) =>
+                        {
+                            var result = VbsSession.Call(name,
+                                args.Select(ToVbsVariant).ToArray());
+                            return ToJsValue(result);
+                        }, Interpreter.GlobalScope, name)));
+                }
+            }
+            catch (VbsSyntaxException ex) { ScriptErrors.Add(ex.Message); }
+            string vbsWritten = VbsOutput.ToString();
+            VbsOutput.Clear();
+            return vbsWritten;
+        }
+
         State.Document = document;
         DomBindings.RegisterAll(Scope, document, new NavigationHistory(), Canvas, State);
         Interpreter.RegisterRuntimeBuiltins();
@@ -116,6 +160,30 @@ public sealed class PageHarness
         State.WriteBuffer.Clear();
         return written;
     }
+
+    private static VbsVariant ToVbsVariant(JsValue value) => value.Type switch
+    {
+        JsType.Null => VbsVariant.Null,
+        JsType.Boolean => VbsVariant.Of(value.GetBool()),
+        JsType.Number => VbsVariant.Of(value.GetNumber()),
+        JsType.String => VbsVariant.Of(value.GetString()),
+        _ => VbsVariant.Empty
+    };
+
+    private static JsValue ToJsValue(VbsVariant value) => value.Type switch
+    {
+        VbVarType.Null => JsValue.Null,
+        VbVarType.Empty => JsValue.Undefined,
+        VbVarType.Boolean => JsValue.From(value.AsBoolean()),
+        VbVarType.Byte => JsValue.From(value.AsByte()),
+        VbVarType.Integer => JsValue.From(value.AsInt16()),
+        VbVarType.Long => JsValue.From(value.AsInt32()),
+        VbVarType.Single => JsValue.From(value.AsSingle()),
+        VbVarType.Double => JsValue.From(value.AsDouble()),
+        VbVarType.Currency => JsValue.From((double)value.AsDecimal()),
+        VbVarType.String => JsValue.From(value.AsString()),
+        _ => JsValue.Undefined
+    };
 
     /// <summary>Runs a snippet with the full live bindings installed.</summary>
     public JsValue Eval(string code)
@@ -130,6 +198,23 @@ public sealed class PageHarness
     /// <summary>Fires an element event handler the way the shell does.</summary>
     public JsValue FireEvent(DomElement element, string eventName) =>
         Interpreter.FireEvent(element, eventName);
+}
+
+/// <summary>Wsh-style host for the test harness: WScript.Echo appends to
+/// VbsOutput, MsgBox records prompts and answers Ok.</summary>
+public sealed class HarnessVbsHost : WshStyleVbsHost
+{
+    private readonly PageHarness _harness;
+    public HarnessVbsHost(PageHarness harness) => _harness = harness;
+
+    public override void WriteLine(string text) =>
+        (_harness.VbsOutput ??= new StringBuilder()).AppendLine(text);
+
+    public override VbsMsgBoxResult MsgBox(string prompt, VbsMsgBoxButtons buttons, string title)
+    {
+        _harness.VbsDialogs.Add(prompt);
+        return VbsMsgBoxResult.Ok;
+    }
 }
 
 public static class DomExt

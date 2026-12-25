@@ -1,3 +1,10 @@
+using System.Text;
+using Retro96;
+using Retro96.Engine.Dom;
+using Retro96.Engine.Html;
+using Retro96.Engine.Js;
+using Retro96.Engine.Network;
+using Retro96.Engine;
 using Retro96.Engine.Vbs;
 using Xunit;
 
@@ -264,6 +271,426 @@ public sealed class Vbs50Tests
         Run(session);
 
         Assert.Equal(new[] { "7" }, host.Lines);
+    }
+
+    // ── Page hosting: DOM bridge and event wiring (checklist §13) ────────────
+
+    private sealed class VbsPageHarness : IDisposable
+    {
+        public readonly JsScope Scope = new();
+        public JsInterpreter Interpreter = null!;
+        public DocumentBindingsState State = new();
+        public BrowserCanvas Canvas = new();
+        public DomDocument Document = null!;
+        public VbsSession? VbsSession;
+        public readonly StringBuilder VbsOutput = new();
+        public readonly StringBuilder DocumentWrite = new();
+        public readonly List<string> VbsDialogs = new();
+        public readonly List<string> ScriptErrors = new();
+
+        internal sealed class PageHost : WshStyleVbsHost
+        {
+            private readonly VbsPageHarness _h;
+            public PageHost(VbsPageHarness h) => _h = h;
+            public override void WriteLine(string text) =>
+                _h.VbsOutput.AppendLine(text);
+            public override VbsMsgBoxResult MsgBox(string prompt,
+                VbsMsgBoxButtons buttons, string title)
+            {
+                _h.VbsDialogs.Add(prompt);
+                return VbsMsgBoxResult.Ok;
+            }
+        }
+
+        public DomDocument LoadHtml(string html)
+        {
+            var url = Retro96.Engine.Network.ParsedUrl.Parse("file:///C:/web/page.htm");
+            JsRuntime.PopulateGlobalScope(Scope);
+            Interpreter = new JsInterpreter(Scope, null, _ => { }, _ => { });
+            Interpreter.RegisterRuntimeBuiltins();
+            State = new DocumentBindingsState { Interpreter = Interpreter, Canvas = Canvas };
+            Interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, State);
+
+            Document = HtmlParser.Parse(html, url, new CookieStore(),
+                (doc, src, isVbScript) => RunInlineScript(doc, src, isVbScript));
+            State.Document = Document;
+            DomBindings.RegisterAll(Scope, Document, new NavigationHistory(), Canvas, State);
+            Interpreter.RegisterRuntimeBuiltins();
+            return Document;
+        }
+
+        private string RunInlineScript(DomDocument document, string source, bool isVbScript)
+        {
+            if (!isVbScript)
+            {
+                State.Document = document;
+                DomBindings.RegisterAll(Scope, document, new NavigationHistory(), Canvas, State);
+                Interpreter.RegisterRuntimeBuiltins();
+                try { Interpreter.ExecuteString(source); }
+                catch (Exception ex) { ScriptErrors.Add(ex.Message); }
+                string jsWritten = State.WriteBuffer.ToString();
+                State.WriteBuffer.Clear();
+                return jsWritten;
+            }
+
+            var host = new PageHost(this);
+            try
+            {
+                if (VbsSession == null)
+                {
+                    VbsSession = VbsSession.Create(source, host,
+                        new Dictionary<string, IVbsDispatchObject>
+                        {
+                            ["WScript"] = host.CreateWScriptObject(),
+                            ["document"] = new VbsPageDocument(document, this)
+                        });
+                    if (!VbsSession.TryRun(out var err1) && err1 != null)
+                        ScriptErrors.Add(err1.ToString());
+                }
+                else
+                {
+                    if (!VbsSession.TryRun(source, out var err2) && err2 != null)
+                        ScriptErrors.Add(err2.ToString());
+                }
+                // Cross-language surface: VBS procedures become JS globals.
+                foreach (string procedure in VbsSession.ProcedureNames)
+                {
+                    string name = procedure;
+                    Interpreter.GlobalScope.Define(name, JsValue.FromFunction(
+                        new JsFunction((_, args) =>
+                        {
+                            var vbsArgs = new VbsVariant[args.Length];
+                            for (int i = 0; i < args.Length; i++)
+                                vbsArgs[i] = args[i].Type switch
+                                {
+                                    JsType.Null => VbsVariant.Null,
+                                    JsType.Boolean => VbsVariant.Of(args[i].GetBool()),
+                                    JsType.Number => VbsVariant.Of(args[i].GetNumber()),
+                                    JsType.String => VbsVariant.Of(args[i].GetString()),
+                                    _ => VbsVariant.Empty
+                                };
+                            var result = VbsSession!.Call(name, vbsArgs);
+                            return result.Type switch
+                            {
+                                VbVarType.Boolean => JsValue.From(result.AsBoolean()),
+                                VbVarType.Byte => JsValue.From(result.AsByte()),
+                                VbVarType.Integer => JsValue.From(result.AsInt16()),
+                                VbVarType.Long => JsValue.From(result.AsInt32()),
+                                VbVarType.Single => JsValue.From(result.AsSingle()),
+                                VbVarType.Double => JsValue.From(result.AsDouble()),
+                                VbVarType.String => JsValue.From(result.AsString()),
+                                _ => JsValue.Undefined
+                            };
+                        }, Interpreter.GlobalScope, name)));
+                }
+            }
+            catch (VbsSyntaxException ex) { ScriptErrors.Add(ex.Message); }
+            // document.write output splices into the parse; WScript.Echo
+            // lines accumulate in VbsOutput for the test to read.
+            string written = DocumentWrite.ToString();
+            DocumentWrite.Clear();
+            return written;
+        }
+
+        public void Dispose()
+        {
+            VbsSession?.Dispose();
+            (Canvas as IDisposable)?.Dispose();
+        }
+    }
+
+    /// <summary>Minimal VBScript document bridge for the page tests —
+    /// getElementById, named forms, all-collection, write buffer.</summary>
+    private sealed class VbsPageDocument : IVbsDispatchObject
+    {
+        private readonly DomDocument _doc;
+        private readonly VbsPageHarness _page;
+        public VbsPageDocument(DomDocument doc, VbsPageHarness page)
+        {
+            _doc = doc;
+            _page = page;
+        }
+        public string VbsTypeName => "HTMLDocument";
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            if (name.Equals("title", StringComparison.OrdinalIgnoreCase))
+            { value = VbsVariant.Of(_doc.Title); return true; }
+            if (name.Equals("all", StringComparison.OrdinalIgnoreCase))
+            { value = VbsVariant.Of(new VbsAll(_doc, _page)); return true; }
+            var form = _doc.ElementDescendants().FirstOrDefault(e =>
+                e.TagName == "form" &&
+                (string.Equals(e.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(e.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase)));
+            if (form != null)
+            { value = VbsVariant.Of(new VbsElement(form, _page)); return true; }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value) => false;
+
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            // `document.all("slot")` arrives here: resolve the member, then
+            // index it with the call arguments.
+            if (TryGetMember(name, out var member) &&
+                member.Type == VbVarType.Object)
+            {
+                var coll = member.AsObject()!;
+                if (args.Length == 1 && coll.TryInvoke(args[0].ToStringVariant(), args, out var hit))
+                { result = hit; return true; }
+            }
+            if (name.Equals("getelementbyid", StringComparison.OrdinalIgnoreCase))
+            {
+                string id = args.Length > 0 ? args[0].ToStringVariant() : "";
+                var el = _doc.GetElementByIdFast(id);
+                result = el != null ? VbsVariant.Of(new VbsElement(el, _page)) : VbsVariant.Null;
+                return true;
+            }
+            if (name.Equals("write", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("writeln", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (var arg in args)
+                    _page.DocumentWrite.Append(arg.Type == VbVarType.Null ? "" : arg.ToStringVariant());
+                if (name.Equals("writeln", StringComparison.OrdinalIgnoreCase))
+                    _page.DocumentWrite.Append("\r\n");
+                result = VbsVariant.Empty;
+                return true;
+            }
+            result = default;
+            return false;
+        }
+
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    private sealed class VbsAll : IVbsDispatchObject
+    {
+        private readonly DomDocument _doc;
+        private readonly VbsPageHarness _page;
+        public VbsAll(DomDocument doc, VbsPageHarness page) { _doc = doc; _page = page; }
+        public string VbsTypeName => "HTMLCollection";
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            if (name.Equals("length", StringComparison.OrdinalIgnoreCase))
+            {
+                value = VbsVariant.FromLong(_doc.ElementDescendants().Count());
+                return true;
+            }
+            var el = _doc.GetElementByIdFast(name) ??
+                     _doc.ElementDescendants().FirstOrDefault(e =>
+                         string.Equals(e.GetAttr("name"), name, StringComparison.Ordinal));
+            if (el != null)
+            { value = VbsVariant.Of(new VbsElement(el, _page)); return true; }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value) => false;
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            string key = args.Length > 0 ? args[0].ToStringVariant() : "";
+            return TryGetMember(key, out result);
+        }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    private sealed class VbsElement : IVbsDispatchObject
+    {
+        private readonly DomElement _el;
+        private readonly VbsPageHarness _page;
+        public VbsElement(DomElement el, VbsPageHarness page) { _el = el; _page = page; }
+        public string VbsTypeName => "HTMLElement";
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "innertext":
+                    value = VbsVariant.Of(_el.InnerText);
+                    return true;
+                case "value":
+                    value = VbsVariant.Of(_el.GetAttrOrDefault("value", ""));
+                    return true;
+                case "id":
+                    value = VbsVariant.Of(_el.GetAttrOrDefault("id", ""));
+                    return true;
+                case "name":
+                    value = VbsVariant.Of(_el.GetAttrOrDefault("name", ""));
+                    return true;
+            }
+            var nested = _el.ElementDescendants().FirstOrDefault(e =>
+                string.Equals(e.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(e.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase));
+            if (nested != null)
+            { value = VbsVariant.Of(new VbsElement(nested, _page)); return true; }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "innertext":
+                    foreach (var child in _el.Children.ToList())
+                        _el.RemoveChild(child);
+                    _el.AppendChild(new DomText(value.ToStringVariant()));
+                    return true;
+                case "value":
+                    _el.SetAttr("value", value.ToStringVariant());
+                    return true;
+            }
+            return false;
+        }
+
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    [Fact]
+    public void VbsPageGetElementByIdAndNamedForms()
+    {
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><head><script language=\"VBScript\">\n" +
+            "Sub Window_OnLoad()\n" +
+            "End Sub\n" +
+            "</script></head><body>\n" +
+            "<form name=\"mainform\"><input type=\"text\" name=\"field1\" value=\"one\"></form>\n" +
+            "<p id=\"target\">original</p>\n" +
+            "<script language=\"VBScript\">\n" +
+            "Dim el\n" +
+            "Set el = document.getElementById(\"target\")\n" +
+            "el.innerText = \"rewritten\"\n" +
+            "document.mainform.field1.value = \"two\"\n" +
+            "WScript.Echo document.getElementById(\"target\").innerText\n" +
+            "WScript.Echo document.mainform.field1.value\n" +
+            "</script></body></html>");
+
+        Assert.Empty(page.ScriptErrors);
+        Assert.NotNull(page.VbsSession);
+        Assert.Equal(new[] { "rewritten", "two" },
+            page.VbsOutput.ToString().Split("\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+        var target = page.Document.GetElementByIdFast("target");
+        Assert.Equal("rewritten", target?.InnerText);
+        var field = page.Document.ElementDescendants()
+            .First(e => e.GetAttr("name") == "field1");
+        Assert.Equal("two", field.GetAttr("value"));
+    }
+
+    [Fact]
+    public void VbsPageAllCollectionAndSharedGlobalsAcrossBlocks()
+    {
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><body>\n" +
+            "<p id=\"slot\">x</p>\n" +
+            "<script language=\"VBScript\">\n" +
+            "SharedCounter = 5\n" +
+            "</script>\n" +
+            "<script language=\"VBScript\">\n" +
+            "SharedCounter = SharedCounter + 1\n" +
+            "document.all(\"slot\").innerText = \"c=\" & SharedCounter\n" +
+            "</script>\n" +
+            "<script language=\"VBScript\">\n" +
+            "WScript.Echo document.all(\"slot\").innerText\n" +
+            "</script>\n" +
+            "</body></html>");
+
+        Assert.Empty(page.ScriptErrors);
+        Assert.Equal(new[] { "c=6" },
+            page.VbsOutput.ToString().Split("\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    [Fact]
+    public void VbsPageImplicitHandlersAndWindowOnload()
+    {
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><head><script language=\"VBScript\">\n" +
+            "Dim Hits\n" +
+            "Sub Window_OnLoad()\n" +
+            "    Hits = Hits + 1\n" +
+            "End Sub\n" +
+            "Sub btnGo_OnClick()\n" +
+            "    Hits = Hits + 10\n" +
+            "End Sub\n" +
+            "Sub btnGo_MouseOver()\n" +
+            "    Hits = Hits + 100\n" +
+            "End Sub\n" +
+            "Sub Probe()\n" +
+            "    WScript.Echo \"hits=\" & Hits\n" +
+            "End Sub\n" +
+            "</script></head><body>\n" +
+            "<input type=\"button\" id=\"btnGo\" value=\"go\">\n" +
+            "</body></html>");
+
+        Assert.Empty(page.ScriptErrors);
+        Assert.NotNull(page.VbsSession);
+        Assert.True(page.VbsSession.HasProcedure("btnGo_OnClick"));
+        Assert.True(page.VbsSession.HasProcedure("Window_OnLoad"));
+
+        // window_onload fires at parse-complete, id_OnClick on the click.
+        page.VbsSession.Call("Window_OnLoad");
+        page.VbsSession.Call("btnGo_OnClick");
+        page.VbsSession.Call("btnGo_MouseOver");
+        page.VbsSession.Call("Probe");
+
+        Assert.Equal(new[] { "hits=111" },
+            page.VbsOutput.ToString().Split("\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    [Fact]
+    public void VbsPageDocumentWriteStreamsIntoTheParse()
+    {
+        using var page = new VbsPageHarness();
+        var written = new StringBuilder();
+        // The harness's inline executor returns the VBS write buffer as the
+        // parse-time insertion, exactly like the shell's RunVbsScript.
+        var html =
+            "<html><body>\n" +
+            "<script language=\"VBScript\">\n" +
+            "document.write \"<p id='wrote'>from vbs</p>\"\n" +
+            "</script>\n" +
+            "</body></html>";
+        // Run manually: parse with a write-splicing executor.
+        var url = Retro96.Engine.Network.ParsedUrl.Parse("file:///C:/web/page.htm");
+        DomDocument doc = null!;
+        doc = HtmlParser.Parse(html, url, new CookieStore(),
+            (d, src, isVbs) =>
+            {
+                if (!isVbs) return "";
+                var host = new VbsPageHarness.PageHost(page);
+                page.VbsSession = VbsSession.Create(src, host,
+                    new Dictionary<string, IVbsDispatchObject>
+                    {
+                        ["WScript"] = host.CreateWScriptObject(),
+                        ["document"] = new VbsPageDocument(d, page)
+                    });
+                page.VbsSession.TryRun(out _);
+                return page.DocumentWrite.ToString();
+            });
+        Assert.NotNull(doc.GetElementByIdFast("wrote"));
+        Assert.Equal("from vbs", doc.GetElementByIdFast("wrote")?.InnerText);
     }
 
     // ── With ─────────────────────────────────────────────────────────────────
