@@ -678,8 +678,12 @@ internal static class JsJit
         _ => right,
     };
 
-    internal static void BadEntry(JsVm.Frame f) =>
+    internal static void BadEntry(JsVm.Frame f)
+    {
+        if (Environment.GetEnvironmentVariable("RETRO96_JIT_DUMP") != null)
+            Console.Error.WriteLine(JsBytecode.Disassemble(f.Code));
         throw new InvalidOperationException($"JIT entry at unknown pc {f.Pc} in {f.Code.DebugName}");
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // Compilation
@@ -773,7 +777,27 @@ internal static class JsJit
                     Console.Error.WriteLine($"JIT_DUMP_FAIL {dex.GetType().Name}: {dex.Message}");
                 }
             }
-            return dm.CreateDelegate(typeof(JsJitEntry)) as JsJitEntry;
+            var entry = dm.CreateDelegate(typeof(JsJitEntry)) as JsJitEntry;
+            if (entry is null) return null;
+
+            // SELF-VERIFICATION: force a full (tier-1 grade) JIT of the
+            // emitted IL NOW, while a refusal is still cheap. The quick
+            // tier-0 JIT tolerates IL defects (wrong call argument types,
+            // stack mismatches) that later surface as InvalidProgramException
+            // when the runtime tiers the method up mid-execution — i.e. a
+            // page crash minutes after the code "worked". PrepareMethod runs
+            // the strict path up front; a defective compilation becomes a
+            // logged refusal and the function keeps running on the VM.
+            try
+            {
+                System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(dm.MethodHandle);
+            }
+            catch (Exception vex)
+            {
+                code.JitRefusal = $"self-verify: {vex.GetType().Name}: {vex.Message}";
+                return null;
+            }
+            return entry;
         }
         catch (Exception ex)
         {
@@ -849,25 +873,43 @@ internal static class JsJit
             LdFrame(); Ld(FrameCells); _il.Emit(OpCodes.Stloc, _cells);
             LdFrame(); Ld(FrameSp); _il.Emit(OpCodes.Stloc, _sp);
 
-            // entry dispatch: switch (f.Pc - min) { entries… } default → BadEntry
+            // entry dispatch. BUG FIX #5: the old emission fed `f.Pc - min`
+            // into an N-case switch, but the cases were POSITIONAL (0..N-1),
+            // so entering at any entry pc other than 0 jumped to a wrong or
+            // missing case and died in BadEntry. Every OSR transfer at a loop
+            // head (pc != 0) crashed — masked until now because test probes
+            // compiled on the first entry (threshold=1), which never OSRs.
+            //
+            // Correct dispatch: map pc → pc's label. Dense switch over
+            // [min..max] when the range is reasonable, else an if-chain.
             var entryList = new List<int>(entries);
-            var entryLabels = new EmitLabel[entryList.Count];
-            var entryJumps = new EmitLabel[entryList.Count];
-            for (int i = 0; i < entryList.Count; i++)
+            var bad = _il.DefineLabel();
+            if (entryList[^1] - entryList[0] + 1 <= 1024 &&
+                entryList[^1] - entryList[0] + 1 <= 8 * entryList.Count)
             {
-                entryLabels[i] = _il.DefineLabel();
-                entryJumps[i] = LabelFor(entryList[i]);
+                // dense switch: one case per pc value in [min..max]; entries
+                // jump to their block, everything else falls to BadEntry.
+                int min = entryList[0], max = entryList[^1];
+                var cases = new EmitLabel[max - min + 1];
+                for (int pc2 = min; pc2 <= max; pc2++)
+                    cases[pc2 - min] = entries.Contains(pc2) ? LabelFor(pc2) : bad;
+                LdFrame(); Ld(FramePc);
+                _il.Emit(OpCodes.Ldc_I4, min);
+                _il.Emit(OpCodes.Sub);
+                _il.Emit(OpCodes.Switch, cases);
             }
-            LdFrame(); Ld(FramePc);
-            _il.Emit(OpCodes.Ldc_I4, entryList[0]);
-            _il.Emit(OpCodes.Sub);
-            _il.Emit(OpCodes.Switch, entryLabels);
-            LdFrame(); Call(MiBadEntry); _il.Emit(OpCodes.Br, entryJumps[0]); // unreachable guard
-            for (int i = 0; i < entryList.Count; i++)
+            else
             {
-                _il.MarkLabel(entryLabels[i]);
-                _il.Emit(OpCodes.Br, entryJumps[i]);
+                // sparse entries over a wide pc range: if-chain on a temp
+                LdFrame(); Ld(FramePc); _il.Emit(OpCodes.Stloc, _t);
+                foreach (int e in entryList)
+                {
+                    _il.Emit(OpCodes.Ldloc, _t); _il.Emit(OpCodes.Ldc_I4, e);
+                    _il.Emit(OpCodes.Beq, LabelFor(e));
+                }
             }
+            _il.MarkLabel(bad);
+            LdFrame(); Call(MiBadEntry);
 
             // pass 2: emit
             int pc = 0;
@@ -1159,9 +1201,16 @@ internal static class JsJit
                 case JsOp.FuncDecl:
                 {
                     StorePc(opPc);
-                    _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1); _il.Emit(OpCodes.Ldloc, _consts);
-                    _il.Emit(OpCodes.Ldc_I4, U16(pc)); _il.Emit(OpCodes.Ldelem_Ref);
-                    _il.Emit(OpCodes.Castclass, JsCompilerFuncDeclInfo); Call(MiFuncDeclOp);
+                    // BUG FIX #6: FuncDeclOp takes the constant INDEX (it
+                    // reads Constants[k] itself), but this used to load and
+                    // castclass the FuncDeclInfo OBJECT and push that in the
+                    // int32 slot — a call whose stack types disagree with the
+                    // signature. Tier-0 executes it anyway; the runtime's
+                    // tier-up rejects the method mid-loop with
+                    // InvalidProgramException (only visible in long-running
+                    // compiled loops with a top-level function declaration).
+                    _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Ldc_I4, U16(pc)); Call(MiFuncDeclOp);
                     break;
                 }
 
@@ -1507,7 +1556,14 @@ internal static class JsJit
         private void EmitBinary(int pc, bool compound)
         {
             var sub = (JsBinOp)_buf[pc];
-            SpAdd(-1); TopTo(_v1); PeekTo(_v2, 1);
+            // BUG FIX #4: operand order. The VM's Binary/Compound do
+            //   right = stack[--sp]; left = stack[sp-1]; stack[sp-1] = op(left, right);
+            // — the RIGHT operand is read BEFORE the pop. The old emission
+            // (SpAdd(-1); TopTo; PeekTo) read stack[sp-1] into BOTH locals,
+            // so every binary op computed left OP left.
+            TopTo(_v1);   // v1 = right (top, before the pop)
+            SpAdd(-1);
+            TopTo(_v2);   // v2 = left
 
             bool fast = sub is JsBinOp.Add or JsBinOp.Sub or JsBinOp.Mul or JsBinOp.Div
                 or JsBinOp.Mod or JsBinOp.Eq or JsBinOp.Ne or JsBinOp.Lt or JsBinOp.Gt;
@@ -1546,8 +1602,14 @@ internal static class JsJit
             }
 
             _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
-            _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1);
-            _il.Emit(OpCodes.Ldc_I4, (int)sub);
+            // BUG FIX #3: the argument order must match the helper signature
+            // (interp, JsBinOp op, JsValue left, JsValue right). The sub
+            // operand used to be pushed LAST, producing a call whose stack
+            // types disagreed with the signature — RyuJIT rejects the whole
+            // method with InvalidProgramException, so every function
+            // containing a Binary/Compound op was silently refused.
+            _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldc_I4, (int)sub);
+            _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1);
             Call(compound ? MiCompoundOp : MiBinaryOp);
             StelemValue();
             _il.MarkLabel(next);
@@ -1683,9 +1745,14 @@ internal static class JsJit
             _il.Emit(OpCodes.Ldelem_Ref); _il.Emit(OpCodes.Castclass, typeof(JsNameSite));
         }
 
+        // BUG FIX #2: Undefined/Null/True/False are static PROPERTIES on
+        // JsValue, not fields — GetField returned null and
+        // Emit(OpCodes.Ldsfld, null) threw ArgumentNullException, refusing
+        // the compilation (the same silent-total-refusal failure class as
+        // the MiGetNumber bug). Load them through their getter instead.
         private void LdsfldValue(string name)
         {
-            _il.Emit(OpCodes.Ldsfld, typeof(JsValue).GetField(name)!); Stloc(_v1);
+            _il.Emit(OpCodes.Call, typeof(JsValue).GetProperty(name)!.GetGetMethod()!); Stloc(_v1);
             PushV1();
         }
 
@@ -1784,7 +1851,14 @@ internal static class JsJit
             BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         private static readonly MethodInfo MiGetType = typeof(JsValue).GetMethod("get_Type")!;
-        private static readonly MethodInfo MiGetNumber = typeof(JsValue).GetMethod("get_Number")!;
+        // BUG FIX: this used to resolve "get_Number" — JsValue has no Number
+        // property (only GetNumber()), so the field was null. Every emitter
+        // that touched a numeric fast path (AddI32, EmitBinary) then threw
+        // ArgumentNullException inside ILGenerator.Emit, TryCompile caught
+        // it and recorded a PERMANENT SILENT REFUSAL — no function with
+        // + - * / % < > == != ever ran a single compiled instruction, and
+        // the 'jit' tier was the bytecode VM plus doomed-compile overhead.
+        private static readonly MethodInfo MiGetNumber = typeof(JsValue).GetMethod(nameof(JsValue.GetNumber))!;
         private static readonly MethodInfo MiToBoolean = typeof(JsValue).GetMethod(nameof(JsValue.ToBoolean))!;
         private static readonly MethodInfo MiFromDouble = typeof(JsValue).GetMethod("From", new[] { typeof(double) })!;
         private static readonly MethodInfo MiFromBool = typeof(JsValue).GetMethod("From", new[] { typeof(bool) })!;
