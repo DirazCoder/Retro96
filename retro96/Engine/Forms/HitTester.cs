@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Retro96.Drawing;
 using Retro96.Engine.Dom;
@@ -31,13 +32,19 @@ public static class HitTester
             box.Height + box.PaddingTop + box.PaddingBottom));
     }
 
-    private static IOrderedEnumerable<LayoutBox> PaintOrder(LayoutBox box) =>
-        box.Children.Select((child, index) => (child, index))
-            .OrderBy(p => p.child.Element?.Style?.ZIndex ?? 0)
-            .ThenBy(p => p.index)
-            .Select(p => p.child)
-            .OrderByDescending(c => c.Element?.Style?.ZIndex ?? 0)
-            .ThenByDescending(c => box.Children.IndexOf(c));
+    // Topmost first. Runs on every mouse move, so never look up a child's index here.
+    private static IEnumerable<LayoutBox> PaintOrder(LayoutBox box)
+    {
+        static int ZIndexOf(LayoutBox child) => child.Element?.Style?.ZIndex ?? 0;
+
+        if (box.Children.All(child => ZIndexOf(child) == 0))
+            return Enumerable.Reverse(box.Children);
+
+        return box.Children.Select((child, index) => (child, index))
+            .OrderByDescending(p => ZIndexOf(p.child))
+            .ThenByDescending(p => p.index)
+            .Select(p => p.child);
+    }
 
     public static DomElement? ElementAt(LayoutBox box, float x, float y) => ElementAtCore(box, x, y, null);
 
@@ -51,10 +58,14 @@ public static class HitTester
         if (childClip == null && (box.Element?.Style?.Overflow ?? OverflowValue.Visible) != OverflowValue.Visible)
             return box.BorderRect.Contains(x, y) ? box.Element : null;
 
-        foreach (var child in PaintOrder(box))
+        // Outside the clip no child can be hit, so don't walk them.
+        if (VisibleAt(childClip, x, y))
         {
-            var hit = ElementAtCore(child, x, y, childClip);
-            if (hit != null) return hit;
+            foreach (var child in PaintOrder(box))
+            {
+                var hit = ElementAtCore(child, x, y, childClip);
+                if (hit != null) return hit;
+            }
         }
         return box.BorderRect.Contains(x, y) && VisibleAt(clip, x, y) ? box.Element : null;
     }
@@ -71,10 +82,13 @@ public static class HitTester
         if (childClip == null && (box.Element?.Style?.Overflow ?? OverflowValue.Visible) != OverflowValue.Visible)
             return box.BorderRect.Contains(x, y) ? box : null;
 
-        foreach (var child in PaintOrder(box))
+        if (VisibleAt(childClip, x, y))
         {
-            var hit = DeepestCore(child, x, y, childClip);
-            if (hit != null) return hit;
+            foreach (var child in PaintOrder(box))
+            {
+                var hit = DeepestCore(child, x, y, childClip);
+                if (hit != null) return hit;
+            }
         }
         return box.BorderRect.Contains(x, y) && VisibleAt(clip, x, y) ? box : null;
     }
@@ -91,10 +105,13 @@ public static class HitTester
         if (childClip == null && (box.Element?.Style?.Overflow ?? OverflowValue.Visible) != OverflowValue.Visible)
             return null;
 
-        foreach (var child in PaintOrder(box))
+        if (VisibleAt(childClip, x, y))
         {
-            var hit = TextCore(child, x, y, childClip);
-            if (hit != null) return hit;
+            foreach (var child in PaintOrder(box))
+            {
+                var hit = TextCore(child, x, y, childClip);
+                if (hit != null) return hit;
+            }
         }
 
         var rect = box.BorderRect;
