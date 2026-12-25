@@ -1473,6 +1473,11 @@ public partial class Form1 : Form
             var win = interpreter.WindowObject;
             if (win != null && win.Get("onload") is { Type: JsType.Function } onload)
                 interpreter.CallHandler(onload, Retro96.Engine.Js.JsValue.FromObject(win));
+
+            // VBScript window_onload fires at the same parse-complete moment
+            // as the JS window.onload slot (IE5 dispatched both).
+            if (BrowserRuntime.VbScriptEnabled)
+                _canvas.FireVbsWindowOnload(document);
             var body = document.ElementDescendants()
                 .FirstOrDefault(e => e.TagName == "body");
             if (body != null && BrowserRuntime.JavaScriptEnabled)

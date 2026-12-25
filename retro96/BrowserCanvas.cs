@@ -969,6 +969,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _document = doc;
         _rootBox = rootBox;
         _jsInterpreter = js;
+        if (js != null)
+            js.VbsEventHook = (element, eventName) => FireVbsEvent(element, eventName);
         _fontCache = fontCache;
         BindImageCache(images);
         _imageCache = images;
@@ -1563,6 +1565,57 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return written;
     }
 
+    /// <summary>
+    /// VBScript implicit event dispatch (IE5 semantics): for a DOM event on
+    /// an element, look for &lt;id&gt;_&lt;Event&gt; (btn1_OnClick) in the
+    /// document's live VBScript session and call it. Also fires
+    /// window_onload when the event is a body/window load. Returns true when
+    /// a VBScript handler ran. JS handlers are NOT dispatched here — the JS
+    /// FireEvent path stays authoritative for them.
+    /// </summary>
+    public bool FireVbsEvent(DomElement element, string eventName)
+    {
+        if (!BrowserRuntime.VbScriptEnabled || element == null) return false;
+        var document = element.OwnerDocument();
+        if (document == null || !_vbsSessions.TryGetValue(document, out var page) ||
+            page.Session is not { } session)
+            return false;
+
+        // "onclick" -> "OnClick"; window.onload -> window_onload.
+        string normalized = eventName.StartsWith("on", StringComparison.OrdinalIgnoreCase)
+            ? eventName[2..] : eventName;
+        if (normalized.Length == 0) return false;
+        normalized = char.ToUpperInvariant(normalized[0]) + normalized[1..].ToLowerInvariant();
+
+        // <id>_OnClick for the element and its bubbling ancestors (IE5).
+        for (DomNode? n = element; n is DomElement; n = n.Parent)
+        {
+            string? id = ((DomElement)n).GetAttr("id");
+            if (!string.IsNullOrEmpty(id) &&
+                page.FireVbsHandler(session, id + "_" + normalized))
+                return true;
+        }
+
+        // window_onload / window_onunload fire on body load events.
+        if ((normalized == "Load" || normalized == "Unload") &&
+            page.FireVbsHandler(session, "window_" + normalized.ToLowerInvariant()))
+            return true;
+
+        return false;
+    }
+
+    /// <summary>Fires window_onload (and the body onload wiring) for the
+    /// document's VBScript session at parse-complete. Returns true when a
+    /// handler ran.</summary>
+    public bool FireVbsWindowOnload(DomDocument document)
+    {
+        if (!BrowserRuntime.VbScriptEnabled || document == null) return false;
+        if (!_vbsSessions.TryGetValue(document, out var page) ||
+            page.Session is not { } session)
+            return false;
+        return page.FireVbsHandler(session, "window_onload");
+    }
+
     private void RegisterVbsProcedures(JsInterpreter interpreter, VbsPageState page)
     {
         foreach (string procedure in page.Session!.ProcedureNames)
@@ -1648,8 +1701,276 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         public readonly VbsDocumentObject DocumentObject;
         public VbsSession? Session;
 
-        public VbsPageState(DomDocument document, BrowserCanvas canvas) =>
-            DocumentObject = new VbsDocumentObject(document, canvas, WriteBuffer);
+        public VbsPageState(DomDocument document, BrowserCanvas canvas)
+        {
+            DocumentObject = new VbsDocumentObject(document, canvas, WriteBuffer, this);
+        }
+
+        /// <summary>Fires a VBScript implicit event handler (id_OnClick,
+        /// window_onload, …) if the session defines one. Returns true when a
+        /// handler ran.</summary>
+        public bool FireVbsHandler(VbsSession session, string handlerName)
+        {
+            if (!session.HasProcedure(handlerName))
+                return false;
+            try
+            {
+                session.Call(handlerName);
+                return true;
+            }
+            catch (VbsRuntimeException ex)
+            {
+                DebugLog.WriteException($"VBS handler {handlerName}", ex);
+                return true;
+            }
+        }
+    }
+
+    /// <summary>Converts a DOM element to the VBScript variant surface.</summary>
+    private static VbsVariant ToVbsElementValue(DomElement element, BrowserCanvas canvas,
+                                                VbsPageState page)
+        => VbsVariant.Of(new VbsElementObject(element, canvas, page));
+
+    // ── VBScript DOM bridge ────────────────────────────────────────────────
+    // Mirrors the JS DomBindings where the two hosts overlap: getElementById,
+    // element attribute/value/innerHTML round-trips, document.write/writeln,
+    // named form access. VBScript-specific: object members are method calls
+    // without parens and property puts via plain assignment.
+
+    private sealed class VbsElementObject : IVbsDispatchObject
+    {
+        private readonly DomElement _element;
+        private readonly BrowserCanvas _canvas;
+        private readonly VbsPageState _page;
+        public VbsElementObject(DomElement element, BrowserCanvas canvas, VbsPageState page)
+        {
+            _element = element;
+            _canvas = canvas;
+            _page = page;
+        }
+        public string VbsTypeName => "HTMLElement";
+
+        private static readonly HashSet<string> RoutedAttrs = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "id", "name", "value", "src", "href", "alt", "title", "target",
+            "action", "method", "width", "height", "align", "bgcolor",
+            "color", "border", "class", "type", "checked", "disabled",
+            "maxlength", "size", "rows", "cols", "wrap", "placeholder"
+        };
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "tagname":
+                    value = VbsVariant.Of(_element.TagName.ToUpperInvariant());
+                    return true;
+                case "id":
+                    value = VbsVariant.Of(_element.GetAttrOrDefault("id", ""));
+                    return true;
+                case "innerhtml":
+                    value = VbsVariant.Of(InnerHtmlOf(_element));
+                    return true;
+                case "innertext":
+                    value = VbsVariant.Of(_element.InnerText);
+                    return true;
+                case "outerhtml":
+                    value = VbsVariant.Of(OuterHtmlOf(_element));
+                    return true;
+                case "value":
+                    value = VbsVariant.Of(_element.TagName == "textarea"
+                        ? _element.InnerText
+                        : _element.GetAttrOrDefault("value", ""));
+                    return true;
+                case "checked":
+                    value = VbsVariant.Of(_element.HasAttr("checked"));
+                    return true;
+                case "disabled":
+                    value = VbsVariant.Of(_element.HasAttr("disabled"));
+                    return true;
+                case "form":
+                {
+                    for (DomNode? n = _element.Parent; n != null; n = n.Parent)
+                        if (n is DomElement fe && fe.TagName == "form")
+                        {
+                            value = ToVbsElementValue(fe, _canvas, _page);
+                            return true;
+                        }
+                    value = VbsVariant.Empty;
+                    return true;
+                }
+                case "style":
+                    value = VbsVariant.Of(_element.GetAttrOrDefault("style", ""));
+                    return true;
+                case "document":
+                    value = VbsVariant.Of(_page.DocumentObject);
+                    return true;
+            }
+
+            if (RoutedAttrs.Contains(name))
+            {
+                value = VbsVariant.Of(_element.GetAttrOrDefault(name, ""));
+                return true;
+            }
+
+            // A child FORM is reachable by its name/id (document.formName in
+            // real IE reached forms this way through any element).
+            var form = _element.ElementDescendants().FirstOrDefault(element =>
+                element.TagName == "form" &&
+                (string.Equals(element.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(element.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase)));
+            if (form != null)
+            {
+                value = ToVbsElementValue(form, _canvas, _page);
+                return true;
+            }
+
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "innerhtml":
+                    SetInnerHtml(value);
+                    return true;
+                case "innertext":
+                    foreach (var child in _element.Children.ToList())
+                        _element.RemoveChild(child);
+                    _element.AppendChild(new DomText(value.ToStringVariant()));
+                    _canvas.RequestRerender();
+                    return true;
+                case "value":
+                {
+                    string text = value.Type is VbVarType.Null or VbVarType.Empty
+                        ? "" : value.ToStringVariant();
+                    if (_element.TagName == "textarea")
+                    {
+                        foreach (var child in _element.Children.ToList())
+                            _element.RemoveChild(child);
+                        _element.AppendChild(new DomText(text));
+                    }
+                    else
+                    {
+                        _element.SetAttr("value", text);
+                    }
+                    _canvas.RequestRerender();
+                    return true;
+                }
+                case "checked":
+                {
+                    bool on = value.IsConditionTrue();
+                    if (on) _element.SetAttr("checked", "checked");
+                    else _element.Attrs.Remove("checked");
+                    _canvas.RequestRerender();
+                    return true;
+                }
+                case "disabled":
+                {
+                    bool on = value.IsConditionTrue();
+                    if (on) _element.SetAttr("disabled", "disabled");
+                    else _element.Attrs.Remove("disabled");
+                    _canvas.RequestRerender();
+                    return true;
+                }
+                case "style":
+                    _element.SetAttr("style", value.ToStringVariant());
+                    _canvas.RequestRerender();
+                    return true;
+            }
+
+            if (RoutedAttrs.Contains(name))
+            {
+                _element.SetAttr(name, value.ToStringVariant());
+                _canvas.RequestRerender();
+                return true;
+            }
+            return false;
+        }
+
+        private void SetInnerHtml(VbsVariant value)
+        {
+            var doc = _element.OwnerDocument();
+            var baseUrl = doc?.BaseUrl ?? Engine.Network.ParsedUrl.Parse("about:blank");
+            var fragment = Engine.Html.HtmlParser.Parse(
+                "<html><body>" + value.ToStringVariant() + "</body></html>",
+                baseUrl, doc?.Cookies ?? new Engine.Network.CookieStore());
+            var body = fragment.ElementDescendants()
+                .FirstOrDefault(e => e.TagName.Equals("body", StringComparison.OrdinalIgnoreCase));
+            var source = body != null ? body.Children : fragment.Children;
+            foreach (var child in _element.Children.ToList())
+                _element.RemoveChild(child);
+            foreach (var child in source.ToList())
+                _element.AppendChild(child);
+            _canvas.RequestRerender();
+        }
+
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "getattribute":
+                    result = VbsVariant.Of(_element.GetAttrOrDefault(
+                        args.Length > 0 ? args[0].ToStringVariant() : "", ""));
+                    return true;
+                case "setattribute":
+                    if (args.Length >= 2)
+                        _element.SetAttr(args[0].ToStringVariant(), args[1].ToStringVariant());
+                    result = VbsVariant.Empty;
+                    return true;
+                case "focus":
+                    _canvas.ScrollElementIntoView(_element, alignTop: true);
+                    _canvas.RequestRerender();
+                    result = VbsVariant.Empty;
+                    return true;
+                case "click":
+                    _canvas.RequestRerender();
+                    result = VbsVariant.Empty;
+                    return true;
+                case "submit":
+                    _canvas.SubmitForm(_element.TagName == "form"
+                        ? _element : null, null);
+                    result = VbsVariant.Empty;
+                    return true;
+            }
+            result = default;
+            return false;
+        }
+
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    private static string InnerHtmlOf(DomElement element)
+    {
+        var sb = new StringBuilder();
+        foreach (var child in element.Children)
+            sb.Append(SerializeNode(child));
+        return sb.ToString();
+    }
+
+    private static string OuterHtmlOf(DomElement element)
+    {
+        var sb = new StringBuilder('<' + element.TagName);
+        foreach (var (attrName, attrValue) in element.Attrs)
+            sb.Append(' ').Append(attrName).Append("=\"").Append(attrValue).Append('\"');
+        sb.Append('>');
+        sb.Append(InnerHtmlOf(element));
+        sb.Append("</").Append(element.TagName).Append('>');
+        return sb.ToString();
+    }
+
+    private static string SerializeNode(DomNode node)
+    {
+        if (node is DomText text) return text.Data;
+        if (node is not DomElement element) return "";
+        return OuterHtmlOf(element);
     }
 
     private sealed class VbsDocumentObject : IVbsDispatchObject
@@ -1657,147 +1978,300 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         private readonly DomDocument _document;
         private readonly BrowserCanvas _canvas;
         private readonly StringBuilder _writeBuffer;
-        public VbsDocumentObject(DomDocument document, BrowserCanvas canvas, StringBuilder writeBuffer)
+        private readonly VbsPageState _page;
+        public VbsDocumentObject(DomDocument document, BrowserCanvas canvas,
+                                  StringBuilder writeBuffer, VbsPageState? page = null)
         {
             _document = document;
             _canvas = canvas;
             _writeBuffer = writeBuffer;
+            _page = page ?? new VbsPageState(document, canvas);
         }
         public string VbsTypeName => "Document";
 
         public bool TryGetMember(string name, out VbsVariant value)
         {
+            switch (name.ToLowerInvariant())
+            {
+                case "title":
+                    value = VbsVariant.Of(_document.Title);
+                    return true;
+                case "url":
+                    value = VbsVariant.Of(_document.BaseUrl?.ToAbsolute() ?? "");
+                    return true;
+                case "body":
+                {
+                    var body = _document.ElementDescendants()
+                        .FirstOrDefault(e => e.TagName == "body");
+                    if (body != null)
+                    {
+                        value = ToVbsElementValue(body, _canvas, _page);
+                        return true;
+                    }
+                    value = VbsVariant.Empty;
+                    return true;
+                }
+                case "all":
+                    value = VbsVariant.Of(new VbsAllCollection(_document, _canvas, _page));
+                    return true;
+                case "cookie":
+                    value = VbsVariant.Of(_document.Cookies.Get(
+                        _document.BaseUrl ?? Engine.Network.ParsedUrl.Parse("about:blank")));
+                    return true;
+            }
+
+            // Named form access: document.formName (DOM-0).
             var form = _document.ElementDescendants().FirstOrDefault(element =>
                 element.TagName == "form" &&
                 (string.Equals(element.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
                  string.Equals(element.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase)));
             if (form != null)
             {
-                value = VbsVariant.Of(new VbsFormObject(form, _canvas));
+                value = ToVbsElementValue(form, _canvas, _page);
                 return true;
             }
-            value = default;
-            return false;
-        }
 
-        public bool TrySetMember(string name, VbsVariant value) => false;
-
-        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
-        {
-            if (!name.Equals("write", StringComparison.OrdinalIgnoreCase) &&
-                !name.Equals("writeln", StringComparison.OrdinalIgnoreCase))
+            // Any element by id (document.elementId was legal in IE's
+            // VBScript through the all-collection fallback).
+            var byId = _document.GetElementByIdFast(name);
+            if (byId != null)
             {
-                result = default;
-                return false;
-            }
-
-            foreach (var arg in args)
-                _writeBuffer.Append(arg.Type == VbVarType.Null ? "" : arg.ToStringVariant());
-            if (name.Equals("writeln", StringComparison.OrdinalIgnoreCase))
-                _writeBuffer.Append("\r\n");
-            result = VbsVariant.Empty;
-            return true;
-        }
-
-        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
-        public bool TrySetDefault(VbsVariant value) => false;
-        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
-        { result = default; return false; }
-        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
-        { items = Array.Empty<VbsVariant>(); return false; }
-    }
-
-    private sealed class VbsFormObject : IVbsDispatchObject
-    {
-        private readonly DomElement _form;
-        private readonly BrowserCanvas _canvas;
-        public VbsFormObject(DomElement form, BrowserCanvas canvas)
-        {
-            _form = form;
-            _canvas = canvas;
-        }
-        public string VbsTypeName => "Form";
-
-        public bool TryGetMember(string name, out VbsVariant value)
-        {
-            var control = _form.ElementDescendants().FirstOrDefault(element =>
-                string.Equals(element.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(element.GetAttr("id"), name, StringComparison.OrdinalIgnoreCase));
-            if (control != null)
-            {
-                value = VbsVariant.Of(new VbsFormControlObject(control, _canvas));
+                value = ToVbsElementValue(byId, _canvas, _page);
                 return true;
             }
-            value = default;
-            return false;
-        }
 
-        public bool TrySetMember(string name, VbsVariant value) => false;
-        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
-        { result = default; return false; }
-        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
-        public bool TrySetDefault(VbsVariant value) => false;
-        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
-        { result = default; return false; }
-        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
-        { items = Array.Empty<VbsVariant>(); return false; }
-    }
-
-    private sealed class VbsFormControlObject : IVbsDispatchObject
-    {
-        private readonly DomElement _control;
-        private readonly BrowserCanvas _canvas;
-        public VbsFormControlObject(DomElement control, BrowserCanvas canvas)
-        {
-            _control = control;
-            _canvas = canvas;
-        }
-        public string VbsTypeName => "FormControl";
-
-        public bool TryGetMember(string name, out VbsVariant value)
-        {
-            if (name.Equals("value", StringComparison.OrdinalIgnoreCase))
-            {
-                string text = _control.TagName == "textarea"
-                    ? _control.InnerText
-                    : _control.GetAttrOrDefault("value", "");
-                value = VbsVariant.Of(text);
-                return true;
-            }
             value = default;
             return false;
         }
 
         public bool TrySetMember(string name, VbsVariant value)
         {
-            if (!name.Equals("value", StringComparison.OrdinalIgnoreCase))
-                return false;
-
-            string text = value.Type is VbVarType.Null or VbVarType.Empty
-                ? ""
-                : value.ToStringVariant();
-            if (_control.TagName == "textarea")
+            if (name.Equals("title", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (var child in _control.Children.ToList())
-                    _control.RemoveChild(child);
-                _control.AppendChild(new DomText(text));
+                _document.Title = value.ToStringVariant();
+                return true;
             }
-            else
+            if (name.Equals("cookie", StringComparison.OrdinalIgnoreCase))
             {
-                _control.SetAttr("value", text);
+                _document.Cookies.Set(value.ToStringVariant(),
+                    _document.BaseUrl ?? Engine.Network.ParsedUrl.Parse("about:blank"));
+                return true;
             }
-            _canvas.RequestRerender();
-            return true;
+            return false;
         }
 
         public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
-        { result = default; return false; }
+        {
+            // `document.all("slot")` / `document.body(...)`: resolve the named
+            // member first, then apply the call arguments to it.
+            if (!name.Equals("write", StringComparison.OrdinalIgnoreCase) &&
+                !name.Equals("writeln", StringComparison.OrdinalIgnoreCase) &&
+                TryGetMember(name, out var member) &&
+                member.Type == VbVarType.Object)
+            {
+                var resolved = member.AsObject()!;
+                if (args.Length == 1 && resolved.TryInvoke(args[0].ToStringVariant(), args, out var hit))
+                { result = hit; return true; }
+            }
+            switch (name.ToLowerInvariant())
+            {
+                case "write":
+                case "writeln":
+                    foreach (var arg in args)
+                        _writeBuffer.Append(arg.Type == VbVarType.Null ? "" : arg.ToStringVariant());
+                    if (name.Equals("writeln", StringComparison.OrdinalIgnoreCase))
+                        _writeBuffer.Append("\r\n");
+                    result = VbsVariant.Empty;
+                    return true;
+                case "getelementbyid":
+                {
+                    string id = args.Length > 0 ? args[0].ToStringVariant() : "";
+                    var el = _document.GetElementByIdFast(id);
+                    result = el != null
+                        ? ToVbsElementValue(el, _canvas, _page)
+                        : VbsVariant.Null;
+                    return true;
+                }
+                case "getelementsbyname":
+                {
+                    string want = args.Length > 0 ? args[0].ToStringVariant() : "";
+                    var matches = _document.ElementDescendants()
+                        .Where(e => string.Equals(e.GetAttr("name"), want, StringComparison.Ordinal))
+                        .ToList();
+                    result = VbsVariant.Of(new VbsElementList(matches, _canvas, _page));
+                    return true;
+                }
+                case "getelementsbytagname":
+                {
+                    string tag = args.Length > 0 ? args[0].ToStringVariant().ToLowerInvariant() : "";
+                    var matches = _document.ElementDescendants()
+                        .Where(e => e.TagName == tag)
+                        .ToList();
+                    result = VbsVariant.Of(new VbsElementList(matches, _canvas, _page));
+                    return true;
+                }
+                case "createelement":
+                {
+                    string tag = args.Length > 0 ? args[0].ToStringVariant() : "div";
+                    result = ToVbsElementValue(new DomElement(tag), _canvas, _page);
+                    return true;
+                }
+                case "open":
+                    _writeBuffer.Clear();
+                    result = VbsVariant.Empty;
+                    return true;
+                case "close":
+                    result = VbsVariant.Empty;
+                    return true;
+            }
+            result = default;
+            return false;
+        }
+
         public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
         public bool TrySetDefault(VbsVariant value) => false;
         public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
         { result = default; return false; }
         public bool TryEnumerate(out IEnumerable<VbsVariant> items)
         { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    /// <summary>document.all for VBScript: item access by index, id or
+    /// name; length; tags(). Mirrors the JS LegacyDomCollection surface.</summary>
+    private sealed class VbsAllCollection : IVbsDispatchObject
+    {
+        private readonly DomDocument _document;
+        private readonly BrowserCanvas _canvas;
+        private readonly VbsPageState _page;
+        public VbsAllCollection(DomDocument document, BrowserCanvas canvas, VbsPageState page)
+        {
+            _document = document;
+            _canvas = canvas;
+            _page = page;
+        }
+        public string VbsTypeName => "HTMLCollection";
+
+        private List<DomElement> Snapshot() =>
+            _document.ElementDescendants().ToList();
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            if (name.Equals("length", StringComparison.OrdinalIgnoreCase))
+            {
+                value = VbsVariant.FromLong(Snapshot().Count);
+                return true;
+            }
+            // Index by ordinal string (all("0")) or by id/name.
+            if (int.TryParse(name, out int index))
+            {
+                var list = Snapshot();
+                if (index >= 0 && index < list.Count)
+                {
+                    value = ToVbsElementValue(list[index], _canvas, _page);
+                    return true;
+                }
+                value = VbsVariant.Empty;
+                return true;
+            }
+            var byId = _document.GetElementByIdFast(name);
+            if (byId != null)
+            {
+                value = ToVbsElementValue(byId, _canvas, _page);
+                return true;
+            }
+            var byName = _document.ElementDescendants().FirstOrDefault(e =>
+                string.Equals(e.GetAttr("name"), name, StringComparison.Ordinal));
+            if (byName != null)
+            {
+                value = ToVbsElementValue(byName, _canvas, _page);
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value) => false;
+
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            if (name.Equals("item", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("tags", StringComparison.OrdinalIgnoreCase))
+            {
+                // all.item(i) and all.tags("div") — reuse the id/name lookup.
+                string key = args.Length > 0 ? args[0].ToStringVariant() : "";
+                return TryGetMember(key, out result);
+            }
+            // all("navHome") — default-style call through TryInvoke.
+            if (args.Length == 1)
+                return TryGetMember(args[0].ToStringVariant(), out result);
+            result = default;
+            return false;
+        }
+
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        {
+            if (args.Length == 1)
+                return TryGetMember(args[0].ToStringVariant(), out result);
+            result = default;
+            return false;
+        }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Snapshot().Select(e => ToVbsElementValue(e, _canvas, _page)); return true; }
+    }
+
+    /// <summary>A named-element result list (getElementsByName/TagName).</summary>
+    private sealed class VbsElementList : IVbsDispatchObject
+    {
+        private readonly List<DomElement> _elements;
+        private readonly BrowserCanvas _canvas;
+        private readonly VbsPageState _page;
+        public VbsElementList(List<DomElement> elements, BrowserCanvas canvas, VbsPageState page)
+        {
+            _elements = elements;
+            _canvas = canvas;
+            _page = page;
+        }
+        public string VbsTypeName => "HTMLCollection";
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            if (name.Equals("length", StringComparison.OrdinalIgnoreCase))
+            {
+                value = VbsVariant.FromLong(_elements.Count);
+                return true;
+            }
+            if (int.TryParse(name, out int index) && index >= 0 && index < _elements.Count)
+            {
+                value = ToVbsElementValue(_elements[index], _canvas, _page);
+                return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value) => false;
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            string key = args.Length > 0 ? args[0].ToStringVariant() : "";
+            return TryGetMember(key, out result);
+        }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        {
+            if (args.Length == 1 && int.TryParse(args[0].ToStringVariant(), out int i) &&
+                i >= 0 && i < _elements.Count)
+            {
+                result = ToVbsElementValue(_elements[i], _canvas, _page);
+                return true;
+            }
+            result = default;
+            return false;
+        }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = _elements.Select(e => ToVbsElementValue(e, _canvas, _page)); return true; }
     }
 
     public virtual void CloseHostWindow()

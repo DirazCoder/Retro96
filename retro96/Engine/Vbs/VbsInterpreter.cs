@@ -511,6 +511,26 @@ public sealed class VbsInterpreter
                     if (indexed.TryAssignIndexed(m2.Member, indices, value, isSet))
                         return;
                 }
+                // `document.all("slot").innerText = v` resolves to an element
+                // object; generic host objects accept the call and get the
+                // member put (no indexed-property support needed).
+                if (objVal.Type == VbVarType.Object && objVal.AsObject() is { } plainObj)
+                {
+                    var argVals = EvalArgs(inv.Args, f);
+                    if (plainObj.TryInvoke(m2.Member, argVals, out var elemVal) &&
+                        elemVal.Type == VbVarType.Object &&
+                        elemVal.AsObject() is { } elementObject &&
+                        elementObject != plainObj)
+                    {
+                        // Assign to the returned object's default/member —
+                        // `innerText =` lands on the element wrapper.
+                        if (elementObject.TrySetMember("value", value) ||
+                            elementObject.TrySetDefault(value))
+                            return;
+                        if (TrySetOnReturnedObject(elementObject, inv, value, isSet))
+                            return;
+                    }
+                }
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                     $"Object doesn't support this property or method: '{m2.Member}'");
             }
@@ -807,6 +827,17 @@ public sealed class VbsInterpreter
         }
     }
 
+    /// <summary>Best-effort member put on an object returned from an
+    /// indexed read (generic host objects).</summary>
+    private static bool TrySetOnReturnedObject(IVbsDispatchObject obj,
+        VbsInvokeExpr inv, VbsVariant value, bool isSet)
+    {
+        // `member = value` where member is the invoked name itself.
+        if (inv.Target is VbsMemberExpr m && obj.TrySetMember(m.Member, value))
+            return true;
+        return false;
+    }
+
     private VbsVariant EvalName(VbsNameExpr e, VbsFrame f)
     {
         if (TryFindCell(e.Name, f, out var cell))
@@ -943,6 +974,10 @@ public sealed class VbsInterpreter
                             "Object doesn't support this property or method");
                     }
                     var argVals = EvalArgs(e.Args, f);
+                    // `document.all("x")`: an invoke on the object itself
+                    // (member read + call) before the default-property path.
+                    if (obj.TryInvoke(n, argVals, out var namedRes)) return namedRes;
+                    if (argVals.Length == 0 && obj.TryGetMember(n, out namedRes)) return namedRes;
                     if (obj.TryInvokeDefault(argVals, out var res)) return res;
                     throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                         "Object doesn't support this property or method");

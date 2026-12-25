@@ -30,6 +30,7 @@
     <Compile Include="DebugLogStub.cs" />
     <Compile Include="../../retro96/Engine/Drawing/*.cs" />
     <Compile Include="BrowserCanvasStub.cs" />
+    <Compile Include="../../retro96/Engine/Vbs/*.cs" />
     <!-- engine sources -->
     <Compile Include="../../retro96/Engine/Html/HtmlTokenizer.cs" />
     <Compile Include="../../retro96/Engine/Html/HtmlParser.cs" />
