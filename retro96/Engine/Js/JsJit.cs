@@ -63,6 +63,17 @@ internal static class JsJit
     internal static long StatCompiledRuns;   // RunJitLoop invocations
     internal static long StatOsr;            // VM->compiled loop transfers
     internal static long StatRegions;        // specialized loop regions compiled
+
+    /// <summary>The exact CLR type of a plain (non-DOM, non-function)
+    /// object — the identity bound by inline caches, so DOM wrappers and
+    /// JsFunctions keep their virtual Get/Set authoritative.</summary>
+    internal static readonly Type PlainObjectType = typeof(JsObject);
+
+    /// <summary>Bytecode size ceiling for JIT candidates. Giant programs
+    /// (eval-bomb regressions build 60k-op single expressions) would
+    /// compile into megabyte DynamicMethods — the VM dispatch wins there,
+    /// and the ceiling bounds per-engine JIT memory and compile time.</summary>
+    internal const int MaxCompilableCodeBytes = 32 * 1024;
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Refusals =
         new(System.StringComparer.Ordinal);
 
@@ -76,6 +87,228 @@ internal static class JsJit
     {
         string key = code.DebugName + ": " + (code.JitRefusal ?? "?");
         Refusals.AddOrUpdate(key, 1, (_, n) => n + 1);
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // Inline caches. Emitted IL guards a fast path by object identity (and,
+    // for call sites, callee+scope identity); the guarded body performs the
+    // LIVE operation (own-property dictionary access, dense element
+    // stelem/stelem) — nothing is value-cached, so every mutation path
+    // (prototype change, delete, DOM write-through) is visible to the next
+    // access without any invalidation protocol. The cache binds only facts
+    // that identity implies: an exact-type plain JsObject (never a DOM
+    // wrapper, never a JsFunction), plainness for writes (no ReadOnly
+    // attributes), and — for call sites — the callee/this derivation for a
+    // specific scope chain.
+    //
+    // Two entries per site (monomorphic pair): a site that alternates
+    // between two receivers (arr[i] over two arrays, o/p pairs) stays on
+    // the fast path; beyond that the miss handler keeps repopulating until
+    // the megamorphic cutoff freezes the site to the shared slow path
+    // forever. Misses are counted per DISTINCT-object populate, not per
+    // access, so a frozen site costs one extra compare.
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// <summary>Property-site inline cache: the two receiver objects this
+    /// site has most recently seen (identity guard; plainness was verified
+    /// by the miss handler before an object is stored here).</summary>
+    internal sealed class JsPropIC
+    {
+        internal JsObject? A, B;
+        internal int Misses;      // distinct-object populates so far
+        internal bool Frozen;     // megamorphic: never populate again
+    }
+
+    /// <summary>Call-site inline cache: the callee/this pair for one
+    /// (function, scope-chain) combination. HasThis = false means the this
+    /// value is the live global (recomputed per call, so window
+    /// reassignment is honoured).</summary>
+    internal sealed class JsCallIC
+    {
+        internal JsFunction? Fn;
+        internal JsScope? Scope;
+        internal JsValue ThisValue;
+        internal bool HasThis;
+        internal int Misses;
+        internal bool Frozen;
+    }
+
+    internal static JsPropIC[] PropIcPool = Array.Empty<JsPropIC>();
+    internal static JsCallIC[] CallIcPool = Array.Empty<JsCallIC>();
+    private static readonly object _icPoolLock = new();
+    private static int _propIcCount, _callIcCount;
+    private const int IcMegamorphic = 64;
+
+    /// <summary>Cold every inline cache. Called when a new engine instance
+    /// is constructed: pool entries hold STRONG references (the cached
+    /// receiver, callee, scope, this) — without the reset a long-lived
+    /// process that runs many engines (a browser session, the conformance
+    /// worker) would root every finished engine's entire object graph
+    /// through the static pools and grow without bound. Replacement, not
+    /// clearing: the pool arrays are never moved or emptied (running
+    /// compiled code may hold a stale array reference), but each live slot
+    /// is swapped for a fresh cache object, so in-flight guards simply miss
+    /// and repopulate. Code objects shared between engines (the compile
+    /// cache) keep running correctly — their sites just run cold.</summary>
+    internal static void ResetIcPools()
+    {
+        lock (_icPoolLock)
+        {
+            for (int i = 0; i < _propIcCount; i++)
+                PropIcPool[i] = new JsPropIC();
+            for (int i = 0; i < _callIcCount; i++)
+                CallIcPool[i] = new JsCallIC();
+        }
+    }
+
+    /// <summary>Reserve pool slots for a compilation. Called once per
+    /// compilation before emission so the pool arrays never move while
+    /// emitted code is running (a delegate can only reference indices
+    /// assigned before it was created, and the pool only grows).</summary>
+    private static int AllocPropICs(int count)
+    {
+        lock (_icPoolLock)
+        {
+            int first = _propIcCount;
+            if (_propIcCount + count > PropIcPool.Length)
+            {
+                int cap = Math.Max(64, Math.Max(_propIcCount + count, PropIcPool.Length * 2));
+                Array.Resize(ref PropIcPool, cap);
+            }
+            for (int i = 0; i < count; i++)
+                PropIcPool[_propIcCount + i] = new JsPropIC();
+            _propIcCount += count;
+            return first;
+        }
+    }
+
+    private static int AllocCallICs(int count)
+    {
+        lock (_icPoolLock)
+        {
+            int first = _callIcCount;
+            if (_callIcCount + count > CallIcPool.Length)
+            {
+                int cap = Math.Max(64, Math.Max(_callIcCount + count, CallIcPool.Length * 2));
+                Array.Resize(ref CallIcPool, cap);
+            }
+            for (int i = 0; i < count; i++)
+                CallIcPool[_callIcCount + i] = new JsCallIC();
+            _callIcCount += count;
+            return first;
+        }
+    }
+
+    /// <summary>GET-site miss handler: record the receiver when it is a
+    /// plain exact-type JsObject (base Get semantics — own dictionary hit
+    /// else prototype walk — is what the emitted fast path inlines).</summary>
+    internal static void PropICMissGet(JsPropIC ic, JsValue target)
+    {
+        if (ic.Frozen) return;
+        if (target.Type is not (JsType.Object or JsType.Function)) return;
+        var obj = target.GetObjectOrFunction();
+        if (ReferenceEquals(obj, ic.A) || ReferenceEquals(obj, ic.B)) return;
+        if (++ic.Misses > IcMegamorphic)
+        {
+            ic.Frozen = true;
+            ic.A = ic.B = null;
+            return;
+        }
+        // identity implies exact-type JsObject ⇒ base (non-virtual) Get/Set
+        if (obj.GetType() != typeof(JsObject)) return;
+        if (ic.A is null) ic.A = obj;
+        else if (ic.B is null) ic.B = obj;
+        else { ic.A = ic.B; ic.B = obj; }   // rotate the older entry out
+    }
+
+    /// <summary>SET-site miss handler: plain exact-type objects only. Arrays
+    /// take the element path (their Set has length/element semantics),
+    /// Arguments objects write through to mapped parameters, and anything
+    /// that could carry a ReadOnly attribute is excluded by the live
+    /// HasReadOnlyAttr guard anyway — populate-time exclusion is a
+    /// fast-path-frequency decision, not a correctness one.</summary>
+    internal static void PropICMissSet(JsPropIC ic, JsValue target)
+    {
+        if (ic.Frozen) return;
+        if (target.Type is not (JsType.Object or JsType.Function)) return;
+        var obj = target.GetObjectOrFunction();
+        if (ReferenceEquals(obj, ic.A) || ReferenceEquals(obj, ic.B)) return;
+        if (++ic.Misses > IcMegamorphic)
+        {
+            ic.Frozen = true;
+            ic.A = ic.B = null;
+            return;
+        }
+        if (obj.GetType() != typeof(JsObject)) return;
+        if (obj.Class == "Array" || obj.Class == "Arguments") return;
+        if (ic.A is null) ic.A = obj;
+        else if (ic.B is null) ic.B = obj;
+        else { ic.A = ic.B; ic.B = obj; }
+    }
+
+    /// <summary>Call-site miss handler: repopulate the cached
+    /// callee/this/scope triple with exactly the CallOp derivation. A miss
+    /// with the SAME function only refreshes the scope (the this
+    /// derivation depends on the calling scope, not the callee).</summary>
+    internal static void CallICMiss(JsInterpreter interp, JsCallIC ic, JsValue callee, string calleeName)
+    {
+        if (callee.Type != JsType.Function) return;
+        var fn = callee.GetFunction();
+        if (ReferenceEquals(fn, ic.Fn))
+        {
+            // same callee under a different scope chain — refresh in place
+            ic.Scope = interp.CurrentScope;
+            if (calleeName != "expression" &&
+                interp.CurrentScope.ThisFor(calleeName) is { } owner)
+            {
+                ic.ThisValue = JsValue.FromObject(owner);
+                ic.HasThis = true;
+            }
+            else
+            {
+                ic.HasThis = false;
+                ic.ThisValue = default;
+            }
+            if (fn.UseFunctionObjectAsThis)
+            {
+                ic.ThisValue = callee;
+                ic.HasThis = true;
+            }
+            return;
+        }
+        if (ic.Frozen) return;
+        if (++ic.Misses > IcMegamorphic)
+        {
+            ic.Frozen = true;
+            ic.Fn = null;
+            ic.Scope = null;
+            ic.HasThis = false;
+            return;
+        }
+        // cacheable callees: script functions only. Native functions take
+        // the helper path (they may throw RegexMatchTimeoutException etc.);
+        // the global eval function reached through a non-bare reference is
+        // INDIRECT eval (§15.1.2.1) and must keep taking it.
+        if (fn.Body is null) return;
+        if (ReferenceEquals(fn, interp.GlobalEvalFunction) && calleeName != "eval") return;
+        ic.Fn = fn;
+        ic.Scope = interp.CurrentScope;
+        if (calleeName != "expression" &&
+            interp.CurrentScope.ThisFor(calleeName) is { } owner2)
+        {
+            ic.ThisValue = JsValue.FromObject(owner2);
+            ic.HasThis = true;
+        }
+        else
+        {
+            ic.HasThis = false;
+            ic.ThisValue = default;
+        }
+        if (fn.UseFunctionObjectAsThis)
+        {
+            ic.ThisValue = callee;
+            ic.HasThis = true;
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -1052,6 +1285,11 @@ internal static class JsJit
                         // emitter materializes and spills, no work item
                         break;
                     }
+                    case JsOp.GetProp: Pop(1); Push(KTagged); break;
+                    case JsOp.SetProp: { int t = Top(); Pop(2); Push(t); break; }
+                    case JsOp.GetPropDyn: Pop(2); Push(KTagged); break;
+                    case JsOp.SetPropDyn: { int t = Top(); Pop(3); Push(t); break; }
+                    case JsOp.GetPropDynKeep: Pop(1); Push(KTagged); break;
                     case JsOp.JmpTrueKeep or JsOp.JmpFalseKeep:
                     {
                         int t = I32At(buf, opnd);
@@ -1151,6 +1389,20 @@ internal static class JsJit
     {
         if (code.JitEntry is { } have) return have;
         if (code.JitTried) return null;
+        // Giant programs (the eval-bomb regressions build single 60k-op
+        // expressions; real 1996 functions are under ~2k ops) compile into
+        // megabyte DynamicMethods whose JIT alone spikes gigabytes — the VM
+        // dispatch wins by orders of magnitude there.
+        if (code.Code.Length > MaxCompilableCodeBytes)
+        {
+            code.JitTried = true;
+            code.JitRefusal = $"function too large ({code.Code.Length}B > {MaxCompilableCodeBytes}B) — the VM wins on giant programs";
+            System.Threading.Interlocked.Increment(ref StatRefused);
+            RecordRefusal(code);
+            if (_fallbackLogEnabled)
+                Retro96.DebugLog.JsWrite($"JIT_REFUSED {code.DebugName}: {code.JitRefusal}");
+            return null;
+        }
         if (IsSmallLeaf(code))
         {
             code.JitTried = true;
@@ -1249,14 +1501,25 @@ internal static class JsJit
             // PrepareDelegate does, and throws InvalidProgramException for
             // exactly this defect class: verified with a mismatched-argument
             // probe before trusting it.)
-            try
+            //
+            // SKIPPED in test mode (JitHotThreshold == 1): the verification
+            // costs ~5ms of forced compilation per method, and test mode
+            // force-compiles EVERY function — 200k one-shot `new Function`
+            // bodies (js1_5 regress-451322) would burn >15 minutes on it.
+            // There a defective compilation fails LOUDLY (the sweep reports
+            // CRASH) instead of silently refusing — exactly what a
+            // differential test configuration wants.
+            if (JsEngineOptions.JitHotThreshold != 1)
             {
-                System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(entry);
-            }
-            catch (Exception vex)
-            {
-                code.JitRefusal = $"self-verify: {vex.GetType().Name}: {vex.Message}";
-                return null;
+                try
+                {
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(entry);
+                }
+                catch (Exception vex)
+                {
+                    code.JitRefusal = $"self-verify: {vex.GetType().Name}: {vex.Message}";
+                    return null;
+                }
             }
             return entry;
         }
@@ -1284,6 +1547,27 @@ internal static class JsJit
         private readonly ILGenerator _il;
         private readonly Dictionary<int, EmitLabel> _labels = new();
         private readonly LocalBuilder _consts, _stack, _cells, _sp, _t, _v1, _v2, _v3;
+        private readonly LocalBuilder _obj, _d, _i, _fe, _args, _fn, _callIc;
+
+        // inline-cache slot ranges handed out at emission time. The counts
+        // are pre-computed by a scan (see Compile) so the pools are final
+        // before any IL referencing them exists.
+        private int _propIcBase, _propIcCursor, _propIcLimit;
+        private int _callIcBase, _callIcCursor, _callIcLimit;
+
+        private int NextPropIc()
+        {
+            if (_propIcCursor >= _propIcLimit)
+                throw new NotSupportedException("prop IC pool overflow");
+            return _propIcBase + _propIcCursor++;
+        }
+
+        private int NextCallIc()
+        {
+            if (_callIcCursor >= _callIcLimit)
+                throw new NotSupportedException("call IC pool overflow");
+            return _callIcBase + _callIcCursor++;
+        }
 
         // ── region specialization state ──────────────────────────────────
         private sealed class RegionSpec
@@ -1312,6 +1596,13 @@ internal static class JsJit
             _v1 = il.DeclareLocal(typeof(JsValue));
             _v2 = il.DeclareLocal(typeof(JsValue));
             _v3 = il.DeclareLocal(typeof(JsValue));
+            _obj = il.DeclareLocal(typeof(JsObject));
+            _d = il.DeclareLocal(typeof(double));
+            _i = il.DeclareLocal(typeof(int));
+            _fe = il.DeclareLocal(typeof(JsValue[]));
+            _args = il.DeclareLocal(typeof(JsValue[]));
+            _fn = il.DeclareLocal(typeof(JsFunction));
+            _callIc = il.DeclareLocal(typeof(JsCallIC));
         }
 
         internal void Compile()
@@ -1400,6 +1691,32 @@ internal static class JsJit
                     _specB[i] ??= _il.DeclareLocal(typeof(int));
                 }
             }
+
+            // inline-cache budget: property ICs exist for every template
+            // GetProp/SetProp plus one per specialized emission of the same
+            // ops inside a region (spec and template are separate sites);
+            // call ICs for every Call op. Reserved in one shot so the pool
+            // arrays are final before any emitted code can run.
+            int propIcNeed = 0, callIcNeed = 0;
+            {
+                var regionPcs = new HashSet<int>();
+                foreach (var r in _regions)
+                    foreach (var p in r.Plan.Pcs) regionPcs.Add(p);
+                int scanIc = 0;
+                while (scanIc < _buf.Length)
+                {
+                    var o = (JsOp)_buf[scanIc];
+                    bool isPropName = o is JsOp.GetProp or JsOp.SetProp;
+                    if (isPropName) propIcNeed++;
+                    if (isPropName && regionPcs.Contains(scanIc)) propIcNeed++;
+                    if (o == JsOp.Call) callIcNeed++;
+                    scanIc += 1 + JsBytecode.OperandSize(o);
+                }
+            }
+            _propIcBase = AllocPropICs(propIcNeed);
+            _propIcLimit = _propIcBase + propIcNeed;
+            _callIcBase = AllocCallICs(callIcNeed);
+            _callIcLimit = _callIcBase + callIcNeed;
 
             // prologue: cache consts/stack/cells, sp = f.Sp
             LdFrame(); Ld(FrameCode); Ld(CodeConstants); _il.Emit(OpCodes.Stloc, _consts);
@@ -1578,42 +1895,41 @@ internal static class JsJit
                 {
                     StorePc(opPc);
                     PopTo(_v1);
-                    _il.Emit(OpCodes.Ldloc, _v1); ConstStringToStack(U16(pc)); Call(MiGetProperty); Stloc(_v1);
-                    PushV1();
+                    EmitPropGetIC(U16(pc), NextPropIc());
+                    PushLocal(_v2);
                     break;
                 }
                 case JsOp.GetPropDyn:
                 {
                     StorePc(opPc);
                     PopTo(_v1); PopTo(_v2);
-                    _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1); Call(MiGetPropDynVals); Stloc(_v1);
-                    PushV1();
+                    EmitArrayGetFast();
+                    PushLocal(_v3);
                     break;
                 }
                 case JsOp.GetPropDynKeep:
                 {
                     StorePc(opPc);
-                    SpOut();
-                    _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1); Call(MiGetPropDynKeepOp);
-                    SpIn();
+                    PopTo(_v1);
+                    PeekTo(_v2, 1);
+                    EmitArrayGetFast();
+                    PushLocal(_v3);
                     break;
                 }
                 case JsOp.SetProp:
                 {
                     StorePc(opPc);
                     PopTo(_v1); PopTo(_v2);
-                    _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldloc, _v2); ConstStringToStack(U16(pc));
-                    _il.Emit(OpCodes.Ldloc, _v1); Call(MiSetPropVals);
-                    PushV1();
+                    EmitPropSetIC(U16(pc), NextPropIc());
+                    PushLocal(_v1);
                     break;
                 }
                 case JsOp.SetPropDyn:
                 {
                     StorePc(opPc);
                     PopTo(_v1); PopTo(_v2); PopTo(_v3);
-                    _il.Emit(OpCodes.Ldloc, _v3); _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1);
-                    Call(MiSetPropDynVals);
-                    PushV1();
+                    EmitArraySetFast();
+                    PushLocal(_v1);
                     break;
                 }
                 case JsOp.DelProp:
@@ -1706,11 +2022,7 @@ internal static class JsJit
                 case JsOp.Call:
                 {
                     StorePc(opPc);
-                    SpOut();
-                    _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
-                    _il.Emit(OpCodes.Ldc_I4, U16(pc)); _il.Emit(OpCodes.Ldc_I4, U16(pc + 2));
-                    Call(MiCallOp);
-                    SpIn();
+                    EmitCallIC(opPc, U16(pc), U16(pc + 2));
                     break;
                 }
                 case JsOp.CallMethod:
@@ -1799,8 +2111,20 @@ internal static class JsJit
                 }
                 case JsOp.PutPropDyn:
                 {
+                    // BUG FIX (latent, from the Phase 4 emitter): the old
+                    // body did SpAdd(-2) BEFORE reading the operands, then
+                    // read stack[sp-1] into all three locals — i.e. it
+                    // called PutPropDynVals(obj, obj, obj), storing the
+                    // object under its own stringification and popping one
+                    // value too many. Any JIT'd object literal with computed
+                    // keys ({ 0: "zero" }) silently built
+                    // { "[object Object]": obj } and smashed the stack depth.
+                    // The real op (see the VM): pop value, pop key, PEEK the
+                    // object — it stays for the next literal property.
                     StorePc(opPc);
-                    SpAdd(-2); TopTo(_v1); TopTo(_v2); PeekTo(_v3, 1);
+                    PopTo(_v1);      // value
+                    PopTo(_v2);      // key
+                    PeekTo(_v3, 1);  // obj stays on the stack
                     _il.Emit(OpCodes.Ldloc, _v3); _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1);
                     Call(MiPutPropDynVals);
                     break;
@@ -2276,7 +2600,19 @@ internal static class JsJit
                         break;
                     }
                     case JsOp.PrepAssign:
-                        break;   // sink resolution is irrelevant while owned
+                        // NOT a no-op. The sink must be prepared even in spec
+                        // mode: a deopt at the paired StorePrepared (the
+                        // stored value arrived tagged) lands in the TEMPLATE
+                        // emission, which reads f.ObjCells[site.RefIndex] — a
+                        // skipped PrepAssign leaves it null and the frame
+                        // dies with NullReferenceException (the
+                        // regress-466262 shape: for (d=0;d<3;++d) if (d==2)
+                        // e=""; the third iteration deopts).
+                        StorePc(opPc);
+                        _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+                        SiteToStack(U16(opnd));
+                        Call(MiPrepAssignSite);
+                        break;
 
                     case JsOp.StorePrepared:
                     {
@@ -2446,6 +2782,123 @@ internal static class JsJit
                         SpAdd(1);
                         kinds = Push(kinds[sp - 1]); sp++;
                         break;
+
+                    // ── property/array accesses inside the unboxed region:
+                    // the same IC/array emission the template uses, wrapped
+                    // by materialization of the (possibly unboxed) operand
+                    // into the frame stack and tagged-kind tracking. An
+                    // unboxed target is boxed for the access; the result
+                    // is a tagged value on the frame stack.
+                    case JsOp.GetProp:
+                    {
+                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);
+                        StorePc(opPc);
+                        // target → _v1 from the frame stack, then pop
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v1);
+                        SpAdd(-1); sp--; kinds = kinds[..^1];
+                        EmitPropGetIC(U16(opnd), NextPropIc());
+                        PushLocal(_v2);
+                        kinds = Push(KTagged); sp++;
+                        break;
+                    }
+                    case JsOp.SetProp:
+                    {
+                        int valKind = kinds[sp - 1];
+                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // value
+                        if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // target
+                        StorePc(opPc);
+                        // value → _v1 (stack[Sp-1]); target → _v2 (stack[Sp-2])
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v1);
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_2); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v2);
+                        SpAdd(-1); sp--;
+                        kinds = kinds[..^1];
+                        kinds[^1] = valKind;   // result kind = the stored value's kind
+                        EmitPropSetIC(U16(opnd), NextPropIc());
+                        // the result (the value) becomes the new top: write
+                        // the boxed value to the frame slot and move the
+                        // unboxed payload down one position
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
+                        if (valKind != KTagged)
+                        {
+                            _il.Emit(OpCodes.Ldloc, valKind == KNum ? _specD[sp] : _specB[sp]);
+                            _il.Emit(OpCodes.Stloc, valKind == KNum ? _specD[sp - 1] : _specB[sp - 1]);
+                        }
+                        break;
+                    }
+                    case JsOp.GetPropDyn:
+                    {
+                        if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // target
+                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // key
+                        StorePc(opPc);
+                        // key → _v1 (stack[Sp-1]); target → _v2 (stack[Sp-2])
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v1);
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_2); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v2);
+                        SpAdd(-1); sp--; kinds = kinds[..^1];
+                        EmitArrayGetFast();
+                        PushLocal(_v3);
+                        kinds = Push(KTagged); sp++;
+                        break;
+                    }
+                    case JsOp.GetPropDynKeep:
+                    {
+                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // key only
+                        StorePc(opPc);
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v1);
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_2); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v2);
+                        SpAdd(-1); sp--; kinds = kinds[..^1];
+                        EmitArrayGetFast();
+                        PushLocal(_v3);
+                        kinds = Push(KTagged); sp++;
+                        break;
+                    }
+                    case JsOp.SetPropDyn:
+                    {
+                        int valKindD = kinds[sp - 1];
+                        if (kinds[sp - 3] != KTagged) MaterializeDepth(sp - 3, kinds[sp - 3]);   // target
+                        if (kinds[sp - 2] != KTagged) MaterializeDepth(sp - 2, kinds[sp - 2]);   // key
+                        if (kinds[sp - 1] != KTagged) MaterializeDepth(sp - 1, kinds[sp - 1]);   // value
+                        StorePc(opPc);
+                        // value → _v1 (Sp-1); key → _v2 (Sp-2); target → _v3 (Sp-3)
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v1);
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_2); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v2);
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_3); _il.Emit(OpCodes.Sub);
+                        LdelemValue(); Stloc(_v3);
+                        SpAdd(-2); sp -= 2;
+                        kinds = kinds[..^2];
+                        kinds[^1] = valKindD;
+                        EmitArraySetFast();
+                        // result (the value) at the new top
+                        _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                        _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                        _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
+                        if (valKindD != KTagged)
+                        {
+                            _il.Emit(OpCodes.Ldloc, valKindD == KNum ? _specD[sp + 1] : _specB[sp + 1]);
+                            _il.Emit(OpCodes.Stloc, valKindD == KNum ? _specD[sp - 1] : _specB[sp - 1]);
+                        }
+                        break;
+                    }
 
                     case JsOp.Pop: SpAdd(-1); sp--; kinds = kinds[..^1]; break;
 
@@ -2651,6 +3104,366 @@ internal static class JsJit
             for (int i = 0; i < _code.Constants.Length; i++)
                 if (ReferenceEquals(_code.Constants[i], site)) return i;
             throw new NotSupportedException("site not in constant pool");
+        }
+
+        // ═════════════════════════════════════════════════════════════════
+        // Inline-cache emission. Every fast path performs the LIVE operation
+        // — no value caching — so mutations are always visible; the cache
+        // only binds receiver identity (implying exact plain-JsObject
+        // semantics) and, for calls, the callee/this derivation for the
+        // current scope chain. Misses fall through to the very helper the
+        // template used before ICs existed (identical semantics), then
+        // repopulate through the miss handlers above.
+        // ═════════════════════════════════════════════════════════════════
+
+        /// <summary>if (v.Type is Object or Function) goto ok; else goto miss.</summary>
+        private void EmitTypeObjectOrFunction(LocalBuilder v, EmitLabel ok, EmitLabel miss)
+        {
+            Ldloca(v); Call(MiGetType);
+            _il.Emit(OpCodes.Ldc_I4, (int)JsType.Object); _il.Emit(OpCodes.Beq_S, ok);
+            Ldloca(v); Call(MiGetType);
+            _il.Emit(OpCodes.Ldc_I4, (int)JsType.Function); _il.Emit(OpCodes.Bne_Un, miss);
+        }
+
+        /// <summary>Property GET with a two-entry identity IC. Requires the
+        /// target JsValue in _v1; leaves the result JsValue in _v2 (also
+        /// uses _obj). Fast path: Type Object/Function + receiver == ic.A
+        /// (or B) + own-property dictionary hit. Everything else —
+        /// prototype chains, primitives, DOM wrappers, JsFunctions, holes —
+        /// runs GetProperty (the full shared semantics) and repopulates.
+        /// Semantics: an own-hit fast load equals base JsObject.Get's own
+        /// branch exactly; the own-miss path defers to the full helper
+        /// (prototype walk included).</summary>
+        private void EmitPropGetIC(int nameConstK, int icIdx)
+        {
+            var typeOk = _il.DefineLabel();
+            var fastB = _il.DefineLabel();
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            EmitTypeObjectOrFunction(_v1, typeOk, slow);
+            _il.MarkLabel(typeOk);
+
+            // receiver → _obj; identity == ic.A?
+            _il.Emit(OpCodes.Ldloca, _v1); Call(MiGetObjectOrFunction); Stloc(_obj);
+            _il.Emit(OpCodes.Ldloc, _obj);
+            _il.Emit(OpCodes.Ldsfld, FiPropIcPool);
+            _il.Emit(OpCodes.Ldc_I4, icIdx);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsPropIC));
+            _il.Emit(OpCodes.Ldfld, FiIcA);
+            _il.Emit(OpCodes.Ceq);
+            _il.Emit(OpCodes.Brfalse, fastB);
+
+            // own-hit load on A
+            Ldloc(_obj); Call(MiGetProperties);
+            ConstStringToStack(nameConstK);
+            _il.Emit(OpCodes.Ldloca, _v2); Call(MiDictTryGetValue);
+            _il.Emit(OpCodes.Brfalse, fastB);
+            _il.Emit(OpCodes.Br, done);
+
+            // B: same receiver (already in _obj), identity == ic.B?
+            _il.MarkLabel(fastB);
+            _il.Emit(OpCodes.Ldloc, _obj);
+            _il.Emit(OpCodes.Ldsfld, FiPropIcPool);
+            _il.Emit(OpCodes.Ldc_I4, icIdx);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsPropIC));
+            _il.Emit(OpCodes.Ldfld, FiIcB);
+            _il.Emit(OpCodes.Ceq);
+            _il.Emit(OpCodes.Brfalse, slow);
+
+            Ldloc(_obj); Call(MiGetProperties);
+            ConstStringToStack(nameConstK);
+            _il.Emit(OpCodes.Ldloca, _v2); Call(MiDictTryGetValue);
+            _il.Emit(OpCodes.Brfalse, slow);
+
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            ConstStringToStack(nameConstK);
+            Call(MiGetProperty); Stloc(_v2);
+            // repopulate (pool slot is never null)
+            _il.Emit(OpCodes.Ldsfld, FiPropIcPool);
+            _il.Emit(OpCodes.Ldc_I4, icIdx);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsPropIC));
+            _il.Emit(OpCodes.Ldloc, _v1);
+            Call(MiPropICMissGet);
+
+            _il.MarkLabel(done);
+        }
+
+        /// <summary>Property SET with a two-entry identity IC. Requires the
+        /// target JsValue in _v2 and the value in _v1 (the value stays in
+        /// _v1 as the expression result). Fast path: identity + no ReadOnly
+        /// attribute anywhere on the receiver + direct dictionary store —
+        /// exactly base JsObject.Set for a plain object (the populate
+        /// handler excluded Array/Arguments classes, whose Set has element
+        /// / write-through semantics).</summary>
+        private void EmitPropSetIC(int nameConstK, int icIdx)
+        {
+            var typeOk = _il.DefineLabel();
+            var fastB = _il.DefineLabel();
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            EmitTypeObjectOrFunction(_v2, typeOk, slow);
+            _il.MarkLabel(typeOk);
+
+            // receiver → _obj; identity == ic.A?
+            _il.Emit(OpCodes.Ldloca, _v2); Call(MiGetObjectOrFunction); Stloc(_obj);
+            _il.Emit(OpCodes.Ldloc, _obj);
+            _il.Emit(OpCodes.Ldsfld, FiPropIcPool);
+            _il.Emit(OpCodes.Ldc_I4, icIdx);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsPropIC));
+            _il.Emit(OpCodes.Ldfld, FiIcA);
+            _il.Emit(OpCodes.Ceq);
+            _il.Emit(OpCodes.Brfalse, fastB);
+
+            // live ReadOnly guard — a later freeze must still be honoured
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiObjHasReadOnly);
+            _il.Emit(OpCodes.Brtrue, fastB);
+
+            Ldloc(_obj); Call(MiGetProperties);
+            ConstStringToStack(nameConstK);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            Call(MiDictSetItem);
+            _il.Emit(OpCodes.Br, done);
+
+            // B
+            _il.MarkLabel(fastB);
+            _il.Emit(OpCodes.Ldloc, _obj);
+            _il.Emit(OpCodes.Ldsfld, FiPropIcPool);
+            _il.Emit(OpCodes.Ldc_I4, icIdx);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsPropIC));
+            _il.Emit(OpCodes.Ldfld, FiIcB);
+            _il.Emit(OpCodes.Ceq);
+            _il.Emit(OpCodes.Brfalse, slow);
+
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiObjHasReadOnly);
+            _il.Emit(OpCodes.Brtrue, slow);
+
+            Ldloc(_obj); Call(MiGetProperties);
+            ConstStringToStack(nameConstK);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            Call(MiDictSetItem);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            _il.Emit(OpCodes.Ldarg_0); Ldloc(_v2);
+            ConstStringToStack(nameConstK);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            Call(MiSetPropVals);
+            _il.Emit(OpCodes.Ldsfld, FiPropIcPool);
+            _il.Emit(OpCodes.Ldc_I4, icIdx);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsPropIC));
+            _il.Emit(OpCodes.Ldloc, _v2);
+            Call(MiPropICMissSet);
+
+            _il.MarkLabel(done);
+        }
+
+        /// <summary>Dense-array indexed GET. Requires the key JsValue in _v1
+        /// and the target JsValue in _v2; leaves the result in _v3. Fast
+        /// path: integral key inside the dense window + exact plain
+        /// Array-class receiver + present flat slot ⇒ ldelem load. Every
+        /// miss (hole, out of window, negative/fractional/huge index,
+        /// non-array, prototype lookup, strings) runs GetPropDynVals —
+        /// the shared TryFastIndex + GetElementOrDefault + GetProperty
+        /// chain the VM runs.</summary>
+        private void EmitArrayGetFast()
+        {
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            // key must be an in-window integer
+            Ldloca(_v1); Call(MiGetType);
+            _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, slow);
+            _il.Emit(OpCodes.Ldloca, _v1); Call(MiGetNumber); Stloc(_d);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Ldc_R8, 0.0); _il.Emit(OpCodes.Blt, slow);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Ldc_R8, (double)JsObject.DenseWindowLimit); _il.Emit(OpCodes.Bge, slow);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Conv_I4); _il.Emit(OpCodes.Conv_R8);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Conv_I4); Stloc(_i);
+
+            // receiver: exact plain JsObject of Array class
+            var typeOk = _il.DefineLabel();
+            EmitTypeObjectOrFunction(_v2, typeOk, slow);
+            _il.MarkLabel(typeOk);
+            _il.Emit(OpCodes.Ldloca, _v2); Call(MiGetObjectOrFunction); Stloc(_obj);
+            _il.Emit(OpCodes.Ldloc, _obj); Call(MiObjGetType);
+            _il.Emit(OpCodes.Ldsfld, FiPlainObjectType);
+            _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _obj); Call(MiGetClass);
+            _il.Emit(OpCodes.Ldstr, "Array"); Call(MiStringEq);
+            _il.Emit(OpCodes.Brfalse, slow);
+
+            // bounds-checked present-slot load
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiFastElements); Stloc(_fe);
+            _il.Emit(OpCodes.Ldloc, _fe); _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _fe); _il.Emit(OpCodes.Ldlen); _il.Emit(OpCodes.Conv_I4);
+            _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, slow);
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiFastElementPresent);
+            _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ldelem, typeof(bool));
+            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _fe); _il.Emit(OpCodes.Ldloc, _i);
+            LdelemValue(); Stloc(_v3);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1);
+            Call(MiGetPropDynVals); Stloc(_v3);
+
+            _il.MarkLabel(done);
+        }
+
+        /// <summary>Dense-array indexed SET. Requires the value in _v1, the
+        /// key in _v2 and the target in _v3; the value stays in _v1 as the
+        /// expression result. Fast path: integral in-window key + plain
+        /// Array receiver + no ReadOnly attrs + index below both the flat
+        /// length and the cached array length ⇒ plain stelem (an in-bounds
+        /// write never changes the length). Growth, holes past the cached
+        /// length, sparse indices and everything else run SetPropDynVals
+        /// (TryFastIndex + SetElement + SetProperty).</summary>
+        private void EmitArraySetFast()
+        {
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            // key must be an in-window integer
+            Ldloca(_v2); Call(MiGetType);
+            _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, slow);
+            _il.Emit(OpCodes.Ldloca, _v2); Call(MiGetNumber); Stloc(_d);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Ldc_R8, 0.0); _il.Emit(OpCodes.Blt, slow);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Ldc_R8, (double)JsObject.DenseWindowLimit); _il.Emit(OpCodes.Bge, slow);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Conv_I4); _il.Emit(OpCodes.Conv_R8);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _d); _il.Emit(OpCodes.Conv_I4); Stloc(_i);
+
+            // receiver: exact plain JsObject of Array class
+            var typeOk = _il.DefineLabel();
+            EmitTypeObjectOrFunction(_v3, typeOk, slow);
+            _il.MarkLabel(typeOk);
+            _il.Emit(OpCodes.Ldloca, _v3); Call(MiGetObjectOrFunction); Stloc(_obj);
+            _il.Emit(OpCodes.Ldloc, _obj); Call(MiObjGetType);
+            _il.Emit(OpCodes.Ldsfld, FiPlainObjectType);
+            _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _obj); Call(MiGetClass);
+            _il.Emit(OpCodes.Ldstr, "Array"); Call(MiStringEq);
+            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiObjHasReadOnly);
+            _il.Emit(OpCodes.Brtrue, slow);
+
+            // in-bounds present-or-hole write (below cached length ⇒ no
+            // length change, below flat length ⇒ no growth)
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiFastLength);
+            _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, slow);
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiFastElements); Stloc(_fe);
+            _il.Emit(OpCodes.Ldloc, _fe); _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloc, _fe); _il.Emit(OpCodes.Ldlen); _il.Emit(OpCodes.Conv_I4);
+            _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, slow);
+            _il.Emit(OpCodes.Ldloc, _fe); _il.Emit(OpCodes.Ldloc, _i);
+            _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
+            _il.Emit(OpCodes.Ldloc, _obj); _il.Emit(OpCodes.Ldfld, FiFastElementPresent);
+            _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Stelem, typeof(bool));
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            _il.Emit(OpCodes.Ldloc, _v3); _il.Emit(OpCodes.Ldloc, _v2); _il.Emit(OpCodes.Ldloc, _v1);
+            Call(MiSetPropDynVals);
+
+            _il.MarkLabel(done);
+        }
+
+        /// <summary>IC-guarded direct call for JsOp.Call. Guard: callee is
+        /// the cached script function AND the caller's scope chain is the
+        /// cached one (the this-derivation is scope-sensitive). Fast path:
+        /// inline argument-array build + the shared CallScriptFunction —
+        /// the exact CallFunction script tail, on a pooled frame. Misses
+        /// run the CallOp helper (which also handles natives, indirect
+        /// eval, and ThisFor) and repopulate.</summary>
+        private void EmitCallIC(int opPc, int argc, int nameK)
+        {
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            // callee → _v3 (peeked below the arguments); ic → _callIc first
+            // so the slow path's repopulate always has a valid cache handle
+            PeekTo(_v3, argc + 1);
+            _il.Emit(OpCodes.Ldsfld, FiCallIcPool);
+            _il.Emit(OpCodes.Ldc_I4, NextCallIc());
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Castclass, typeof(JsCallIC)); Stloc(_callIc);
+            Ldloca(_v3); Call(MiGetType);
+            _il.Emit(OpCodes.Ldc_I4, (int)JsType.Function); _il.Emit(OpCodes.Bne_Un, slow);
+            _il.Emit(OpCodes.Ldloca, _v3); Call(MiGetFunction); Stloc(_fn);
+
+            // ic.Fn == callee && interp.CurrentScope == ic.Scope
+            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcFn);
+            _il.Emit(OpCodes.Ldloc, _fn); _il.Emit(OpCodes.Ceq);
+            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldarg_0); Call(MiGetCurrentScope);
+            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcScope);
+            _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
+
+            // args array built inline from the frame stack
+            _il.Emit(OpCodes.Ldc_I4, argc);
+            _il.Emit(OpCodes.Newarr, typeof(JsValue)); Stloc(_args);
+            for (int a = 0; a < argc; a++)
+            {
+                _il.Emit(OpCodes.Ldloc, _args); _il.Emit(OpCodes.Ldc_I4, a);
+                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                _il.Emit(OpCodes.Ldc_I4, argc - a); _il.Emit(OpCodes.Sub);
+                LdelemValue();
+                StelemValue();
+            }
+            SpAdd(-(argc + 1));
+
+            // this: the cached owner this, or the live global
+            var globalThis = _il.DefineLabel();
+            var callIt = _il.DefineLabel();
+            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcHasThis);
+            _il.Emit(OpCodes.Brfalse_S, globalThis);
+            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcThis);
+            Stloc(_v2);
+            _il.Emit(OpCodes.Br_S, callIt);
+
+            _il.MarkLabel(globalThis);
+            _il.Emit(OpCodes.Ldarg_0); Call(MiGlobalThis); Stloc(_v2);
+
+            _il.MarkLabel(callIt);
+            _il.Emit(OpCodes.Ldarg_0); Ldloc(_fn); Ldloc(_v2); Ldloc(_args);
+            Call(MiCallScriptFunction); Stloc(_v1);
+            PushLocal(_v1);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            SpOut();
+            _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldc_I4, argc); _il.Emit(OpCodes.Ldc_I4, nameK);
+            Call(MiCallOp);
+            SpIn();
+            // repopulate (callee still in the _v3 local)
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Ldloc, _callIc);
+            _il.Emit(OpCodes.Ldloc, _v3);
+            ConstStringToStack(nameK);
+            Call(MiCallICMiss);
+
+            _il.MarkLabel(done);
+        }
+
+        private void PushLocal(LocalBuilder v)
+        {
+            _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+            _il.Emit(OpCodes.Ldloc, v); StelemValue();
+            SpAdd(1);
         }
 
         /// <summary>Binary/Compound with a both-numbers fast path (the era
@@ -2861,6 +3674,7 @@ internal static class JsJit
 
         private void Ldloca(LocalBuilder v) => _il.Emit(OpCodes.Ldloca_S, v);
         private void Stloc(LocalBuilder v) => _il.Emit(OpCodes.Stloc, v);
+        private void Ldloc(LocalBuilder v) => _il.Emit(OpCodes.Ldloc, v);
         private void LdelemValue() => _il.Emit(OpCodes.Ldelem, typeof(JsValue));
         private void StelemValue() => _il.Emit(OpCodes.Stelem, typeof(JsValue));
         private void Call(MethodInfo mi) => _il.Emit(OpCodes.Call, mi);
@@ -2965,6 +3779,42 @@ internal static class JsJit
         private static readonly MethodInfo MiToBoolean = typeof(JsValue).GetMethod(nameof(JsValue.ToBoolean))!;
         private static readonly MethodInfo MiFromDouble = typeof(JsValue).GetMethod("From", new[] { typeof(double) })!;
         private static readonly MethodInfo MiFromBool = typeof(JsValue).GetMethod("From", new[] { typeof(bool) })!;
+
+        // ── inline-cache emission handles ────────────────────────────────
+        private static readonly MethodInfo MiGetObjectOrFunction = typeof(JsValue).GetMethod(nameof(JsValue.GetObjectOrFunction))!;
+        private static readonly MethodInfo MiGetFunction = typeof(JsValue).GetMethod(nameof(JsValue.GetFunction))!;
+        private static readonly MethodInfo MiObjGetType = typeof(object).GetMethod(nameof(object.GetType), Type.EmptyTypes)!;
+        private static readonly MethodInfo MiGetProperties = typeof(JsObject).GetProperty(nameof(JsObject.Properties))!.GetGetMethod()!;
+        private static readonly MethodInfo MiGetClass = typeof(JsObject).GetProperty(nameof(JsObject.Class))!.GetGetMethod()!;
+        private static readonly MethodInfo MiStringEq = typeof(string).GetMethod("op_Equality",
+            new[] { typeof(string), typeof(string) })!;
+        private static readonly MethodInfo MiDictTryGetValue = typeof(Dictionary<string, JsValue>).GetMethod(
+            "TryGetValue", new[] { typeof(string), typeof(JsValue).MakeByRefType() })!;
+        private static readonly MethodInfo MiDictSetItem = typeof(Dictionary<string, JsValue>).GetMethod(
+            "set_Item", new[] { typeof(string), typeof(JsValue) })!;
+        private static readonly MethodInfo MiCallScriptFunction = typeof(JsInterpreter).GetMethod(
+            nameof(JsInterpreter.CallScriptFunction), BindingFlags.NonPublic | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiGetCurrentScope = typeof(JsInterpreter).GetProperty(
+            nameof(JsInterpreter.CurrentScope), BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!.GetGetMethod(true)!;
+        private static readonly MethodInfo MiGlobalThis = typeof(JsInterpreter).GetMethod(
+            nameof(JsInterpreter.GlobalThis), BindingFlags.NonPublic | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiPropICMissGet = typeof(JsJit).GetMethod(nameof(PropICMissGet), NPS)!;
+        private static readonly MethodInfo MiPropICMissSet = typeof(JsJit).GetMethod(nameof(PropICMissSet), NPS)!;
+        private static readonly MethodInfo MiCallICMiss = typeof(JsJit).GetMethod(nameof(CallICMiss), NPS)!;
+        private static readonly FieldInfo FiPropIcPool = typeof(JsJit).GetField(nameof(PropIcPool), NPS)!;
+        private static readonly FieldInfo FiCallIcPool = typeof(JsJit).GetField(nameof(CallIcPool), NPS)!;
+        private static readonly FieldInfo FiPlainObjectType = typeof(JsJit).GetField(nameof(PlainObjectType), NPS)!;
+        private const BindingFlags NPI = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance;
+        private static readonly FieldInfo FiIcA = typeof(JsPropIC).GetField(nameof(JsPropIC.A), NPI)!;
+        private static readonly FieldInfo FiIcB = typeof(JsPropIC).GetField(nameof(JsPropIC.B), NPI)!;
+        private static readonly FieldInfo FiObjHasReadOnly = typeof(JsObject).GetField(nameof(JsObject.HasReadOnlyAttr), NPI)!;
+        private static readonly FieldInfo FiFastElements = typeof(JsObject).GetField(nameof(JsObject.FastElements), NPI)!;
+        private static readonly FieldInfo FiFastElementPresent = typeof(JsObject).GetField(nameof(JsObject.FastElementPresent), NPI)!;
+        private static readonly FieldInfo FiFastLength = typeof(JsObject).GetField(nameof(JsObject.FastLength), NPI)!;
+        private static readonly FieldInfo FiCallIcFn = typeof(JsCallIC).GetField(nameof(JsCallIC.Fn), NPI)!;
+        private static readonly FieldInfo FiCallIcScope = typeof(JsCallIC).GetField(nameof(JsCallIC.Scope), NPI)!;
+        private static readonly FieldInfo FiCallIcThis = typeof(JsCallIC).GetField(nameof(JsCallIC.ThisValue), NPI)!;
+        private static readonly FieldInfo FiCallIcHasThis = typeof(JsCallIC).GetField(nameof(JsCallIC.HasThis), NPI)!;
 
         // ── region specialization handles ──────────────────────────────
         private static readonly MethodInfo MiProbeSite = typeof(JsJit).GetMethod(nameof(ProbeSite),
