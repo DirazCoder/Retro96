@@ -196,11 +196,17 @@ public class LayoutBox
             maxScrollX, maxScrollY);
     }
 
-    public float ScrollableRight => ClipRightToAncestors(X + Math.Max(0f, Width));
+    public float ScrollableRight => ScrollableRightUsing(null);
 
-    public float ScrollableMarginRight => ClipRightToAncestors(MarginRect.Right);
+    // Scanning many boxes? Share one dictionary across the pass: asking a scroll
+    // container for its scrollbar walks its whole subtree.
+    public float ScrollableRightUsing(Dictionary<LayoutBox, bool>? verticalBars) =>
+        ClipRightToAncestors(X + Math.Max(0f, Width), verticalBars);
 
-    private float ClipRightToAncestors(float right)
+    public float ScrollableMarginRightUsing(Dictionary<LayoutBox, bool>? verticalBars) =>
+        ClipRightToAncestors(MarginRect.Right, verticalBars);
+
+    private float ClipRightToAncestors(float right, Dictionary<LayoutBox, bool>? verticalBars)
     {
         for (var ancestor = Parent; ancestor != null; ancestor = ancestor.Parent)
         {
@@ -211,8 +217,13 @@ public class LayoutBox
             float clipRight = ancestor.PaddingRect.Right;
             if (style.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
             {
-                var metrics = ancestor.GetOverflowScrollMetrics();
-                if (metrics.HasVerticalScrollbar)
+                bool hasBar = false;
+                if (verticalBars == null || !verticalBars.TryGetValue(ancestor, out hasBar))
+                {
+                    hasBar = ancestor.GetOverflowScrollMetrics().HasVerticalScrollbar;
+                    verticalBars?.Add(ancestor, hasBar);
+                }
+                if (hasBar)
                     clipRight -= ScrollbarSize;
             }
             right = Math.Min(right, clipRight);

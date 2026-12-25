@@ -2201,10 +2201,11 @@ public static class LayoutEngine
         float maxRight = viewportWidth;
         float maxBottom = viewportHeight;
 
+        var verticalBars = new Dictionary<LayoutBox, bool>();
         foreach (var b in root.Descendants())
         {
             var mr = b.MarginRect;
-            float scrollableRight = b.ScrollableMarginRight;
+            float scrollableRight = b.ScrollableMarginRightUsing(verticalBars);
             if (scrollableRight > maxRight) maxRight = scrollableRight;
             if (mr.Bottom > maxBottom) maxBottom = mr.Bottom;
         }
