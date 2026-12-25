@@ -1058,6 +1058,18 @@ internal static class JsJit
         /// iteration (measured: the JsBench properties shape regressed
         /// 25% over the pre-region baseline before this flag).</summary>
         public bool Deopted;
+        public int ProbeFailures;
+    }
+
+    // A `var` declared inside the loop body is still undefined at the first
+    // head of a frame that entered already compiled, so one failed probe
+    // must not be final. The template runs that iteration and the back-edge
+    // probes again.
+    private const int MaxProbeFailures = 3;
+
+    internal static void NoteProbeFailure(RegionState st)
+    {
+        if (++st.ProbeFailures >= MaxProbeFailures) st.Deopted = true;
     }
 
     /// <summary>Guard probe for one candidate variable: seed value when the
@@ -1092,8 +1104,8 @@ internal static class JsJit
     /// <summary>Guard probe for one PIN candidate: the value behind the
     /// name when it is an exact plain JsObject (DOM wrappers and
     /// JsFunctions keep their virtual Get/Set authoritative — never
-    /// pinned), null otherwise (probe failure is sticky, exactly like a
-    /// numeric probe failure: the frame runs the template from then on).
+    /// pinned), null otherwise (a failure counts toward MaxProbeFailures,
+    /// exactly like a numeric probe failure).
     /// An unresolved name also returns null — the template's LdName then
     /// raises the ReferenceError at the right point in the order.</summary>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
@@ -1518,8 +1530,15 @@ internal static class JsJit
                     switch (op)
                     {
                         case JsOp.LdcI32: Pop(0); Push(KNum); break;
-                        case JsOp.Ldc or JsOp.LdUndef or JsOp.LdNull or JsOp.LdTrue or JsOp.LdFalse:
+                        // must match EmitSpecRegion, which unboxes Number constants
+                        case JsOp.Ldc:
+                            Pop(0);
+                            Push(code.Constants[U16At(buf, opnd)] is JsValue { Type: JsType.Number } ? KNum : KTagged);
+                            break;
+                        case JsOp.LdUndef or JsOp.LdNull or JsOp.LdTrue or JsOp.LdFalse:
                             Pop(0); Push(KTagged); break;
+                        // hoisting already created the binding, so this is a no-op here
+                        case JsOp.DeclVar: break;
                         case JsOp.LdName:
                         {
                             // owned ⇒ Number by the guard; pin ⇒ KPin (the
@@ -3210,7 +3229,7 @@ internal static class JsJit
                 Call(MiEnsureRegionState);
                 _il.Emit(OpCodes.Stloc, stLocal);
 
-                // probe failure is sticky too (see above). Pin names are
+                // probe failures turn sticky after MaxProbeFailures. Pin names are
                 // skipped here — they are verified by the pin probes below
                 // (a pinned object would always fail a numeric probe and
                 // kill the region it is supposed to serve).
@@ -3309,7 +3328,7 @@ internal static class JsJit
                 _il.Emit(OpCodes.Br, reg.SpecLabels[head]);
 
                 _il.MarkLabel(probeFail);
-                _il.Emit(OpCodes.Ldloc, stLocal); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Stfld, FiRegionDeopted);
+                _il.Emit(OpCodes.Ldloc, stLocal); Call(MiNoteProbeFailure);
                 _il.Emit(OpCodes.Br, reg.TemplateHead);
 
                 _il.MarkLabel(spBad);
@@ -3562,6 +3581,9 @@ internal static class JsJit
                         // RegionPlan.PrepConsts); the scope chain cannot
                         // change inside a region, so the sink stays valid
                         // for the region's lifetime, including deopts.
+                        break;
+
+                    case JsOp.DeclVar:
                         break;
 
                     case JsOp.StorePrepared:
@@ -5324,6 +5346,8 @@ internal static class JsJit
         private static readonly MethodInfo MiEnsureRegionState = typeof(JsJit).GetMethod(nameof(EnsureRegionState),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
         private static readonly MethodInfo MiSpillRegion = typeof(JsJit).GetMethod(nameof(SpillRegion),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiNoteProbeFailure = typeof(JsJit).GetMethod(nameof(NoteProbeFailure),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
         private static readonly MethodInfo MiToInt32D = typeof(JsJit).GetMethod(nameof(ToInt32D),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
