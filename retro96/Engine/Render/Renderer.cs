@@ -3256,7 +3256,7 @@ public class Renderer : IDisposable
                         PaintInputElement(g, box, fonts, images, box.Element == focusedElement);
                         return;
                     case "select":
-                        PaintSelect(g, box, fonts);
+                        PaintSelect(g, box, fonts, box.Element == focusedElement);
                         return;
                     case "textarea":
                         PaintTextArea(g, box, fonts, box.Element == focusedElement);
@@ -4429,7 +4429,7 @@ public class Renderer : IDisposable
         }
     }
 
-    private void PaintSelect(SkiaRenderContext g, LayoutBox box, FontCache fonts)
+    private void PaintSelect(SkiaRenderContext g, LayoutBox box, FontCache fonts, bool focused)
     {
         var elem = box.Element!;
         var rect = box.BorderRect;
@@ -4564,6 +4564,13 @@ public class Renderer : IDisposable
             new PointF(arrowX + 8, arrowY - 4),
             new PointF(arrowX + 4, arrowY + 3)
         });
+
+        // Same ring BrowserCanvas draws on a focused text field.
+        if (focused && !disabled)
+        {
+            using var ring = CreateStrokePaint(Color.FromArgb(0x10, 0x10, 0x10), 2f);
+            g.DrawRectangle(ring, face.X + 1f, face.Y + 1f, face.Width - 2f, face.Height - 2f);
+        }
     }
 
     private static void PaintSelectScrollbar(SkiaRenderContext g, RectangleF face,
