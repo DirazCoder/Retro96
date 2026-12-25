@@ -180,6 +180,43 @@ internal sealed class JsVm
         return entry.Code;
     }
 
+    /// <summary>Run an already-compiled script-function body on a scope
+    /// the fast-call path built (the compile lookup and the tree-fallback
+    /// catch of TryRunFunctionBody are gone: compilation happened at
+    /// template-build time, so a JsVmCompileException is impossible).</summary>
+    internal JsValue RunFunctionFast(JsFunction func, JsFunctionCode code, JsScope funcScope)
+    {
+        var frame = NewFrame(code, funcScope);
+        var prev = _interp.CurrentScope;
+        try
+        {
+            _interp.CurrentScope = funcScope;
+            if (JsEngineOptions.JitEnabled && BumpHot(code) is { } jitEntry)
+                RunJitLoop(frame, jitEntry);
+            else
+                RunLoop(frame);
+            if (_interp._flow != JsInterpreter.Flow.None)
+            {
+                var value = _interp._flow == JsInterpreter.Flow.Return
+                    ? _interp._flowValue
+                    : JsValue.Undefined;
+                _interp.TakeReturnValue();
+                return value;
+            }
+            return frame.Result;
+        }
+        finally
+        {
+            _interp.CurrentScope = prev;
+            ReleaseFrame(frame);
+        }
+    }
+
+    /// <summary>Compile (once, cached) a function body for the fast-call
+    /// template — same cache TryRunFunctionBody uses, so a body that ran
+    /// before is not recompiled.</summary>
+    internal JsFunctionCode? CompileFunctionCode(FunctionExpr body) => CompileFunctionCached(body);
+
     private JsFunctionCode? CompileFunctionCached(FunctionExpr body)
     {
         if (!_functionCodes.TryGetValue(body, out var code))

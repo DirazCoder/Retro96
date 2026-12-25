@@ -2013,6 +2013,7 @@ internal static class JsJit
         private readonly Dictionary<int, EmitLabel> _labels = new();
         private readonly LocalBuilder _consts, _stack, _cells, _sp, _t, _v1, _v2, _v3;
         private readonly LocalBuilder _obj, _d, _i, _fe, _args, _fn, _callIc;
+        private readonly LocalBuilder _a0, _a1, _a2;   // fast-call argument slots
 
         // inline-cache slot ranges handed out at emission time. The counts
         // are pre-computed by a scan (see Compile) so the pools are final
@@ -2076,6 +2077,9 @@ internal static class JsJit
             _args = il.DeclareLocal(typeof(JsValue[]));
             _fn = il.DeclareLocal(typeof(JsFunction));
             _callIc = il.DeclareLocal(typeof(JsCallIC));
+            _a0 = il.DeclareLocal(typeof(JsValue));
+            _a1 = il.DeclareLocal(typeof(JsValue));
+            _a2 = il.DeclareLocal(typeof(JsValue));
         }
 
         internal void Compile()
@@ -4448,36 +4452,70 @@ internal static class JsJit
             _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcScope);
             _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
 
-            // args array built inline from the frame stack
-            _il.Emit(OpCodes.Ldc_I4, argc);
-            _il.Emit(OpCodes.Newarr, typeof(JsValue)); Stloc(_args);
-            for (int a = 0; a < argc; a++)
+            if (argc <= 3)
             {
-                _il.Emit(OpCodes.Ldloc, _args); _il.Emit(OpCodes.Ldc_I4, a);
-                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
-                _il.Emit(OpCodes.Ldc_I4, argc - a); _il.Emit(OpCodes.Sub);
-                LdelemValue();
-                StelemValue();
+                // zero-array fast entry: args peeked straight into locals
+                // (arg0 is the deepest — stack[sp - argc])
+                if (argc >= 1) PeekTo(_a0, argc);
+                if (argc >= 2) PeekTo(_a1, argc - 1);
+                if (argc >= 3) PeekTo(_a2, argc - 2);
+                SpAdd(-(argc + 1));
+
+                // this: the cached owner this, or the live global
+                var globalThis = _il.DefineLabel();
+                var callIt = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcHasThis);
+                _il.Emit(OpCodes.Brfalse_S, globalThis);
+                _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcThis);
+                Stloc(_v2);
+                _il.Emit(OpCodes.Br_S, callIt);
+
+                _il.MarkLabel(globalThis);
+                _il.Emit(OpCodes.Ldarg_0); Call(MiGlobalThis); Stloc(_v2);
+
+                _il.MarkLabel(callIt);
+                _il.Emit(OpCodes.Ldarg_0); Ldloc(_fn); Ldloc(_v2);
+                if (argc >= 1) Ldloc(_a0);
+                if (argc >= 2) Ldloc(_a1);
+                if (argc >= 3) Ldloc(_a2);
+                Call(argc switch { 0 => MiFastCall0, 1 => MiFastCall1, 2 => MiFastCall2, _ => MiFastCall3 });
+                Stloc(_v1);
+                PushLocal(_v1);
+                _il.Emit(OpCodes.Br, done);
             }
-            SpAdd(-(argc + 1));
+            else
+            {
+                // args array built inline from the frame stack
+                _il.Emit(OpCodes.Ldc_I4, argc);
+                _il.Emit(OpCodes.Newarr, typeof(JsValue)); Stloc(_args);
+                for (int a = 0; a < argc; a++)
+                {
+                    _il.Emit(OpCodes.Ldloc, _args); _il.Emit(OpCodes.Ldc_I4, a);
+                    _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                    _il.Emit(OpCodes.Ldc_I4, argc - a); _il.Emit(OpCodes.Sub);
+                    LdelemValue();
+                    StelemValue();
+                }
+                SpAdd(-(argc + 1));
 
-            // this: the cached owner this, or the live global
-            var globalThis = _il.DefineLabel();
-            var callIt = _il.DefineLabel();
-            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcHasThis);
-            _il.Emit(OpCodes.Brfalse_S, globalThis);
-            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcThis);
-            Stloc(_v2);
-            _il.Emit(OpCodes.Br_S, callIt);
+                // this: the cached owner this, or the live global
+                var globalThis = _il.DefineLabel();
+                var callIt = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcHasThis);
+                _il.Emit(OpCodes.Brfalse_S, globalThis);
+                _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcThis);
+                Stloc(_v2);
+                _il.Emit(OpCodes.Br_S, callIt);
 
-            _il.MarkLabel(globalThis);
-            _il.Emit(OpCodes.Ldarg_0); Call(MiGlobalThis); Stloc(_v2);
+                _il.MarkLabel(globalThis);
+                _il.Emit(OpCodes.Ldarg_0); Call(MiGlobalThis); Stloc(_v2);
 
-            _il.MarkLabel(callIt);
-            _il.Emit(OpCodes.Ldarg_0); Ldloc(_fn); Ldloc(_v2); Ldloc(_args);
-            Call(MiCallScriptFunction); Stloc(_v1);
-            PushLocal(_v1);
-            _il.Emit(OpCodes.Br, done);
+                _il.MarkLabel(callIt);
+                _il.Emit(OpCodes.Ldarg_0); Ldloc(_fn); Ldloc(_v2); Ldloc(_args);
+                Call(MiCallScriptFunction); Stloc(_v1);
+                PushLocal(_v1);
+                _il.Emit(OpCodes.Br, done);
+            }
 
             _il.MarkLabel(slow);
             SpOut();
@@ -4830,6 +4868,14 @@ internal static class JsJit
             "set_Item", new[] { typeof(string), typeof(JsValue) })!;
         private static readonly MethodInfo MiCallScriptFunction = typeof(JsInterpreter).GetMethod(
             nameof(JsInterpreter.CallScriptFunction), BindingFlags.NonPublic | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiFastCall0 = typeof(JsInterpreter).GetMethod(
+            nameof(JsInterpreter.FastCall0), NPS | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiFastCall1 = typeof(JsInterpreter).GetMethod(
+            nameof(JsInterpreter.FastCall1), NPS | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiFastCall2 = typeof(JsInterpreter).GetMethod(
+            nameof(JsInterpreter.FastCall2), NPS | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiFastCall3 = typeof(JsInterpreter).GetMethod(
+            nameof(JsInterpreter.FastCall3), NPS | BindingFlags.Instance)!;
         private static readonly MethodInfo MiGetCurrentScope = typeof(JsInterpreter).GetProperty(
             nameof(JsInterpreter.CurrentScope), BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!.GetGetMethod(true)!;
         private static readonly MethodInfo MiGlobalThis = typeof(JsInterpreter).GetMethod(

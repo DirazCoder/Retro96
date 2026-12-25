@@ -2712,6 +2712,161 @@ public class JsInterpreter
         return CallScriptFunction(func, thisValue, args);
     }
 
+    // ─────────────────────────────────────────────────────────────────────
+    // Zero-array fast direct calls (see JsJit's direct-call IC)
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>Per-function activation-scope template + pool for the
+    /// zero-array fast call path. The FIRST call builds the scope through
+    /// the normal CreateFunctionScope (byte-for-byte reference semantics)
+    /// and snapshots its layout; later calls pop a pooled clone, reset the
+    /// value slots (params ← args, this, everything else undefined) and
+    /// run — zero per-call allocations. Eligibility is decided once per
+    /// function: a body that could alias its scope (closures via
+    /// MakeFunc/FuncDecl, the arguments object, `with`, direct eval) keeps
+    /// the generic path; the differential gates keep the two identical.</summary>
+    internal sealed class FastScopeTemplate
+    {
+        public JsFunctionCode Code;
+        /// <summary>The first-built scope: layout reference + clone source.</summary>
+        public JsScope Template;
+        public int[] ParamSlots;
+        public int ThisSlot;
+        public int IdSlot;
+        public readonly int Count;
+        private readonly Stack<JsScope> _pool = new();
+        public readonly JsValue IdValue;
+
+        public FastScopeTemplate(JsInterpreter interp, JsFunction fn, JsFunctionCode code)
+        {
+            Code = code;
+            // build the layout with the reference constructor
+            Template = interp.CreateFunctionScope(fn, JsValue.Undefined, Array.Empty<JsValue>());
+            ParamSlots = new int[fn.Params.Count];
+            for (int i = 0; i < fn.Params.Count; i++)
+                ParamSlots[i] = Template.FastSlotOf(fn.Params[i]);
+            ThisSlot = Template.FastSlotOf("this");
+            IdSlot = fn.Body?.Id != null ? Template.FastSlotOf(fn.Body.Id.Name) : -1;
+            Count = Template.FastCount;
+            IdValue = fn.Body?.Id != null ? JsValue.FromFunction(fn) : JsValue.Undefined;
+        }
+
+        /// <summary>Pop a pooled clone (or make one); null when a pooled
+        /// instance was mutated past its snapshot (defensive drop).</summary>
+        public JsScope? Take()
+        {
+            while (_pool.Count > 0)
+            {
+                var s = _pool.Pop();
+                if (s.FastCount == Count) return s;
+            }
+            return Template.FastClone();
+        }
+
+        public void Return(JsScope s) => _pool.Push(s);
+    }
+
+    /// <summary>The shared tail of the FastCallN entries: depth budget and
+    /// stack probe with EXACTLY CallScriptFunction's semantics, a pooled
+    /// (or first-built) scope, the param writes, the run and the pool
+    /// return. Every step is the reference path's behaviour — only the
+    /// allocations are gone.</summary>
+    private JsValue FastCallCore(JsFunction fn, JsValue thisValue, int argc, JsValue a0, JsValue a1, JsValue a2)
+    {
+        var tmpl = fn.EnsureFastScopeTemplate(this);
+        if (tmpl is null)
+        {
+            // ineligible callee under a hot IC — the generic path (the
+            // argument array is the price of full generality here)
+            var slowArgs = argc switch
+            {
+                0 => Array.Empty<JsValue>(),
+                1 => new[] { a0 },
+                2 => new[] { a0, a1 },
+                _ => new[] { a0, a1, a2 },
+            };
+            return CallScriptFunction(fn, thisValue, slowArgs);
+        }
+
+        // depth budget + stack probe — same numbers, same error
+        int depthLimit = JsEngineOptions.InterpreterOnly
+            ? _maxCallDepth
+            : Math.Min(_maxCallDepth, Math.Max(50, _maxCallDepth / 2));
+        if (++_callDepth > depthLimit)
+        {
+            _callDepth--;
+            throw TooMuchRecursion();
+        }
+        if (!JsEngineOptions.InterpreterOnly)
+        {
+            try
+            {
+                System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+            }
+            catch (System.InsufficientExecutionStackException)
+            {
+                _callDepth--;
+                throw TooMuchRecursion();
+            }
+        }
+
+        try
+        {
+            var scope = tmpl.Take();
+            var convertedThis = thisValue.Type is (JsType.Undefined or JsType.Null) ? GlobalThis() : thisValue;
+            if (!scope.FastReset(tmpl.Count, tmpl.ThisSlot, tmpl.IdSlot, convertedThis, tmpl.IdValue))
+            {
+                // mutated past the snapshot — run the generic path
+                _callDepth--;
+                var slowArgs = argc switch
+                {
+                    0 => Array.Empty<JsValue>(),
+                    1 => new[] { a0 },
+                    2 => new[] { a0, a1 },
+                    _ => new[] { a0, a1, a2 },
+                };
+                return CallScriptFunction(fn, thisValue, slowArgs);
+            }
+            // params in declaration order — repeated names overwrite, the
+            // same sequential-Define semantics CreateFunctionScope applies
+            var slots = tmpl.ParamSlots;
+            for (int i = 0; i < slots.Length; i++)
+                scope.FastSetSlot(slots[i], i == 0 ? a0 : i == 1 ? a1 : i == 2 ? a2 : JsValue.Undefined);
+
+            try
+            {
+                return _vm.RunFunctionFast(fn, tmpl.Code, scope);
+            }
+            finally
+            {
+                tmpl.Return(scope);
+            }
+        }
+        finally
+        {
+            _callDepth--;
+        }
+    }
+
+    /// <summary>Compile (once, cached) a function body for the fast-call
+    /// path — the same cache TryRunFunctionBody uses.</summary>
+    internal JsFunctionCode? GetCompiledFunctionCode(FunctionExpr body) => _vm.CompileFunctionCode(body);
+
+    /// <summary>Fast entry for 0-argument JS→JS calls: no argument array,
+    /// no scope construction — the compiled-body tail on a pooled scope
+    /// (CallScriptFunction's exact semantics minus the allocations).</summary>
+    internal JsValue FastCall0(JsFunction fn, JsValue thisValue) =>
+        FastCallCore(fn, thisValue, 0, default, default, default);
+
+    internal JsValue FastCall1(JsFunction fn, JsValue thisValue, JsValue a0) =>
+        FastCallCore(fn, thisValue, 1, a0, default, default);
+
+    internal JsValue FastCall2(JsFunction fn, JsValue thisValue, JsValue a0, JsValue a1) =>
+        FastCallCore(fn, thisValue, 2, a0, a1, default);
+
+    internal JsValue FastCall3(JsFunction fn, JsValue thisValue, JsValue a0, JsValue a1, JsValue a2) =>
+        FastCallCore(fn, thisValue, 3, a0, a1, a2);
+
     /// <summary>
     /// The script-function path of CallFunction: the recursion budget, the
     /// shared scope construction and the VM-or-tree body run. Extracted so
