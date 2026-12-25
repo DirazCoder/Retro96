@@ -2187,7 +2187,7 @@ public class EngineRegressionTests
         int sampleX = (int)(dashRect.Left + 2f);
         var runLengths = new List<int>();
         int run = 0;
-        for (int y = (int)dashRect.Top + 6; y < (int)dashRect.Bottom - 6; y++)
+        for (int y = (int)dashRect.Top; y < (int)dashRect.Bottom; y++)
         {
             var pixel = bitmap.GetPixel(sampleX, y);
             bool painted = pixel.B > 80 && pixel.R < 80;
