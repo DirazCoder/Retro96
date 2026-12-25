@@ -258,6 +258,12 @@ public static class Program
         var args = Array.Empty<JsValue>();
         var thisValue = run.Interpreter.GlobalThis();
 
+        // .NET tiered compilation: DynamicMethods (and the engine's own C#
+        // helpers) start at tier-0 and only promote to the optimizing
+        // compiler after ~30 invocations. Steady state means EVERYTHING
+        // warmed — measuring 4 calls captures tier-0 code (verified: the
+        // properties shape at 74ms tier-0 vs 21ms tier-1, same emitted IL).
+        if (warmup < 40) warmup = 40;
         for (int w = 0; w < warmup; w++)
         {
             double got = run.Interpreter.CallFunction(fn, thisValue, args).ToNumber();
