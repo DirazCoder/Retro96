@@ -474,7 +474,13 @@ public static class InlineLayout
                         // HTML 4.01 §17.4: default size for text/password inputs is 20 chars.
                         int size = el.GetAttrInt("size", 20);
                         if (size > 0)
-                            width = MeasureTextWidth(new string('0', size), style) + 12f;
+                            width = MeasureTextWidth(new string('0', size), style);
+                        // Layout adds CSS padding and borders around this, so
+                        // the built-in spacing would be counted twice.
+                        if (HasCssPadding(style))
+                            height = font.GetHeight(_measureG);
+                        else if (size > 0)
+                            width += 12f;
                     }
                     else if (type == "file")
                     {
@@ -535,7 +541,8 @@ public static class InlineLayout
                     if (el.HasAttr("multiple") && visibleRows == 1)
                         visibleRows = 4;
                     height = (float)Math.Ceiling(
-                        ResolveRunFont(style).GetHeight(_measureG) + 2f) * visibleRows + 4f;
+                        ResolveRunFont(style).GetHeight(_measureG) + 2f) * visibleRows
+                        + (HasCssPadding(style) ? 0f : 4f);
                     return true;
                 }
 
