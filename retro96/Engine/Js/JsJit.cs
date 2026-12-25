@@ -956,6 +956,21 @@ internal static class JsJit
         _ => JsValue.Undefined,
     };
 
+    /// <summary>String + string concat for the JIT's Binary-Add fast path:
+    /// the exact Add string branch (rope over the threshold, flat concat
+    /// below it, RangeError past 2^26 — the length check reads the stored
+    /// rope fields, never flattening). Callers must have verified both
+    /// operands are Strings; every other shape runs the generic Add.</summary>
+    internal static JsValue ConcatOp(in JsValue left, in JsValue right)
+    {
+        long total = (long)JsValue.StringLength(left) + JsValue.StringLength(right);
+        if (total > (1L << 26))
+            throw new JsRangeErrorException("string length overflow");
+        if (total > JsConsString.RopeThreshold)
+            return JsValue.From(new JsConsString(left.RawStringPayload(), right.RawStringPayload(), (int)total));
+        return JsValue.From(left.GetString() + right.GetString());
+    }
+
     internal static JsValue CompoundOp(JsInterpreter interp, JsBinOp op, JsValue left, JsValue right) => op switch
     {
         JsBinOp.Add => interp.Add(left, right),
@@ -2153,6 +2168,14 @@ internal static class JsJit
         /// System.Math inlining (discovered by the marker scan in
         /// Compile).</summary>
         private Dictionary<int, int> _mathInlineByPc = new();
+        /// <summary>True when the function's constant pool contains a
+        /// string literal — gates the Binary-Add string-concat fast path.
+        /// The fast path costs ~30 bytes of IL per Add SITE; emitting it in
+        /// stringless functions (the arrays shape) grows the whole
+        /// DynamicMethod past a tiering cliff and leaves it stuck on
+        /// tier-0 code — a 2× regression measured on JsBench arrays — so
+        /// only functions that plausibly concat get it.</summary>
+        private bool _fnHasStringConsts;
 
         internal Emitter(JsFunctionCode code, ILGenerator il)
         {
@@ -2313,6 +2336,12 @@ internal static class JsJit
                 }
             }
             _mathInlineByPc = mathInlineByPc;
+
+            // Binary-Add concat fast-path gate (see _fnHasStringConsts):
+            // only functions whose constant pool carries a string literal
+            // can plausibly hit string + string at runtime.
+            foreach (var c in _code.Constants)
+                if (c is JsValue { Type: JsType.String }) { _fnHasStringConsts = true; break; }
 
             // inline-cache budget: property ICs exist for every template
             // GetProp/SetProp plus one per specialized emission of the same
@@ -2516,6 +2545,40 @@ internal static class JsJit
                 case JsOp.GetProp:
                 {
                     StorePc(opPc);
+                    // .length on a String receiver: O(1) even for a rope
+                    // (the cons stores its length) — no property helper, no
+                    // dictionary, no flatten
+                    if ((string)_code.Constants[U16(pc)]! == "length")
+                    {
+                        PeekTo(_v1, 1);
+                        var notStr = _il.DefineLabel();
+                        var doneLen = _il.DefineLabel();
+                        Ldloca(_v1); Call(MiGetType);
+                        _il.Emit(OpCodes.Ldc_I4, (int)JsType.String);
+                        _il.Emit(OpCodes.Bne_Un, notStr);
+                        SpAdd(-1);
+                        Ldloca(_v1); Call(MiStringLength);
+                        _il.Emit(OpCodes.Conv_R8); Call(MiFromDouble); Stloc(_v1);
+                        PushV1();
+                        _il.Emit(OpCodes.Br, doneLen);
+                        // non-string receiver: the regular path (target
+                        // already in _v1, popped from the stack)
+                        _il.MarkLabel(notStr);
+                        SpAdd(-1);
+                        if (_icDisabled)
+                        {
+                            _il.Emit(OpCodes.Ldloc, _v1); ConstStringToStack(U16(pc));
+                            Call(MiGetProperty); Stloc(_v1);
+                            PushV1();
+                        }
+                        else
+                        {
+                            EmitPropGetIC(U16(pc), NextPropIc());
+                            PushLocal(_v2);
+                        }
+                        _il.MarkLabel(doneLen);
+                        break;
+                    }
                     if (_icDisabled)
                     {
                         PopTo(_v1);
@@ -4911,6 +4974,26 @@ internal static class JsJit
                 _il.MarkLabel(slow);
             }
 
+            // string + string Add: the shared concat helper (rope over the
+            // threshold, flat String.Concat below it) — skips the generic
+            // Add's ToPrimitive prologue for the already-primitive shape.
+            // Any other operand mix falls through to the generic op. Gated
+            // on string literals in the function (per-site IL cost — see
+            // _fnHasStringConsts).
+            if (sub == JsBinOp.Add && !compound && _fnHasStringConsts)
+            {
+                var slow = _il.DefineLabel();
+                Ldloca(_v2); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, (int)JsType.String);
+                _il.Emit(OpCodes.Bne_Un, slow);
+                Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, (int)JsType.String);
+                _il.Emit(OpCodes.Bne_Un, slow);
+                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                Ldloca(_v2); Ldloca(_v1); Call(MiConcatOp);
+                StelemValue();
+                _il.Emit(OpCodes.Br, next);
+                _il.MarkLabel(slow);
+            }
+
             _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp); _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
             // BUG FIX #3: the argument order must match the helper signature
             // (interp, JsBinOp op, JsValue left, JsValue right). The sub
@@ -5206,6 +5289,12 @@ internal static class JsJit
         private static readonly MethodInfo MiIsMathBuiltin = typeof(JsJit).GetMethod(nameof(IsMathBuiltin),
             BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static,
             binder: null, new[] { typeof(JsValue).MakeByRefType(), typeof(int) }, modifiers: null)!;
+        private static readonly MethodInfo MiConcatOp = typeof(JsJit).GetMethod(nameof(ConcatOp),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static,
+            binder: null, new[] { typeof(JsValue).MakeByRefType(), typeof(JsValue).MakeByRefType() }, modifiers: null)!;
+        private static readonly MethodInfo MiStringLength = typeof(JsValue).GetMethod(nameof(JsValue.StringLength),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static,
+            binder: null, new[] { typeof(JsValue).MakeByRefType() }, modifiers: null)!;
         private static readonly MethodInfo MiMathSin = typeof(Math).GetMethod(nameof(Math.Sin), new[] { typeof(double) })!;
         private static readonly MethodInfo MiMathCos = typeof(Math).GetMethod(nameof(Math.Cos), new[] { typeof(double) })!;
         private static readonly MethodInfo MiMathSqrt = typeof(Math).GetMethod(nameof(Math.Sqrt), new[] { typeof(double) })!;

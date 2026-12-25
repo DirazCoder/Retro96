@@ -1057,19 +1057,37 @@ public static class JsRuntime
 
         strProto.Set("charAt", Fn(scope, "charAt", 1, (self, args) =>
         {
-            var str = self.ToJsString();
             // §15.5.4.4: ToInteger(position); out of range yields ""
+            // rope-aware: the char is read by leaf walk, no flatten
             double index = args.Length > 0 ? ToIntegerD(args[0].ToNumber()) : 0;
-            if (index < 0 || index >= str.Length) return JsValue.From("");
-            return JsValue.From(str[(int)index].ToString());
+            if (index < 0) return JsValue.From("");
+            if (self.Type == JsType.String)
+            {
+                if (index >= JsValue.StringLength(self)) return JsValue.From("");
+                var raw = self.RawStringPayload();
+                char c = raw is string f ? f[(int)index]
+                    : ((JsConsString)raw).CharAt((int)index);
+                return JsValue.FromChar(c);   // ASCII: cached, no alloc
+            }
+            var str = self.ToJsString();
+            if (index >= str.Length) return JsValue.From("");
+            return JsValue.FromChar(str[(int)index]);
         }));
 
         strProto.Set("charCodeAt", Fn(scope, "charCodeAt", 1, (self, args) =>
         {
-            var str = self.ToJsString();
             // §15.5.4.5: ToInteger(position); out of range yields NaN
             double index = args.Length > 0 ? ToIntegerD(args[0].ToNumber()) : 0;
-            if (index < 0 || index >= str.Length) return JsValue.From(double.NaN);
+            if (index < 0) return JsValue.From(double.NaN);
+            if (self.Type == JsType.String)
+            {
+                if (index >= JsValue.StringLength(self)) return JsValue.From(double.NaN);
+                var raw = self.RawStringPayload();
+                return JsValue.From((double)(raw is string f ? f[(int)index]
+                    : ((JsConsString)raw).CharAt((int)index)));
+            }
+            var str = self.ToJsString();
+            if (index >= str.Length) return JsValue.From(double.NaN);
             return JsValue.From((double)str[(int)index]);
         }));
 
@@ -1103,49 +1121,69 @@ public static class JsRuntime
 
         strProto.Set("substring", Fn(scope, "substring", 2, (self, args) =>
         {
-            var str = self.ToJsString();
+            // rope-aware: the length is a stored field on a cons payload and
+            // the slice materializes directly from the rope — no flatten
+            string? flat = null;
+            if (self.Type != JsType.String) flat = self.ToJsString();
+            int len = flat != null ? flat.Length : JsValue.StringLength(self);
             // §15.5.4.15: ToInteger both bounds; a missing end is +∞, NaN is 0
             double start = args.Length > 0
                 ? ToIntegerD(args[0].ToNumber()) : 0;
             double end = args.Length > 1
                 ? ToIntegerD(args[1].ToNumber()) : double.PositiveInfinity;
 
-            start = Math.Clamp(start, 0, str.Length);
-            end   = Math.Clamp(end, 0, str.Length);
+            start = Math.Clamp(start, 0, len);
+            end   = Math.Clamp(end, 0, len);
             if (start > end) (start, end) = (end, start);
-
-            return JsValue.From(str[(int)start..(int)end]);
+            int count = (int)(end - start);
+            if (count <= 0) return JsValue.From("");
+            if (flat != null) return JsValue.From(flat.Substring((int)start, count));
+            var raw = self.RawStringPayload();
+            return JsValue.From(raw is string s
+                ? s.Substring((int)start, count)
+                : ((JsConsString)raw).Slice((int)start, count));
         }));
 
         strProto.Set("substr", Fn(scope, "substr", (self, args) =>
         {
-            var str = self.ToJsString();
+            string? flat = null;
+            if (self.Type != JsType.String) flat = self.ToJsString();
+            int len = flat != null ? flat.Length : JsValue.StringLength(self);
             int start = args.Length > 0 && !double.IsNaN(args[0].ToNumber()) ? (int)args[0].ToNumber() : 0;
             int length = args.Length > 1 && !double.IsNaN(args[1].ToNumber())
-                ? (int)args[1].ToNumber() : str.Length - start;
+                ? (int)args[1].ToNumber() : len - start;
 
-            if (start < 0) start = Math.Max(str.Length + start, 0);
+            if (start < 0) start = Math.Max(len + start, 0);
             if (length < 0) return JsValue.From("");
-            start = Math.Min(start, str.Length);
-            length = Math.Min(length, str.Length - start);
-
-            return JsValue.From(str.Substring(start, length));
+            start = Math.Min(start, len);
+            length = Math.Min(length, len - start);
+            if (length <= 0) return JsValue.From("");
+            if (flat != null) return JsValue.From(flat.Substring(start, length));
+            var raw = self.RawStringPayload();
+            return JsValue.From(raw is string s
+                ? s.Substring(start, length)
+                : ((JsConsString)raw).Slice(start, length));
         }));
 
         strProto.Set("slice", Fn(scope, "slice", 2, (self, args) =>
         {
-            var str = self.ToJsString();
+            string? flat = null;
+            if (self.Type != JsType.String) flat = self.ToJsString();
+            int len = flat != null ? flat.Length : JsValue.StringLength(self);
             int start = args.Length > 0 && !double.IsNaN(args[0].ToNumber()) ? (int)args[0].ToNumber() : 0;
             int end = args.Length > 1 && !double.IsNaN(args[1].ToNumber())
-                ? (int)args[1].ToNumber() : str.Length;
+                ? (int)args[1].ToNumber() : len;
 
-            if (start < 0) start = Math.Max(str.Length + start, 0);
-            if (end < 0)   end   = Math.Max(str.Length + end, 0);
-            start = Math.Clamp(start, 0, str.Length);
-            end   = Math.Clamp(end, 0, str.Length);
+            if (start < 0) start = Math.Max(len + start, 0);
+            if (end < 0)   end   = Math.Max(len + end, 0);
+            start = Math.Clamp(start, 0, len);
+            end = Math.Clamp(end, 0, len);
             if (end <= start) return JsValue.From("");
-
-            return JsValue.From(str[start..end]);
+            if (flat != null) return JsValue.From(flat[start..end]);
+            var raw = self.RawStringPayload();
+            return JsValue.From(raw is string s
+                ? s[start..end]
+                : ((JsConsString)raw).Slice(start, end - start));
         }));
 
         strProto.Set("toLowerCase", Fn(scope, "toLowerCase", (self, args) =>
@@ -1399,6 +1437,16 @@ public static class JsRuntime
 
         var fromCharCode = new JsFunction((self, args) =>
         {
+            if (args.Length == 1)
+            {
+                // §15.5.3.2: the argument is ToUint16'ed; a single-character
+                // result reuses the cached ASCII value when it is one
+                double d0 = ToIntegerD(args[0].ToNumber());
+                char c0 = (double.IsNaN(d0) || double.IsInfinity(d0))
+                    ? '\0'
+                    : (char)(unchecked((int)(long)d0) & 0xFFFF);
+                return JsValue.FromChar(c0);
+            }
             var sb = new StringBuilder();
             foreach (var arg in args)
             {
