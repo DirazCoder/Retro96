@@ -3256,7 +3256,7 @@ public class Renderer : IDisposable
                         PaintInputElement(g, box, fonts, images, box.Element == focusedElement);
                         return;
                     case "select":
-                        PaintSelect(g, box, fonts);
+                        PaintSelect(g, box, fonts, box.Element == focusedElement);
                         return;
                     case "textarea":
                         PaintTextArea(g, box, fonts, box.Element == focusedElement);
@@ -4429,7 +4429,7 @@ public class Renderer : IDisposable
         }
     }
 
-    private void PaintSelect(SkiaRenderContext g, LayoutBox box, FontCache fonts)
+    private void PaintSelect(SkiaRenderContext g, LayoutBox box, FontCache fonts, bool focused)
     {
         var elem = box.Element!;
         var rect = box.BorderRect;
@@ -4538,13 +4538,19 @@ public class Renderer : IDisposable
         Color selectedOptionColor = selectedOpt?.Style is { } selectedStyle
             ? EffectiveTextColor(selectedStyle)
             : Color.Black;
-        using var brush2 = CreateFillPaint(disabled ? Color.Gray : selectedOptionColor);
+        bool highlighted = focused && !disabled;
+        using var brush2 = CreateFillPaint(disabled ? Color.Gray
+            : highlighted ? Color.White : selectedOptionColor);
         var sf = new SkiaTextOptions(
             SKTextAlign.Left, verticalCenter: true, clip: true, ellipsis: true);
 
         const float arrowButtonWidth = 16f;
         var textRect = new RectangleF(face.X + 3, face.Y,
             Math.Max(0f, face.Width - arrowButtonWidth - 4f), face.Height);
+        // Windows 9x marks a focused drop-down by highlighting its current value.
+        if (highlighted)
+            g.FillRectangle(FillPaintFor(Color.Navy), textRect.X - 2f, textRect.Y + 1f,
+                textRect.Width, Math.Max(1f, textRect.Height - 2f));
         g.DrawString(text, font, brush2, textRect, sf);
 
         // Arrow button
