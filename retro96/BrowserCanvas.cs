@@ -1034,6 +1034,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _document = document;
         _scrollbarVisibilityDirty = true;
         RemapFramesToNewRoot(newRoot);
+        if (_rootBox != null)
+            CarryOverflowScroll(_rootBox, newRoot);
         _rootBox = newRoot;
         foreach (var (frameBox, frameView) in _frames.ToArray())
             UpdateFrameMetrics(frameBox, frameView);
@@ -1045,6 +1047,28 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         PageChanged?.Invoke();
         RequestRerender();
+    }
+
+    // Overflow scroll offsets live on layout boxes, which a relayout replaces.
+    private static void CarryOverflowScroll(LayoutBox oldRoot, LayoutBox newRoot)
+    {
+        var offsets = new Dictionary<DomElement, (float X, float Y)>();
+        foreach (var box in oldRoot.Descendants())
+            if (box.Element is { } element &&
+                (box.ScrollOffsetX != 0f || box.ScrollOffsetY != 0f))
+                offsets[element] = (box.ScrollOffsetX, box.ScrollOffsetY);
+        if (offsets.Count == 0) return;
+
+        foreach (var box in newRoot.Descendants())
+        {
+            if (box.Element is not { } element ||
+                (box.EffectiveStyle?.Overflow ?? OverflowValue.Visible) == OverflowValue.Visible ||
+                !offsets.TryGetValue(element, out var offset))
+                continue;
+            var metrics = box.GetOverflowScrollMetrics();
+            box.ScrollOffsetX = Math.Clamp(offset.X, 0f, metrics.MaxScrollX);
+            box.ScrollOffsetY = Math.Clamp(offset.Y, 0f, metrics.MaxScrollY);
+        }
     }
 
     /// <summary>
