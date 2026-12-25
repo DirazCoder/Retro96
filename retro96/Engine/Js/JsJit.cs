@@ -62,12 +62,13 @@ internal static class JsJit
     internal static long StatSmallLeaf;      // refused before attempt (small leaf)
     internal static long StatCompiledRuns;   // RunJitLoop invocations
     internal static long StatOsr;            // VM->compiled loop transfers
+    internal static long StatRegions;        // specialized loop regions compiled
     internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Refusals =
         new(System.StringComparer.Ordinal);
 
     internal static void ResetStats()
     {
-        StatCompiles = StatCompiled = StatRefused = StatSmallLeaf = StatCompiledRuns = StatOsr = 0;
+        StatCompiles = StatCompiled = StatRefused = StatSmallLeaf = StatCompiledRuns = StatOsr = StatRegions = 0;
         Refusals.Clear();
     }
 
@@ -714,6 +715,423 @@ internal static class JsJit
     }
 
     // ═══════════════════════════════════════════════════════════════════════
+    // Loop-region specialization — the unboxed tier.
+    //
+    // A loop region [head .. back-edge] whose body is purely local numeric
+    // work (loads, stores, arithmetic, branches, completion cells, timeouts)
+    // is emitted a SECOND time with the loop-carried variables held in
+    // unboxed float64 IL locals for the whole region: no per-op
+    // re-tagging, no frame-stack traffic, no scope dictionary lookups per
+    // iteration. The specialized code sits beside the template emission of
+    // the same pcs (which stays the correctness fallback):
+    //
+    //   head label ──> guard: probe each variable (read with LdName
+    //                  semantics, must be Number, must not be an
+    //                  arguments-mapped parameter). Any miss, or a nonzero
+    //                  entry sp → run the template blocks.
+    //                  All hits → seed d_i locals from the bindings.
+    //   spec body  :  ops in the region's safe set; Num/Bool-lattice values
+    //                  live in IL locals; Tagged values stay in the frame
+    //                  stack array. Any op outside the safe set (calls,
+    //                  property access, string shapes, break/continue)
+    //                  refuses the specialization at compile time; an op
+    //                  whose runtime operands are not the compile-time
+    //                  numeric shape (e.g. a tagged merge) deopts: it
+    //                  materializes the stack, spills the owned variables
+    //                  back through the SHIPPED store path, and continues
+    //                  in the template code — which re-enters the guard on
+    //                  its next back-edge.
+    //   exit       :  loop condition false → spill owned variables through
+    //                  the shipped store path (StName semantics: scope walk
+    //                  + global-object sync + arguments sync), then jump to
+    //                  the template block of the exit target.
+    //   timeout    :  CheckTimeout calls sit in their own EH block; the
+    //                  catch spills owned variables and rethrows, so a
+    //                  JsTimeoutException unwinding through a finally sees
+    //                  up-to-date bindings.
+    //
+    // Correctness invariants:
+    //  • nothing outside the region can observe the bindings while the
+    //    spec code holds them: calls/property access/with/for-in/closures
+    //    never appear inside a specialized region;
+    //  • delete/typeof/decl of an owned name inside the region refuses
+    //    the specialization (only load/store/update shapes are owned);
+    //  • the entry sp must be 0 (loops are statements) — checked at the
+    //    guard, not assumed;
+    //  • every spill writes through the same helpers the VM's own store
+    //    path uses, so window/global sync and debug logging are identical.
+    // ═══════════════════════════════════════════════════════════════════════
+
+    /// <summary>Per-frame specialization state: the owned sites (seed and
+    /// spill values) cached in a reserved frame ObjCell so re-entering the
+    /// guard after a deopt costs name resolutions, not allocations.</summary>
+    internal sealed class RegionState
+    {
+        public required JsNameSite[] ProbeSites;
+        public required bool[] Stores;
+        public required double[] Values;
+    }
+
+    /// <summary>Guard probe for one candidate variable: seed value when the
+    /// site is ownable (resolves through the exact LdName read semantics
+    /// and holds a Number that is not an arguments-mapped parameter), ok
+    /// false otherwise — the region then runs on the template code and the
+    /// generic LdName produces whatever it would have (including the
+    /// ReferenceError, at the same point in the instruction order).</summary>
+    internal static double ProbeSite(JsInterpreter interp, JsNameSite site, out bool ok)
+    {
+        ok = false;
+        var scope = interp.CurrentScope;
+        if (!scope.TryGetSlot(site.Name, ref site.Slot, out var value) &&
+            !scope.TryGet(site.Name, out value))
+            return 0;
+        if (value.Type != JsType.Number) return 0;
+        // arguments[i] aliasing: an owned param write skips the scope until
+        // the spill, so a mapped parameter would go stale in the arguments
+        // object. Refuse ownership of mapped params outright.
+        for (var s = scope; s != null; s = s.Parent)
+        {
+            if (!s.HasArgumentsBinding) continue;
+            if (JsInterpreter._argumentsBindingsByScope.TryGetValue(s, out var b) &&
+                b.ParamToIndex.ContainsKey(site.Name))
+                return 0;
+        }
+        ok = true;
+        return value.GetNumber();
+    }
+
+    /// <summary>Spill the owned variables back into their bindings through
+    /// the shipped store path (scope.Set + global-object sync + arguments
+    /// sync + debug write) — the exact StName semantics.</summary>
+    internal static void SpillRegion(JsInterpreter interp, RegionState st)
+    {
+        for (int i = 0; i < st.ProbeSites.Length; i++)
+            if (st.Stores[i])
+                StoreNameSite(interp, st.ProbeSites[i], JsValue.From(st.Values[i]));
+    }
+
+    /// <summary>Get-or-create the per-frame region state in the frame's
+    /// reserved ObjCell. Sites array identity pins the cache: a frame only
+    /// ever runs one specialization of a given region, so the cached state
+    /// is reused across deopt re-entries and OSR transfers.</summary>
+    internal static RegionState EnsureRegionState(JsVm.Frame f, int cell, JsNameSite[] sites, bool[] stores)
+    {
+        if (f.ObjCells[cell] is RegionState st && ReferenceEquals(st.ProbeSites, sites)) return st;
+        st = new RegionState { ProbeSites = sites, Stores = stores, Values = new double[sites.Length] };
+        f.ObjCells[cell] = st;
+        return st;
+    }
+
+    /// <summary>ToInt32 for the unboxed path — the same §9.5 math as
+    /// JsInterpreter.ToInt32(JsValue), on a raw double.</summary>
+    internal static int ToInt32D(double d)
+    {
+        if (double.IsNaN(d) || double.IsInfinity(d)) return 0;
+        d = Math.Truncate(d);
+        double m = d % 4294967296.0;
+        if (m < 0) m += 4294967296.0;
+        if (m >= 2147483648.0) return (int)(m - 4294967296.0);
+        return (int)m;
+    }
+
+    // ── region analysis ──────────────────────────────────────────────────
+
+    internal const int KTagged = 0, KNum = 1, KBool = 2;
+
+    /// <summary>Compile-time plan for one specialized loop region: the pc
+    /// span, the owned sites (all-or-nothing), the per-pc abstract stack
+    /// state (sp + per-depth kinds), and the ops that must deopt to the
+    /// template emission because their operand shapes are not provably
+    /// numeric.</summary>
+    internal sealed class RegionPlan
+    {
+        public int Head, Backedge;
+        /// <summary>Owned variables, keyed by NAME (different occurrences of
+        /// one variable are different JsNameSite objects — the loop's loads
+        /// and stores must share a single unboxed local, so ownership is by
+        /// name, with one representative site per name for the probe).</summary>
+        public required string[] Names;
+        public required JsNameSite[] ProbeSites;
+        public required bool[] Stores;
+        public required int[] Pcs;
+        public required Dictionary<int, int[]> EntryKinds;
+        public required HashSet<int> DeoptPcs;
+        public int MaxDepth;
+
+        private Dictionary<string, int>? _nameIdx;
+        public int SiteIndex(JsNameSite site)
+        {
+            _nameIdx ??= Names.Select((n, i) => (n, i)).ToDictionary(t => t.n, t => t.i);
+            return _nameIdx.TryGetValue(site.Name, out int i) ? i : -1;
+        }
+    }
+
+    /// <summary>Analyze the loop region [head..backedge] (inclusive). Null
+    /// when the region is not purely the specialization-safe op set, has a
+    /// nested loop, overlaps a handler region, or the abstract stack state
+    /// cannot be joined consistently. Refusal is always the answer — the
+    /// template emission runs those bodies.</summary>
+    private static RegionPlan? AnalyzeRegion(JsFunctionCode code, int head, int backedge)
+    {
+        var buf = code.Code;
+        if (backedge - head > 400) return null;
+        foreach (var h in code.Handlers)
+            if (head < h.End && h.Start < backedge + 1 + JsBytecode.OperandSize(JsOp.LoopBackedge))
+                return null;
+
+        // Owned variables, keyed by NAME: the compiler emits a distinct
+        // JsNameSite object per occurrence, but a variable's loads and stores
+        // must share one unboxed local. Collection maps each name op's site
+        // to the name's index; store shapes mark the name as stored.
+        var nameIndex = new Dictionary<string, int>();
+        var names = new List<string>();
+        var probeSites = new List<JsNameSite>();
+        var storeFlags = new List<bool>();
+        int pc = head;
+        while (pc <= backedge)
+        {
+            var op = (JsOp)buf[pc];
+            int opnd = pc + 1;
+            JsNameSite? site = op switch
+            {
+                JsOp.LdName or JsOp.StName or JsOp.StNameNoSync or JsOp.StorePrepared
+                    => (JsNameSite)code.Constants[U16At(buf, opnd)]!,
+                JsOp.UpdateName => (JsNameSite)code.Constants[U16At(buf, opnd + 2)]!,  // [sub:1][prefix:1][site:u16]
+                _ => null,
+            };
+            if (site != null)
+            {
+                bool stores = op is not JsOp.LdName;
+                if (!nameIndex.TryGetValue(site.Name, out int at))
+                {
+                    at = names.Count;
+                    nameIndex[site.Name] = at;
+                    names.Add(site.Name);
+                    probeSites.Add(site);
+                    storeFlags.Add(stores);
+                }
+                else if (stores)
+                {
+                    storeFlags[at] = true;
+                }
+            }
+            pc = opnd + JsBytecode.OperandSize(op);
+        }
+        if (names.Count == 0 || names.Count > 16) return null;
+
+        // abstract interpretation: (sp, kinds[]) from the head, joins at
+        // branch targets; only the canonical back-edge may jump backward.
+        var entry = new Dictionary<int, int[]>();
+        var work = new Stack<(int Pc, int Sp, int[] Kinds)>();
+        int[] HeadState() => Array.Empty<int>();
+        work.Push((head, 0, HeadState()));
+        var deopt = new HashSet<int>();
+        int maxDepth = 0;
+
+        while (work.Count > 0)
+        {
+            var (pc0, sp0, kinds0) = work.Pop();
+            int p = pc0, sp = sp0;
+            int[] kinds = kinds0;
+            while (true)
+            {
+                var op = (JsOp)buf[p];
+                int opnd = p + 1;
+                int size = JsBytecode.OperandSize(op);
+
+                // merge at join points
+                if (entry.TryGetValue(p, out var recorded))
+                {
+                    if (recorded.Length != sp) return null;
+                    var merged = new int[sp];
+                    for (int i = 0; i < sp; i++)
+                        merged[i] = recorded[i] == kinds[i] ? kinds[i] : KTagged;
+                    if (merged.SequenceEqual(recorded)) break;   // already processed
+                    entry[p] = merged;
+                    kinds = merged;
+                    // fall through and re-process with the merged state
+                }
+                else
+                {
+                    entry[p] = kinds;
+                }
+
+                // INVARIANT: kinds.Length == sp after every effect — the
+                // recorded entry states ARE the arrays (a stale tail entry
+                // would inflate the emitter's join realign to a bogus depth).
+                int[] Pop(int n)
+                {
+                    sp -= n;
+                    var res = new int[sp];
+                    Array.Copy(kinds, res, sp);
+                    kinds = res;
+                    return res;
+                }
+                void Push(int kind)
+                {
+                    var res = new int[sp + 1];
+                    Array.Copy(kinds, res, sp);
+                    res[sp] = kind;
+                    sp++;
+                    kinds = res;
+                }
+                int Top() => sp > 0 ? kinds[sp - 1] : KTagged;
+
+                switch (op)
+                {
+                    case JsOp.LdcI32: Pop(0); Push(KNum); break;
+                    case JsOp.Ldc or JsOp.LdUndef or JsOp.LdNull or JsOp.LdTrue or JsOp.LdFalse:
+                        Pop(0); Push(KTagged); break;
+                    case JsOp.LdName: Pop(0); Push(KNum); break;   // owned ⇒ Number by the guard
+                    case JsOp.PrepAssign: break;
+                    case JsOp.StorePrepared:
+                    {
+                        int t = Top(); Pop(1); Push(t); break;        // result = the stored value
+                    }
+                    case JsOp.StName or JsOp.StNameNoSync: Pop(1); break;
+                    case JsOp.UpdateName: Pop(0); Push(KNum); break;
+                    case JsOp.Binary or JsOp.Compound:
+                    {
+                        var sub = (JsBinOp)buf[opnd];
+                        bool numeric = sub is JsBinOp.Add or JsBinOp.Sub or JsBinOp.Mul or JsBinOp.Div or JsBinOp.Mod
+                            or JsBinOp.BitAnd or JsBinOp.BitOr or JsBinOp.BitXor or JsBinOp.Shl or JsBinOp.Shr or JsBinOp.UShr;
+                        bool cmp = sub is JsBinOp.Eq or JsBinOp.Ne or JsBinOp.Seq or JsBinOp.Sne
+                            or JsBinOp.Lt or JsBinOp.Gt or JsBinOp.Le or JsBinOp.Ge;
+                        int a = sp >= 2 ? kinds[sp - 2] : KTagged, b = sp >= 2 ? kinds[sp - 1] : KTagged;
+                        Pop(2);
+                        if (a == KNum && b == KNum && (numeric || cmp))
+                            Push(cmp ? KBool : KNum);
+                        else
+                        {
+                            deopt.Add(p);
+                            Push(KTagged);
+                        }
+                        break;
+                    }
+                    case JsOp.AddI32:
+                    {
+                        int t = Top(); Pop(1);
+                        if (t == KNum) Push(KNum); else { deopt.Add(p); Push(KTagged); }
+                        break;
+                    }
+                    case JsOp.Unary:
+                    {
+                        var sub = (JsBinOp)buf[opnd];
+                        int t = Top(); Pop(1);
+                        if (sub == JsBinOp.Not) Push(KBool);
+                        else if (t == KNum) Push(KNum);
+                        else { deopt.Add(p); Push(KTagged); }
+                        break;
+                    }
+                    case JsOp.Dup: { int t = Top(); Push(t); break; }
+                    case JsOp.Pop: Pop(1); break;
+                    case JsOp.SpillValue or JsOp.StashResult: Pop(1); break;
+                    case JsOp.LoadValue or JsOp.UnstashResult: Pop(0); Push(KTagged); break;
+                    case JsOp.Checkpoint: break;
+                    case JsOp.DebugIfTest: break;
+                    case JsOp.Jmp:
+                    {
+                        int t = I32At(buf, opnd);
+                        if (t == head) return null;                       // continue-style re-entry
+                        if (t < p) return null;                            // backward jump
+                        if (t > backedge) goto doneOp;                      // break-style exit
+                        work.Push((t, sp, kinds));
+                        goto doneOp;   // path ends
+                    }
+                    case JsOp.JmpTrue or JsOp.JmpFalse:
+                    {
+                        int t = I32At(buf, opnd);
+                        if (t < head) return null;
+                        Pop(1);
+                        if (t <= backedge)
+                        {
+                            if (t <= p) return null;
+                            work.Push((t, sp, kinds));
+                        }
+                        // target beyond the region: an exit branch — the
+                        // emitter materializes and spills, no work item
+                        break;
+                    }
+                    case JsOp.JmpTrueKeep or JsOp.JmpFalseKeep:
+                    {
+                        int t = I32At(buf, opnd);
+                        if (t < head) return null;
+                        if (t <= backedge)
+                        {
+                            if (t <= p) return null;
+                            var taken = (int[])kinds.Clone();
+                            Array.Resize(ref taken, sp - 1);
+                            work.Push((t, sp - 1, taken));
+                        }
+                        // keep-exit beyond the region: taken path leaves with
+                        // the tested value consumed (sp-1) — emitted as exit
+                        break;   // fallthrough keeps the value
+                    }
+                    case JsOp.CheckFlow:
+                    {
+                        int t = I32At(buf, opnd);
+                        if (t < head) return null;
+                        if (t <= backedge)
+                        {
+                            if (t <= p) return null;
+                            work.Push((t, sp, kinds));
+                        }
+                        break;
+                    }
+                    case JsOp.LoopBackedge:
+                    {
+                        int t = I32At(buf, opnd);
+                        if (t != head) return null;                        // only the canonical edge
+                        if (sp != 0) return null;                         // region restarts at sp 0
+                        goto doneOp;
+                    }
+                    case JsOp.Return:
+                        Pop(1);
+                        goto doneOp;   // deopt-exit (emitted per-pc)
+                    default:
+                        return null;
+                }
+
+                maxDepth = Math.Max(maxDepth, sp);
+                p = opnd + size;
+                continue;
+            doneOp:
+                break;
+            }
+            if (maxDepth > 16) return null;
+        }
+
+        // every region pc must be reachable with a recorded state
+        var pcs = new List<int>();
+        pc = head;
+        while (pc <= backedge)
+        {
+            pcs.Add(pc);
+            pc += 1 + JsBytecode.OperandSize((JsOp)buf[pc]);
+        }
+        foreach (var p2 in pcs)
+            if (!entry.ContainsKey(p2))
+                return null;
+
+        return new RegionPlan
+        {
+            Head = head,
+            Backedge = backedge,
+            Names = names.ToArray(),
+            ProbeSites = probeSites.ToArray(),
+            Stores = storeFlags.ToArray(),
+            Pcs = pcs.ToArray(),
+            EntryKinds = entry,
+            DeoptPcs = deopt,
+            MaxDepth = maxDepth,
+        };
+    }
+
+    private static int U16At(byte[] buf, int at) => buf[at] | (buf[at + 1] << 8);
+    private static int I32At(byte[] buf, int at) =>
+        buf[at] | (buf[at + 1] << 8) | (buf[at + 2] << 16) | (buf[at + 3] << 24);
+
+    // ═══════════════════════════════════════════════════════════════════════
     // Compilation
     // ═══════════════════════════════════════════════════════════════════════
 
@@ -845,6 +1263,8 @@ internal static class JsJit
         catch (Exception ex)
         {
             code.JitRefusal = $"{ex.GetType().Name}: {ex.Message}";
+            if (Environment.GetEnvironmentVariable("RETRO96_JIT_DEBUG") == "1")
+                code.JitRefusal += "\n" + ex.StackTrace;
             return null;
         }
     }
@@ -864,6 +1284,20 @@ internal static class JsJit
         private readonly ILGenerator _il;
         private readonly Dictionary<int, EmitLabel> _labels = new();
         private readonly LocalBuilder _consts, _stack, _cells, _sp, _t, _v1, _v2, _v3;
+
+        // ── region specialization state ──────────────────────────────────
+        private sealed class RegionSpec
+        {
+            public required RegionPlan Plan;
+            public required Dictionary<int, EmitLabel> SpecLabels;
+            public required EmitLabel Guard;        // == _labels[head]
+            public required EmitLabel TemplateHead;  // probe-fail / deopt target
+        }
+
+        private readonly List<RegionSpec> _regions = new();
+        private readonly Dictionary<int, RegionSpec> _regionByHead = new();
+        private LocalBuilder[] _specD = Array.Empty<LocalBuilder>();
+        private LocalBuilder[] _specB = Array.Empty<LocalBuilder>();
 
         internal Emitter(JsFunctionCode code, ILGenerator il)
         {
@@ -908,6 +1342,63 @@ internal static class JsJit
             {
                 if (h.CatchPc >= 0) { AddIfValid(targets, h.CatchPc); entries.Add(h.CatchPc); }
                 if (h.FinallyPc >= 0) { AddIfValid(targets, h.FinallyPc); entries.Add(h.FinallyPc); }
+            }
+
+            // ── region specialization discovery: loop regions whose body is
+            // purely the safe op set get a second, unboxed emission. The
+            // head's label is redirected to the region GUARD so every entry
+            // (fallthrough, OSR transfer, outside continue-branches) probes
+            // before specializing. The template blocks for the same pcs stay
+            // as the fallback. ─────────────────────────────────────────────
+            var backedges = new Dictionary<int, int>();   // head → backedge op pc
+            bool nested = false;
+            {
+                int scan2 = 0;
+                while (scan2 < _buf.Length)
+                {
+                    var op = (JsOp)_buf[scan2];
+                    if (op == JsOp.LoopBackedge)
+                    {
+                        int t = I32(scan2 + 1);
+                        if (backedges.TryGetValue(t, out var prev) && prev != scan2)
+                            nested = true;   // two edges to one head: multi-continue
+                        else
+                            backedges[t] = scan2;
+                    }
+                    scan2 += 1 + JsBytecode.OperandSize(op);
+                }
+            }
+            if (!nested && Environment.GetEnvironmentVariable("RETRO96_JIT_REGIONS") != "0")
+            {
+                foreach (var (head2, be) in backedges.OrderBy(kv => kv.Key))
+                {
+                    var plan = AnalyzeRegion(_code, head2, be);
+                    if (plan is null) continue;
+                    var specLabels = plan.Pcs.ToDictionary(p => p, _ => (EmitLabel)_il.DefineLabel());
+                    var guard = _il.DefineLabel();
+                    var templateHead = _il.DefineLabel();
+                    var spec = new RegionSpec
+                    {
+                        Plan = plan,
+                        SpecLabels = specLabels,
+                        Guard = guard,
+                        TemplateHead = templateHead,
+                    };
+                    _regions.Add(spec);
+                    _regionByHead[plan.Head] = spec;
+                    System.Threading.Interlocked.Increment(ref StatRegions);
+                    _labels[plan.Head] = guard;   // all entries into the loop go through the probe
+                    if (plan.MaxDepth > _specD.Length)
+                    {
+                        Array.Resize(ref _specD, plan.MaxDepth);
+                        Array.Resize(ref _specB, plan.MaxDepth);
+                    }
+                }
+                for (int i = 0; i < _specD.Length; i++)
+                {
+                    _specD[i] ??= _il.DeclareLocal(typeof(double));
+                    _specB[i] ??= _il.DeclareLocal(typeof(int));
+                }
             }
 
             // prologue: cache consts/stack/cells, sp = f.Sp
@@ -960,7 +1451,16 @@ internal static class JsJit
             {
                 var op = (JsOp)_buf[pc];
                 int opnd = pc + 1;
-                if (_labels.TryGetValue(pc, out var lab))
+                if (_regionByHead.TryGetValue(pc, out var reg))
+                {
+                    // the specialized emission sits BEFORE the template
+                    // block: the preceding template op falls through into the
+                    // guard, and the guard's failure path lands on TemplateHead
+                    // (the template emission of the same op, below).
+                    EmitSpecRegion(reg);
+                    _il.MarkLabel(reg.TemplateHead);
+                }
+                else if (_labels.TryGetValue(pc, out var lab))
                     _il.MarkLabel(lab);
                 EmitOp(op, opnd, pc);
                 pc = opnd + JsBytecode.OperandSize(op);
@@ -1593,6 +2093,566 @@ internal static class JsJit
             }
         }
 
+        // ═════════════════════════════════════════════════════════════════
+        // Region specialization emission — the unboxed tier. Emitted before
+        // the template block of the region head; every entry into the loop
+        // goes through the guard (probe), every failure path lands in the
+        // template emission of the same pcs.
+        // ═════════════════════════════════════════════════════════════════
+
+        private void EmitSpecRegion(RegionSpec reg)
+        {
+            var plan = reg.Plan;
+            int head = plan.Head;
+            int stateCell = _code.RefSlotCount + _code.SiteSlotCount;   // reserved slot
+
+            var own = new LocalBuilder[plan.Names.Length];
+            for (int i = 0; i < own.Length; i++) own[i] = _il.DeclareLocal(typeof(double));
+            var stLocal = _il.DeclareLocal(typeof(RegionState));
+            var okLocal = _il.DeclareLocal(typeof(bool));
+            var tD1 = _il.DeclareLocal(typeof(double));
+            var tD2 = _il.DeclareLocal(typeof(double));
+
+            // ── guard: sp == 0, per-site probe, seed the unboxed locals ──
+            _il.MarkLabel(reg.Guard);
+            {
+                var spBad = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloc, _sp);
+                _il.Emit(OpCodes.Brtrue, spBad);
+
+                LdFrame(); _il.Emit(OpCodes.Ldc_I4, stateCell);
+                EmitSiteArray(plan);
+                EmitStoreArray(plan);
+                Call(MiEnsureRegionState);
+                _il.Emit(OpCodes.Stloc, stLocal);
+
+                for (int i = 0; i < plan.ProbeSites.Length; i++)
+                {
+                    _il.Emit(OpCodes.Ldarg_0);
+                    _il.Emit(OpCodes.Ldloc, _consts); _il.Emit(OpCodes.Ldc_I4, FindSiteConst(plan.ProbeSites[i]));
+                    _il.Emit(OpCodes.Ldelem_Ref); _il.Emit(OpCodes.Castclass, typeof(JsNameSite));
+                    _il.Emit(OpCodes.Ldloca_S, okLocal);
+                    Call(MiProbeSite);
+                    _il.Emit(OpCodes.Stloc, own[i]);
+                    _il.Emit(OpCodes.Ldloc, okLocal);
+                    _il.Emit(OpCodes.Brfalse, reg.TemplateHead);
+                }
+                _il.Emit(OpCodes.Br, reg.SpecLabels[head]);
+
+                _il.MarkLabel(spBad);
+                _il.Emit(OpCodes.Br, reg.TemplateHead);
+            }
+
+            // ── spec body ────────────────────────────────────────────────
+            int sp = 0;
+            int[] kinds = Array.Empty<int>();
+
+            void SetKinds(int[] k) { kinds = k; }
+            int[] Push(int kind)
+            {
+                var r = new int[sp + 1];
+                Array.Copy(kinds, r, sp);
+                r[sp] = kind;
+                return r;
+            }
+
+            void MaterializeDepth(int depth, int kind)
+            {
+                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                _il.Emit(OpCodes.Ldc_I4, depth + 1); _il.Emit(OpCodes.Sub);
+                if (kind == KNum) { _il.Emit(OpCodes.Ldloc, _specD[depth]); Call(MiFromDouble); }
+                else { _il.Emit(OpCodes.Ldloc, _specB[depth]); Call(MiFromBool); }
+                StelemValue();
+            }
+
+            void MaterializeAll()
+            {
+                for (int i = 0; i < sp; i++)
+                    if (kinds[i] != KTagged)
+                        MaterializeDepth(i, kinds[i]);
+            }
+
+            void SpillOwned()
+            {
+                for (int i = 0; i < plan.Names.Length; i++)
+                {
+                    if (!plan.Stores[i]) continue;
+                    _il.Emit(OpCodes.Ldloc, stLocal); _il.Emit(OpCodes.Ldfld, FiRegionValues);
+                    _il.Emit(OpCodes.Ldc_I4, i); _il.Emit(OpCodes.Ldloc, own[i]);
+                    _il.Emit(OpCodes.Stelem_R8);
+                }
+                _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldloc, stLocal);
+                Call(MiSpillRegion);
+            }
+
+            void DeoptTo(int opPc) { MaterializeAll(); SpillOwned(); _il.Emit(OpCodes.Br, LabelFor(opPc)); }
+            void ExitTo(int targetPc) { MaterializeAll(); SpillOwned(); _il.Emit(OpCodes.Br, LabelFor(targetPc)); }
+
+            void ReconcileTo(int targetPc)
+            {
+                var target = plan.EntryKinds[targetPc];
+                for (int i = 0; i < sp; i++)
+                    if (kinds[i] != KTagged && target[i] == KTagged)
+                        MaterializeDepth(i, kinds[i]);
+                _il.Emit(OpCodes.Br, reg.SpecLabels[targetPc]);
+            }
+
+            void EmitDebugVar(string name, Action loadValue, MethodInfo mi)
+            {
+                var skip = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldsfld, FiJsDebugEnabled);
+                _il.Emit(OpCodes.Brfalse_S, skip);
+                _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldstr, name);
+                loadValue(); Call(mi);
+                _il.MarkLabel(skip);
+            }
+
+            foreach (int opPc in plan.Pcs)
+            {
+                _il.MarkLabel(reg.SpecLabels[opPc]);
+
+                // join: fallthrough and branched-in paths align to the
+                // analysis' recorded entry state; a degraded depth means this
+                // path holds it unboxed while the join expects it in the
+                // frame array — materialize before continuing.
+                var entryKinds = plan.EntryKinds[opPc];
+                if (entryKinds.Length == sp)
+                {
+                    for (int i = 0; i < sp; i++)
+                        if (kinds[i] != KTagged && entryKinds[i] == KTagged)
+                            MaterializeDepth(i, kinds[i]);
+                }
+                else
+                {
+                    // fallthrough from a keep-branch (value stays) or a
+                    // shorter path — realign to the recorded state
+                    sp = entryKinds.Length;
+                }
+                SetKinds(entryKinds);
+
+                var op = (JsOp)_buf[opPc];
+                int opnd = opPc + 1;
+                if (Environment.GetEnvironmentVariable("RETRO96_JIT_DEBUG") == "1")
+                    Console.Error.WriteLine($"SPEC op={op} pc={opPc} sp={sp} kinds=[{string.Join(",", kinds)}]");
+                try
+                {
+                switch (op)
+                {
+                    case JsOp.LdcI32:
+                        _il.Emit(OpCodes.Ldc_R8, (double)I32(opnd));
+                        _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
+                        kinds = Push(KNum); sp++;
+                        break;
+
+                    case JsOp.Ldc:
+                    {
+                        int k = U16(opnd);
+                        if (_code.Constants[k] is JsValue { Type: JsType.Number } num)
+                        {
+                            _il.Emit(OpCodes.Ldc_R8, num.GetNumber());
+                            _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
+                            kinds = Push(KNum); sp++;
+                        }
+                        else
+                        {
+                            ConstToV1(k); PushV1();   // writes the array + SpAdd
+                            kinds = Push(KTagged); sp++;
+                        }
+                        break;
+                    }
+                    case JsOp.LdUndef: LdsfldValue("Undefined"); kinds = Push(KTagged); sp++; break;
+                    case JsOp.LdNull: LdsfldValue("Null"); kinds = Push(KTagged); sp++; break;
+                    case JsOp.LdTrue: LdsfldValue("True"); kinds = Push(KTagged); sp++; break;
+                    case JsOp.LdFalse: LdsfldValue("False"); kinds = Push(KTagged); sp++; break;
+
+                    case JsOp.LdName:
+                    {
+                        var site = (JsNameSite)_code.Constants[U16(opnd)]!;
+                        int idx = plan.SiteIndex(site);
+                        _il.Emit(OpCodes.Ldloc, own[idx]);
+                        _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
+                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, _specD[sp]), MiDebugVariableRead);
+                        kinds = Push(KNum); sp++;
+                        break;
+                    }
+                    case JsOp.PrepAssign:
+                        break;   // sink resolution is irrelevant while owned
+
+                    case JsOp.StorePrepared:
+                    {
+                        var site = (JsNameSite)_code.Constants[U16(opnd)]!;
+                        int idx = plan.SiteIndex(site);
+                        if (kinds[sp - 1] != KNum) { DeoptTo(opPc); break; }
+                        _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                        _il.Emit(OpCodes.Stloc, own[idx]);
+                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 1]), MiDebugVariableWrite);
+                        // pop+push the same value: the slot stays live
+                        break;
+                    }
+                    case JsOp.StName or JsOp.StNameNoSync:
+                    {
+                        var site = (JsNameSite)_code.Constants[U16(opnd)]!;
+                        int idx = plan.SiteIndex(site);
+                        if (kinds[sp - 1] != KNum) { DeoptTo(opPc); break; }
+                        _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                        _il.Emit(OpCodes.Stloc, own[idx]);
+                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, _specD[sp - 1]), MiDebugVariableWrite);
+                        SpAdd(-1); sp--;
+                        break;
+                    }
+                    case JsOp.UpdateName:
+                    {
+                        var site = (JsNameSite)_code.Constants[U16(opnd + 2)]!;
+                        int idx = plan.SiteIndex(site);
+                        bool prefix = _buf[opnd + 1] != 0;
+                        var sub = (JsBinOp)_buf[opnd];
+                        double delta = sub == JsBinOp.Inc ? 1.0 : -1.0;
+                        // own = own + delta; push = prefix ? own : own - delta
+                        _il.Emit(OpCodes.Ldloc, own[idx]);
+                        _il.Emit(OpCodes.Ldc_R8, delta);
+                        _il.Emit(OpCodes.Add);
+                        _il.Emit(OpCodes.Stloc, own[idx]);
+                        if (prefix)
+                        {
+                            _il.Emit(OpCodes.Ldloc, own[idx]);
+                        }
+                        else
+                        {
+                            _il.Emit(OpCodes.Ldloc, own[idx]);
+                            _il.Emit(OpCodes.Ldc_R8, delta);
+                            _il.Emit(OpCodes.Sub);
+                        }
+                        _il.Emit(OpCodes.Stloc, _specD[sp]); SpAdd(1);
+                        EmitDebugVar(site.Name, () => _il.Emit(OpCodes.Ldloc, own[idx]), MiDebugVariableWrite);
+                        kinds = Push(KNum); sp++;
+                        break;
+                    }
+
+                    case JsOp.Binary or JsOp.Compound:
+                    {
+                        var sub = (JsBinOp)_buf[opnd];
+                        if (kinds[sp - 1] != KNum || kinds[sp - 2] != KNum || plan.DeoptPcs.Contains(opPc))
+                        {
+                            DeoptTo(opPc);
+                            break;
+                        }
+                        // IL stack: left, right
+                        _il.Emit(OpCodes.Ldloc, _specD[sp - 2]);
+                        _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                        int resultKind = KNum;
+                        switch (sub)
+                        {
+                            case JsBinOp.Add: _il.Emit(OpCodes.Add); break;
+                            case JsBinOp.Sub: _il.Emit(OpCodes.Sub); break;
+                            case JsBinOp.Mul: _il.Emit(OpCodes.Mul); break;
+                            case JsBinOp.Div: _il.Emit(OpCodes.Div); break;
+                            case JsBinOp.Mod: _il.Emit(OpCodes.Rem); break;
+                            case JsBinOp.Lt: _il.Emit(OpCodes.Clt); resultKind = KBool; break;
+                            case JsBinOp.Gt: _il.Emit(OpCodes.Cgt); resultKind = KBool; break;
+                            case JsBinOp.Eq or JsBinOp.Seq: _il.Emit(OpCodes.Ceq); resultKind = KBool; break;
+                            case JsBinOp.Ne or JsBinOp.Sne:
+                                _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq);
+                                resultKind = KBool; break;
+                            case JsBinOp.Le:
+                                _il.Emit(OpCodes.Clt);
+                                _il.Emit(OpCodes.Ldloc, _specD[sp - 2]);
+                                _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                                _il.Emit(OpCodes.Ceq);
+                                _il.Emit(OpCodes.Or); resultKind = KBool; break;
+                            case JsBinOp.Ge:
+                                _il.Emit(OpCodes.Cgt);
+                                _il.Emit(OpCodes.Ldloc, _specD[sp - 2]);
+                                _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                                _il.Emit(OpCodes.Ceq);
+                                _il.Emit(OpCodes.Or); resultKind = KBool; break;
+                            default:
+                                // §9.5 through the shared ToInt32 math
+                                _il.Emit(OpCodes.Stloc, tD2);
+                                _il.Emit(OpCodes.Stloc, tD1);
+                                _il.Emit(OpCodes.Ldloc, tD1); Call(MiToInt32D);
+                                _il.Emit(OpCodes.Ldloc, tD2); Call(MiToInt32D);
+                                switch (sub)
+                                {
+                                    case JsBinOp.BitAnd: _il.Emit(OpCodes.And); break;
+                                    case JsBinOp.BitOr: _il.Emit(OpCodes.Or); break;
+                                    case JsBinOp.BitXor: _il.Emit(OpCodes.Xor); break;
+                                    case JsBinOp.Shl:
+                                        _il.Emit(OpCodes.Ldc_I4, 31); _il.Emit(OpCodes.And);
+                                        _il.Emit(OpCodes.Shl); break;
+                                    case JsBinOp.Shr:
+                                        _il.Emit(OpCodes.Ldc_I4, 31); _il.Emit(OpCodes.And);
+                                        _il.Emit(OpCodes.Shr); break;
+                                    case JsBinOp.UShr:
+                                        _il.Emit(OpCodes.Ldc_I4, 31); _il.Emit(OpCodes.And);
+                                        _il.Emit(OpCodes.Shr_Un); break;
+                                }
+                                _il.Emit(OpCodes.Conv_R8);
+                                break;
+                        }
+                        if (resultKind == KNum) _il.Emit(OpCodes.Stloc, _specD[sp - 2]);
+                        else _il.Emit(OpCodes.Stloc, _specB[sp - 2]);
+                        SpAdd(-1); sp--;
+                        kinds = kinds[..^1];
+                        kinds[^1] = resultKind;
+                        break;
+                    }
+
+                    case JsOp.AddI32:
+                    {
+                        int n = I32(opnd);
+                        if (kinds[sp - 1] != KNum) { DeoptTo(opPc); break; }
+                        _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                        _il.Emit(OpCodes.Ldc_R8, (double)n);
+                        _il.Emit(OpCodes.Add);
+                        _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                        break;
+                    }
+
+                    case JsOp.Unary:
+                    {
+                        var sub = (JsBinOp)_buf[opnd];
+                        if (plan.DeoptPcs.Contains(opPc)) { DeoptTo(opPc); break; }
+                        int kind = kinds[sp - 1];
+                        switch (sub)
+                        {
+                            case JsBinOp.Minus:
+                                _il.Emit(OpCodes.Ldloc, _specD[sp - 1]); _il.Emit(OpCodes.Neg);
+                                _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                                break;
+                            case JsBinOp.Plus:
+                                break;   // ToNumber of a Number is identity
+                            case JsBinOp.BitNot:
+                                _il.Emit(OpCodes.Ldloc, _specD[sp - 1]); Call(MiToInt32D);
+                                _il.Emit(OpCodes.Not); _il.Emit(OpCodes.Conv_R8);
+                                _il.Emit(OpCodes.Stloc, _specD[sp - 1]);
+                                break;
+                            case JsBinOp.Not:
+                                EmitTruthyTest(sp - 1, kinds, sp);
+                                _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq);
+                                _il.Emit(OpCodes.Stloc, _specB[sp - 1]);
+                                kinds = kinds[..^1].Concat(new[] { KBool }).ToArray();
+                                break;
+                        }
+                        break;
+                    }
+
+                    case JsOp.Dup:
+                        if (kinds[sp - 1] == KNum)
+                            _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);
+                        else if (kinds[sp - 1] == KBool)
+                            _il.Emit(OpCodes.Ldloc, _specB[sp - 1]);
+                        else { PeekTo(_v1, 1); PushV1(); kinds = Push(KTagged); sp++; break; }
+                        _il.Emit(OpCodes.Stloc, kinds[sp - 1] == KNum ? _specD[sp] : _specB[sp]);
+                        SpAdd(1);
+                        kinds = Push(kinds[sp - 1]); sp++;
+                        break;
+
+                    case JsOp.Pop: SpAdd(-1); sp--; kinds = kinds[..^1]; break;
+
+                    case JsOp.SpillValue or JsOp.StashResult:
+                    {
+                        int cell = U16(opnd);
+                        int kind = kinds[sp - 1];
+                        _il.Emit(OpCodes.Ldloc, _cells); _il.Emit(OpCodes.Ldc_I4, cell);
+                        if (kind == KNum) { _il.Emit(OpCodes.Ldloc, _specD[sp - 1]); Call(MiFromDouble); }
+                        else if (kind == KBool) { _il.Emit(OpCodes.Ldloc, _specB[sp - 1]); Call(MiFromBool); }
+                        else
+                        {
+                            _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
+                            _il.Emit(OpCodes.Ldc_I4_1); _il.Emit(OpCodes.Sub);
+                            LdelemValue();
+                        }
+                        StelemValue();
+                        SpAdd(-1); sp--; kinds = kinds[..^1];
+                        break;
+                    }
+                    case JsOp.LoadValue or JsOp.UnstashResult:
+                    {
+                        int cell = U16(opnd);
+                        _il.Emit(OpCodes.Ldloc, _cells); _il.Emit(OpCodes.Ldc_I4, cell);
+                        LdelemValue(); Stloc(_v1);
+                        PushV1();   // array + SpAdd
+                        kinds = Push(KTagged); sp++;
+                        break;
+                    }
+
+                    case JsOp.Jmp:
+                    {
+                        int t = I32(opnd);
+                        if (t > plan.Backedge) ExitTo(t);
+                        else ReconcileTo(t);
+                        break;
+                    }
+
+                    case JsOp.JmpTrue or JsOp.JmpFalse:
+                    {
+                        int t = I32(opnd);
+                        var taken = _il.DefineLabel();
+                        var cont = _il.DefineLabel();
+                        EmitTruthyTest(sp - 1, kinds, sp);
+                        SpAdd(-1); sp--; kinds = kinds[..^1];   // both paths pop
+                        if (op == JsOp.JmpTrue) _il.Emit(OpCodes.Brtrue, taken);
+                        else _il.Emit(OpCodes.Brfalse, taken);
+                        _il.Emit(OpCodes.Br, cont);
+                        _il.MarkLabel(taken);
+                        if (t > plan.Backedge) ExitTo(t);
+                        else ReconcileTo(t);
+                        _il.MarkLabel(cont);
+                        break;
+                    }
+
+                    case JsOp.JmpTrueKeep or JsOp.JmpFalseKeep:
+                    {
+                        int t = I32(opnd);
+                        var taken = _il.DefineLabel();
+                        var cont = _il.DefineLabel();
+                        EmitTruthyTest(sp - 1, kinds, sp);
+                        if (op == JsOp.JmpTrueKeep) _il.Emit(OpCodes.Brtrue, taken);
+                        else _il.Emit(OpCodes.Brfalse, taken);
+                        _il.Emit(OpCodes.Br, cont);
+                        _il.MarkLabel(taken);
+                        SpAdd(-1);   // the taken path consumes the tested copy
+                        var savedKinds = kinds;
+                        var savedSp = sp;
+                        sp--;
+                        kinds = kinds[..^1];
+                        if (t > plan.Backedge) ExitTo(t);
+                        else ReconcileTo(t);
+                        _il.MarkLabel(cont);
+                        // not taken: the value stays on the stack
+                        kinds = savedKinds;
+                        sp = savedSp;
+                        break;
+                    }
+
+                    case JsOp.CheckFlow:
+                    {
+                        int t = I32(opnd);
+                        var taken = _il.DefineLabel();
+                        var cont = _il.DefineLabel();
+                        _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldfld, FiFlow);
+                        _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Bne_Un, taken);
+                        _il.Emit(OpCodes.Br, cont);
+                        _il.MarkLabel(taken);
+                        if (t > plan.Backedge) ExitTo(t);
+                        else ReconcileTo(t);
+                        _il.MarkLabel(cont);
+                        break;
+                    }
+
+                    case JsOp.Checkpoint:
+                        SpecCheckpoint(opPc, SpillOwned);
+                        break;
+
+                    case JsOp.LoopBackedge:
+                        SpecCheckpoint(opPc, SpillOwned);
+                        _il.Emit(OpCodes.Br, reg.SpecLabels[head]);
+                        break;
+
+                    case JsOp.DebugIfTest:
+                    {
+                        if (sp > 0 && kinds[sp - 1] != KTagged)
+                            MaterializeDepth(sp - 1, kinds[sp - 1]);
+                        StorePc(opPc);
+                        SpOut();
+                        _il.Emit(OpCodes.Ldarg_1); Call(MiDebugIfTestOp);
+                        SpIn();
+                        break;
+                    }
+
+                    case JsOp.Return:
+                        DeoptTo(opPc);
+                        break;
+
+                    default:
+                        throw new NotSupportedException($"spec region op {op} at {opPc}");
+                }
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        $"spec emission failed: op={op} pc={opPc} sp={sp} kinds=[{string.Join(",", kinds)}]: {ex.GetType().Name}: {ex.Message}\n{ex.StackTrace}", ex);
+                }
+            }
+        }
+
+        /// <summary>Truthiness of the value at stack depth d, as an int32 on
+        /// the IL stack (ToBoolean semantics: Num → !(x==0 || NaN), Bool →
+        /// the value, Tagged → the array value's ToBoolean — never user
+        /// code).</summary>
+        private void EmitTruthyTest(int depth, int[] kinds, int sp)
+        {
+            int kind = kinds[depth];
+            if (kind == KBool)
+            {
+                _il.Emit(OpCodes.Ldloc, _specB[depth]);
+            }
+            else if (kind == KNum)
+            {
+                // truthy = !(x==0 || x!=x) — the NaN test is x != x (NaN is
+                // the only value unequal to itself), NOT x == x.
+                _il.Emit(OpCodes.Ldloc, _specD[depth]);
+                _il.Emit(OpCodes.Ldc_R8, 0.0); _il.Emit(OpCodes.Ceq);      // a = (x==0)
+                _il.Emit(OpCodes.Ldloc, _specD[depth]);
+                _il.Emit(OpCodes.Ldloc, _specD[depth]); _il.Emit(OpCodes.Ceq);  // (x==x)
+                _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq);         // b = (x!=x)
+                _il.Emit(OpCodes.Or);
+                _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Ceq);          // truthy
+            }
+            else
+            {
+                PeekTo(_v1, depth + 1);
+                _il.Emit(OpCodes.Ldloca_S, _v1); Call(MiToBoolean);
+            }
+        }
+
+        private void SpecCheckpoint(int opPc, Action spill)
+        {
+            StorePc(opPc);
+            _il.BeginExceptionBlock();
+            EmitCountdown();
+            _il.BeginCatchBlock(typeof(object));
+            spill();
+            _il.Emit(OpCodes.Rethrow);
+            _il.EndExceptionBlock();
+        }
+
+        private void EmitSiteArray(RegionPlan plan)
+        {
+            _il.Emit(OpCodes.Ldc_I4, plan.ProbeSites.Length);
+            _il.Emit(OpCodes.Newarr, typeof(JsNameSite));
+            for (int i = 0; i < plan.ProbeSites.Length; i++)
+            {
+                _il.Emit(OpCodes.Dup);
+                _il.Emit(OpCodes.Ldc_I4, i);
+                _il.Emit(OpCodes.Ldloc, _consts);
+                _il.Emit(OpCodes.Ldc_I4, FindSiteConst(plan.ProbeSites[i]));
+                _il.Emit(OpCodes.Ldelem_Ref);
+                _il.Emit(OpCodes.Castclass, typeof(JsNameSite));
+                _il.Emit(OpCodes.Stelem_Ref);
+            }
+        }
+
+        private void EmitStoreArray(RegionPlan plan)
+        {
+            _il.Emit(OpCodes.Ldc_I4, plan.Stores.Length);
+            _il.Emit(OpCodes.Newarr, typeof(bool));
+            for (int i = 0; i < plan.Stores.Length; i++)
+            {
+                _il.Emit(OpCodes.Dup);
+                _il.Emit(OpCodes.Ldc_I4, i);
+                if (plan.Stores[i]) _il.Emit(OpCodes.Ldc_I4_1); else _il.Emit(OpCodes.Ldc_I4_0);
+                _il.Emit(OpCodes.Stelem_I1);
+            }
+        }
+
+        private int FindSiteConst(JsNameSite site)
+        {
+            for (int i = 0; i < _code.Constants.Length; i++)
+                if (ReferenceEquals(_code.Constants[i], site)) return i;
+            throw new NotSupportedException("site not in constant pool");
+        }
+
         /// <summary>Binary/Compound with a both-numbers fast path (the era
         /// loop shapes); every other shape and sub-op runs the shared
         /// helper — identical to the VM's Binary/Compound bodies.</summary>
@@ -1905,5 +2965,21 @@ internal static class JsJit
         private static readonly MethodInfo MiToBoolean = typeof(JsValue).GetMethod(nameof(JsValue.ToBoolean))!;
         private static readonly MethodInfo MiFromDouble = typeof(JsValue).GetMethod("From", new[] { typeof(double) })!;
         private static readonly MethodInfo MiFromBool = typeof(JsValue).GetMethod("From", new[] { typeof(bool) })!;
+
+        // ── region specialization handles ──────────────────────────────
+        private static readonly MethodInfo MiProbeSite = typeof(JsJit).GetMethod(nameof(ProbeSite),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiEnsureRegionState = typeof(JsJit).GetMethod(nameof(EnsureRegionState),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiSpillRegion = typeof(JsJit).GetMethod(nameof(SpillRegion),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly MethodInfo MiToInt32D = typeof(JsJit).GetMethod(nameof(ToInt32D),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static)!;
+        private static readonly FieldInfo FiRegionValues = typeof(RegionState).GetField(nameof(RegionState.Values))!;
+        private static readonly FieldInfo FiJsDebugEnabled = typeof(Retro96.DebugLog).GetField("JsEnabled")!;
+        private static readonly MethodInfo MiDebugVariableRead = typeof(JsInterpreter).GetMethod(nameof(JsInterpreter.DebugVariableRead),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!;
+        private static readonly MethodInfo MiDebugVariableWrite = typeof(JsInterpreter).GetMethod(nameof(JsInterpreter.DebugVariableWrite),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance)!;
     }
 }

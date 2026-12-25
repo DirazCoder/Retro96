@@ -253,3 +253,88 @@ gap is where the story is: `arithmetic` 126→94 ms, `arrays`
 After every phase: what changed, JsBench before/after table, suite +
 conformance results vs baseline, the list of what is unverified, and the
 next step. Commits stay small, one step each; build + tests after each.
+
+## 8. The unboxed tier (loop-region specialization)
+
+The Phase 4 JIT was a template JIT: every opcode marshalled tagged
+JsValues into the same helpers the VM's switch calls, with the loop
+carried through the frame's JsValue[] stack — bytecode-VM speed plus a
+per-op f.Pc store. Measured honestly (steady-state mode, §below) it was
+worth −5..−33% on loop shapes and nothing elsewhere.
+
+The unboxed tier specializes loop regions whose body is purely local
+numeric work:
+
+  region     [head .. back-edge], one back-edge, no nested loop, no
+              handler overlap, entry sp 0 (checked at the guard)
+  ownership  all name ops in the region (LdName/StName/StNameNoSync/
+              StorePrepared/PrepAssign/UpdateName) keyed by NAME — the
+              compiler emits a distinct JsNameSite per occurrence, but
+              one variable must own exactly one unboxed local
+  guard      at the head: sp == 0, per-name probe (exact LdName read
+              semantics; must resolve to a Number; must not be an
+              arguments-mapped parameter — aliasing refusal), seeds the
+              float64 locals; any miss runs the template blocks
+  body       abstract-interpreted (sp + per-depth kind lattice
+              Tagged/Num/Bool); Num/Bool values live in unboxed IL
+              locals, Tagged values stay in the frame stack array;
+              bitwise ops go through the shared §9.5 ToInt32 math;
+              comparisons and arithmetic are raw IL
+  deopt      an op whose operands are not the numeric shape
+              materializes the stack, spills the owned variables through
+              the shipped store path (StName semantics: scope walk +
+              window sync + arguments sync + debug write), and continues
+              in the template code — which re-enters the guard on its
+              next back-edge
+  exit       the loop condition failing (or a branch out) spills the
+              owned variables and jumps to the template block
+  timeout    Checkpoint/LoopBackedge countdowns sit in their own EH
+              block whose catch spills and rethrows — a finally reading
+              the loop variables mid-unwind sees current values
+
+Calls, property access, with, for-in, closures, break/continue,
+try/catch inside the loop body refuse the specialization at compile
+time — those shapes stay on the template emission (which itself is the
+VM-shaped fallback for everything).
+
+The transparency rules that made this safe:
+  • PrepareDelegate self-verification: every emitted entry is full-JIT'd
+    at compile time; IL defects are logged refusals, never mid-page
+    InvalidProgramException (the tier-0 JIT is lenient — defects surface
+    minutes later when the runtime tiers up).
+  • The bench prints tier activity (compiled / refused / spec-regions /
+    compiled-runs / osr) — a tier that refuses everything cannot
+    masquerade as a slow tier again.
+
+Steady Release numbers, median ms (interpreter / bytecode / template
+JIT / unboxed JIT):
+  arithmetic 122.4 / 78.3 / 60.7 / 6.3    (unboxed: 9.6x template, 12x VM)
+  globals     83.7 / 64.6 / 43.5 / 2.8   (unboxed: 15.7x template, 23x VM)
+Non-numeric shapes are unchanged (calls 159.7, properties 80.4,
+strings 31.4, dom 63.5 — template-level, as their loops contain ops the
+region gate refuses by design). Specialized loops allocate 0.00 MB per
+call: the whole iteration runs in float64 locals, no tagging, no
+dictionary traffic.
+
+## 9. Steady-state measurement
+
+Cold mode (fresh interpreter per run, timing ExecuteString) charges
+parse + tier bookkeeping + JIT emission to every sample — 30-45% of the
+reported number on loop benches (arithmetic 94.6ms cold vs 60.7ms
+steady, globals 77.1 vs 43.5 for the template tier). --mode steady
+defines __benchFn once per bench, warms it, then times N calls of the
+same function value through the engine's own call path: measured
+throughput is pure execution. Bench bodies are generated from one
+(body, result) definition into program form (cold) and fn form (steady)
+so both modes verify the same checksums.
+
+## 10. Recursion stack safety (regress-96128-n)
+
+The VM tiers burn several times more .NET stack per JS call than the
+tree-walker (fat ExecuteLoop frames; the `new`-constructor shape doubles
+the chain again), so runaway recursion could exhaust the real thread
+stack before the depth counter fired — a process-killing
+StackOverflowException instead of the era's catchable error. The
+InternalError limit is now halved on the VM tiers (same error object,
+same message) with RuntimeHelpers.EnsureSufficientExecutionStack as a
+backstop; js1_5 regress-96128-n passes on all three tiers.

@@ -172,7 +172,8 @@ public static class Program
             // looking timings, zero compiled instructions executed.
             Console.WriteLine($"jit activity: compiled={JsJit.StatCompiled} refused={JsJit.StatRefused} " +
                               $"small-leaf={JsJit.StatSmallLeaf} attempts={JsJit.StatCompiles} " +
-                              $"compiled-runs={JsJit.StatCompiledRuns} osr={JsJit.StatOsr}");
+                              $"compiled-runs={JsJit.StatCompiledRuns} osr={JsJit.StatOsr} " +
+                              $"spec-regions={JsJit.StatRegions}");
             foreach (var (reason, count) in JsJit.Refusals.OrderByDescending(r => r.Value).Take(10))
                 Console.WriteLine($"  refused ×{count}: {reason}");
         }

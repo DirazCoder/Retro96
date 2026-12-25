@@ -332,6 +332,16 @@ public class JsInterpreter
     internal static HashSet<FunctionDeclaration> NestedDeclarations => _nestedFnDeclarations;
     internal static System.Runtime.CompilerServices.ConditionalWeakTable<JsObject, ArgumentsBinding> ArgumentsBindingsByObj => _argumentsBindingsByObj;
     internal void Navigate(string url) => _onNavigate(url);
+
+    private JsThrownException TooMuchRecursion()
+    {
+        // era engines surfaced runaway recursion as a catchable
+        // InternalError: too much recursion (regress-234389, regress-96128-n)
+        var err = new JsObject { Class = "Error", Prototype = GetRealmErrorPrototype("InternalError") };
+        err.Set("name", JsValue.From("InternalError"));
+        err.Set("message", JsValue.From("too much recursion"));
+        return new JsThrownException(JsValue.FromObject(err));
+    }
     internal void SetFlowValue(JsValue value) => _flowValue = value;
     internal void RestoreFlow(Flow kind, string? label, JsValue value)
     {
@@ -2694,15 +2704,35 @@ public class JsInterpreter
             }
         }
 
-        if (++_callDepth > _maxCallDepth)
+        // The bytecode/JIT tiers burn several times more .NET stack per JS
+        // call than the tree-walker (a VM ExecuteLoop frame is much fatter,
+        // and the `new` constructor shape doubles the chain again), so a
+        // counter limit of _maxCallDepth on those tiers can exhaust the real
+        // thread stack first — a process-killing StackOverflow instead of the
+        // era's catchable error (js1_5 regress-96128-n). Halve the counter
+        // limit on the VM tiers (measured: 400 plain VM calls fit, the
+        // `new`-recursion shape needs the 2x headroom) and probe the stack
+        // budget as a backstop; both paths surface the IDENTICAL
+        // InternalError: too much recursion that the interpreter produces.
+        int depthLimit = JsEngineOptions.InterpreterOnly
+            ? _maxCallDepth
+            : Math.Min(_maxCallDepth, Math.Max(50, _maxCallDepth / 2));
+        if (++_callDepth > depthLimit)
         {
             _callDepth--;
-            // era engines surfaced runaway recursion as a catchable
-            // InternalError: too much recursion (regress-234389)
-            var err = new JsObject { Class = "Error", Prototype = GetRealmErrorPrototype("InternalError") };
-            err.Set("name", JsValue.From("InternalError"));
-            err.Set("message", JsValue.From("too much recursion"));
-            throw new JsThrownException(JsValue.FromObject(err));
+            throw TooMuchRecursion();
+        }
+        if (!JsEngineOptions.InterpreterOnly)
+        {
+            try
+            {
+                System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+            }
+            catch (System.InsufficientExecutionStackException)
+            {
+                _callDepth--;
+                throw TooMuchRecursion();
+            }
         }
 
         try

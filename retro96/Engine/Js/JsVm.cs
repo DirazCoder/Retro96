@@ -242,7 +242,9 @@ internal sealed class JsVm
             Scope = scope,
             Stack = new JsValue[code.MaxStack + 8],
             Cells = new JsValue[code.SiteSlotCount],
-            ObjCells = new object?[code.RefSlotCount + code.SiteSlotCount],
+            // +1: the last slot is reserved for the JIT's per-frame region
+            // specialization state (see JsJit.EnsureRegionState)
+            ObjCells = new object?[code.RefSlotCount + code.SiteSlotCount + 1],
             RefSlotBase = code.RefSlotCount,
         };
         return f;
