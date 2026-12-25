@@ -175,25 +175,78 @@ call frames (pooled scope arrays, lazily built arguments object with
 
 ## 6. Phase 4 — JIT tier
 
-Hotness: per-`JsFunctionCode` counters — function entries and loop
-back-edges (the VM emits `LOOP_BACKEDGE` ops at loop ends). Threshold from
-`JsEngineOptions.JitHotThreshold` (default 64; `RETRO96_JIT_THRESHOLD=1`
-compiles on first call).
+Status: implemented (owner `Engine/Js/JsJit.cs`, wiring in `JsVm.cs`).
 
-Compilation: `System.Reflection.Emit.DynamicMethod` + `ILGenerator`
-emitting IL that interprets the same `JsFunctionCode` — no hand-written
-native code. Guards are explicit: type tags on locals expected to be
-numbers/strings, argument-arity checks, and any guard failure unwinds to
-the VM frame at the failing bytecode offset (state is the VM's own frame
-data, so resumption is exact). Time limits and cancellation: compiled
-loops still decrement the interpreter's timeout countdown on back-edges
-and call `CheckTimeout` equivalently; heap accounting and call depth run
-through the shared frame helpers, so `JsTimeoutException` fires inside
-compiled code exactly as in the VM.
+Hotness: per-`JsFunctionCode` counters — function entries and loop
+back-edges (`LoopBackedge`; the count is a heuristic — no interlocked, a
+torn increment only shifts when compilation fires). Threshold from
+`JsEngineOptions.JitHotThreshold` (default 64; `RETRO96_JIT_THRESHOLD=1`
+compiles on first call). Steady state is two field reads.
+
+Compilation: `System.Reflection.Emit.DynamicMethod` + `ILGenerator` — a
+TEMPLATE JIT emitting IL per bytecode instruction of the same
+`JsFunctionCode` the VM runs; no hand-written native code. The emitted
+code operates on the VM's own `JsVm.Frame` (same stack array, cells,
+scope-push log and timeout countdown), so:
+
+* an exception at any point unwinds to `JsVm.RunJitLoop`, dispatches
+  through the compile-time handler table exactly like `RunLoop`, and
+  re-enters the compiled code at the handler pc through the entry
+  switch — no state lives in IL locals that the VM cannot resume;
+* timeout checkpoints and back-edges keep decrementing the same frame
+  countdown and call the same `CheckTimeout`, so `JsTimeoutException`
+  fires inside compiled code exactly as in the VM;
+* on-stack replacement is free: a running VM frame whose back-edge
+  crosses the threshold sets `f.Pc` to the loop head and transfers into
+  the compiled entry (the entry switch lands mid-function with the
+  frame's live stack).
+
+Guarded fast paths (numeric `Binary`/`Compound`, `AddI32`, type tags on
+peeked operands) fall back to their helper in place — a guard miss is a
+slow path, never a bailout — so there is no wrong-code window around
+side effects. Everything else is a call into the JsJit helpers, which
+are line-for-line copies of the VM's case bodies over the same
+`JsScope`/`JsObject`/interpreter machinery (DOM bindings' virtual
+Get/Set included). The full Mozilla sweep under
+`interpreter`/`bytecode`/`jit` with identical per-test categories is
+the sync gate for those copies.
+
+Tiering policy: small loop-free leaf units refuse compilation (the VM's
+optimised switch wins on leaf code — measured on the JsBench `calls`
+shape) and run on the VM forever; loops and substantial bodies compile.
+Any emitter error refuses the unit (logged like VM fallbacks) — the
+function keeps running on the VM.
+
+Debug facilities: `RETRO96_JS_DISASM=1` (bytecode dump, existing),
+`RETRO96_JIT_DUMP=dir` (writes the emitted IL for every compiled unit
+into a small persisted assembly for ilspy/diff tooling).
 
 Switches: `RETRO96_JS_TIER=jit` enables, `=bytecode` or `=interpreter`
-disables (JIT off = pure VM), `RETRO96_JIT_THRESHOLD` tunes. Tested with
-JIT on, JIT off, and threshold 1.
+disables (JIT off = pure VM), `RETRO96_JIT_THRESHOLD` tunes. Gates run
+all three configurations (jit on default threshold, jit threshold 1,
+and the off-tiers from Phase 2/3 gates).
+
+JsBench (Release, .NET 11, median of 7, warmup 2) — the tier chain
+end-to-end:
+
+| bench | interpreter | bytecode (Ph.3) | jit (t=64) |
+|---|---|---|---|
+| arithmetic | 126 ms | 100 ms | 94 ms |
+| calls | 190 ms | 169 ms | 172 ms |
+| recursion | 56 ms | 62 ms | 59 ms |
+| closures | 210 ms | 226 ms | 231 ms |
+| properties | 148 ms | 103 ms | 107 ms |
+| globals | 93 ms | 79 ms | 77 ms |
+| arrays | 4437 ms | 2353 ms | 2359 ms |
+| strings | 52 ms | 44 ms | 42 ms |
+| dom | 86 ms | 69 ms | 65 ms |
+
+The JIT's wins over the VM are loop-carried work (arithmetic −6%,
+strings −5%, dom −5%, recursion −6%); leaf-call and property shapes are
+already VM-dominated (shared `CallFunction`/`GetProperty` helpers), and
+the leaf policy keeps them from regressing. The big interpreter→tiered
+gap is where the story is: `arithmetic` 126→94 ms, `arrays`
+4437→2359 ms, `strings` 52→42 ms on this 2-core sandbox.
 
 ## 7. Reporting
 

@@ -29,6 +29,10 @@ internal sealed class JsVm
     private static readonly ConditionalWeakTable<ProgramNode, ProgramCacheEntry> _programCodes = new();
     private static readonly ConditionalWeakTable<FunctionExpr, JsFunctionCode> _functionCodes = new();
 
+    private JsJitEntry? _jitTransfer;   // OSR: set by a loop back-edge that
+                                       // crossed the JIT threshold; RunLoop
+                                       // transfers the frame mid-loop
+
     private sealed class ProgramCacheEntry
     {
         public bool AllowTopLevelReturn;
@@ -71,7 +75,10 @@ internal sealed class JsVm
         try
         {
             _interp.CurrentScope = scope;
-            RunLoop(frame);
+            if (JsEngineOptions.JitEnabled && BumpHot(code) is { } jitEntry)
+                RunJitLoop(frame, jitEntry);
+            else
+                RunLoop(frame);
             result = frame.Result;
             return true;
         }
@@ -103,7 +110,10 @@ internal sealed class JsVm
         try
         {
             _interp.CurrentScope = funcScope;
-            RunLoop(frame);
+            if (JsEngineOptions.JitEnabled && BumpHot(code) is { } jitEntry)
+                RunJitLoop(frame, jitEntry);
+            else
+                RunLoop(frame);
             // Function boundary: TakeReturnValue semantics — a leaked
             // dynamic Return yields its value, other flow yields undefined
             // and is cleared.
@@ -200,7 +210,7 @@ internal sealed class JsVm
     // Frames
     // ─────────────────────────────────────────────────────────────────────
 
-    private sealed class Frame
+    internal sealed class Frame
     {
         public JsFunctionCode Code = null!;
         public JsScope Scope = null!;
@@ -217,7 +227,7 @@ internal sealed class JsVm
         public Exception? PendingException;
     }
 
-    private sealed class ForInState
+    internal sealed class ForInState
     {
         public JsObject Obj = null!;
         public string[] Keys = null!;
@@ -238,7 +248,7 @@ internal sealed class JsVm
         return f;
     }
 
-    private void UnwindFrame(Frame f)
+    internal void UnwindFrame(Frame f)
     {
         while (f.ScopePushCount > 0)
         {
@@ -251,6 +261,54 @@ internal sealed class JsVm
     // The loop
     // ─────────────────────────────────────────────────────────────────────
 
+    // ────────────────────────────────────────────────────────────────
+    // JIT tier (Phase 4): entry-point hot counting, compiled
+    // invocation and OSR transfer. See JsJit for the compiler and
+    // docs/js-vm-design.md §6.
+    // ────────────────────────────────────────────────────────────────
+
+    /// <summary>Count an entry (function call or program run); compile
+    /// once the code is hot. Returns the compiled entry, or null while
+    /// cold / after a refusal (never retried). The steady state (already
+    /// compiled or refused) is a couple of field reads — calls must not
+    /// pay for tiering bookkeeping once the decision has been made. The
+    /// count itself is a heuristic: a torn increment across engine
+    /// instances only shifts when compilation fires, never what it
+    /// computes, so no interlocked is spent on it.</summary>
+    private static JsJitEntry? BumpHot(JsFunctionCode code)
+    {
+        if (code.JitEntry is { } compiled) return compiled;
+        long n = ++code.HotCount;
+        return n >= JsEngineOptions.JitHotThreshold ? JsJit.GetOrCompile(code) : null;
+    }
+
+    /// <summary>Runs the frame on a compiled entry. Exceptions dispatch
+    /// through the same handler table the VM uses and re-enter the
+    /// compiled code at the handler pc (the entry switch); a JsTimeoutException
+    /// fires through the same countdown checkpoints. Mirrors RunLoop.</summary>
+    private void RunJitLoop(Frame f, JsJitEntry entry)
+    {
+        while (true)
+        {
+            try
+            {
+                entry(_interp, f);
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (!DispatchException(f, ex))
+                {
+                    if (ex is IndexOutOfRangeException or InvalidOperationException or InvalidProgramException)
+                        Console.Error.WriteLine($"JIT CRASH pc={f.Pc} sp={f.Sp} fn={f.Code.DebugName}: {ex.GetType().Name} {ex.Message}");
+                    UnwindFrame(f);
+                    throw;
+                }
+                // handler entered — re-enter the compiled code at the new pc
+            }
+        }
+    }
+
     private void RunLoop(Frame f)
     {
         while (true)
@@ -258,6 +316,14 @@ internal sealed class JsVm
             try
             {
                 ExecuteLoop(f);
+                var entry = _jitTransfer;
+                if (entry != null)
+                {
+                    // OSR: a loop back-edge crossed the threshold; the
+                    // frame continues in compiled code from the loop head
+                    _jitTransfer = null;
+                    RunJitLoop(f, entry);
+                }
                 return;
             }
             catch (Exception ex)
@@ -419,26 +485,6 @@ internal sealed class JsVm
                     else
                         interp.CurrentScope.DeclareInVariableEnv(site.Name);
                     break;
-                }
-
-                // ── numeric element fast path (base JsObject arrays) ──
-                // The exact-type check keeps subclass virtual Get/Set
-                // (DOM wrappers) authoritative.
-                static bool TryFastIndex(JsValue key, JsValue target, out uint index, out JsObject plain)
-                {
-                    index = 0;
-                    plain = null!;
-                    if (key.Type != JsType.Number || target.Type is not (JsType.Object or JsType.Function))
-                        return false;
-                    var o = target.GetObjectOrFunction();
-                    if (o is not JsObject pj || pj.Class != "Array")
-                        return false;
-                    double d = key.GetNumber();
-                    if (d < 0 || d >= uint.MaxValue || d != (uint)d)
-                        return false;
-                    index = (uint)d;
-                    plain = o;
-                    return true;
                 }
 
                 // ── properties ──
@@ -987,6 +1033,18 @@ internal sealed class JsVm
                         f.CheckCountdown = 32;
                         interp.CheckTimeout();
                     }
+                    if (JsEngineOptions.JitEnabled)
+                    {
+                        // hot loop: OSR — compile (or take the cached
+                        // entry) and transfer the live frame at the head
+                        var entry = f.Code.JitEntry ?? BumpHot(f.Code);
+                        if (entry != null)
+                        {
+                            _jitTransfer = entry;
+                            f.Pc = newPc;
+                            return;
+                        }
+                    }
                     if (_spTraceEnabled)
                         Console.Error.WriteLine($"backedge->{newPc} sp={f.Sp}");
                     break;
@@ -1040,11 +1098,11 @@ internal sealed class JsVm
                             $"'{JsInterpreter.DescribeJsValue(objVal)}' has no properties");
                     if (objVal.Type is not (JsType.Object or JsType.Function))
                         objVal = JsValue.FromObject(interp.BoxPrimitive(objVal));
-                    PushScope(f, new JsWithScope(interp.CurrentScope, objVal.GetObjectOrFunction()));
+                    PushScope(interp, f, new JsWithScope(interp.CurrentScope, objVal.GetObjectOrFunction()));
                     break;
                 }
                 case JsOp.WithExit:
-                    PopScope(f);
+                    PopScope(interp, f);
                     break;
                 case JsOp.ForInPrep:
                 {
@@ -1052,7 +1110,7 @@ internal sealed class JsVm
                     var site = (JsCompiler.ForInSite)consts[k]!;
                     var objVal = stack[--f.Sp];
                     f.Cells[site.CompletionCell] = JsValue.Undefined;
-                    f.ObjCells[f.RefSlotBase + site.EnumCell] = BuildForInState(objVal);
+                    f.ObjCells[f.RefSlotBase + site.EnumCell] = BuildForInState(interp, objVal);
                     break;
                 }
                 case JsOp.ForInNext:
@@ -1099,7 +1157,7 @@ internal sealed class JsVm
                     var bound = stack[--f.Sp];
                     var catchScope = interp.CurrentScope.NewChild();
                     catchScope.IsVariableEnvironment = false;   // §12.14 lexical catch binding
-                    PushScope(f, catchScope);
+                    PushScope(interp, f, catchScope);
                     catchScope.Define((string)consts[k]!, bound);
                     break;
                 }
@@ -1283,7 +1341,7 @@ internal sealed class JsVm
         return JsValue.FromObject(err);
     }
 
-    private void PushScope(Frame f, JsScope scope)
+    internal static void PushScope(JsInterpreter interp, Frame f, JsScope scope)
     {
         if (f.ScopePushes.Length == f.ScopePushCount)
         {
@@ -1292,13 +1350,13 @@ internal sealed class JsVm
             f.ScopePushes = grown;
         }
         f.ScopePushes[f.ScopePushCount++] = scope;
-        _interp.CurrentScope = scope;
+        interp.CurrentScope = scope;
     }
 
-    private void PopScope(Frame f)
+    internal static void PopScope(JsInterpreter interp, Frame f)
     {
         var scope = f.ScopePushes[--f.ScopePushCount];
-        _interp.CurrentScope = scope.Parent!;
+        interp.CurrentScope = scope.Parent!;
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -1334,7 +1392,7 @@ internal sealed class JsVm
 
     /// <summary>Delete on a member — §11.4.1 including the arguments
     /// mapping sever and the primitive-wrapper rules.</summary>
-    private static JsValue DeleteMember(JsValue target, string name)
+    internal static JsValue DeleteMember(JsValue target, string name)
     {
         if (target.Type is not (JsType.Object or JsType.Function))
         {
@@ -1352,13 +1410,34 @@ internal sealed class JsVm
         return JsValue.From(obj.Delete(name));
     }
 
-    private ForInState? BuildForInState(JsValue objVal)
+    /// <summary>Numeric element fast path (base JsObject arrays). The
+    /// exact-type check keeps subclass virtual Get/Set (DOM wrappers)
+    /// authoritative. Shared by the VM, the JIT helpers and the
+    /// compiler's superinstruction paths.</summary>
+    internal static bool TryFastIndex(JsValue key, JsValue target, out uint index, out JsObject plain)
+    {
+        index = 0;
+        plain = null!;
+        if (key.Type != JsType.Number || target.Type is not (JsType.Object or JsType.Function))
+            return false;
+        var o = target.GetObjectOrFunction();
+        if (o is not JsObject pj || pj.Class != "Array")
+            return false;
+        double d = key.GetNumber();
+        if (d < 0 || d >= uint.MaxValue || d != (uint)d)
+            return false;
+        index = (uint)d;
+        plain = o;
+        return true;
+    }
+
+    internal static ForInState? BuildForInState(JsInterpreter interp, JsValue objVal)
     {
         if (objVal.Type is JsType.Null or JsType.Undefined)
             return null;
 
         if (objVal.Type is not (JsType.Object or JsType.Function))
-            objVal = JsValue.FromObject(_interp.BoxPrimitive(objVal));
+            objVal = JsValue.FromObject(interp.BoxPrimitive(objVal));
 
         var obj = objVal.GetObjectOrFunction();
 

@@ -280,6 +280,19 @@ internal sealed class JsFunctionCode
     public bool InterpreterOnly;
     public string? FallbackReason;
 
+    // ── JIT tier (Phase 4) ─────────────────────────────────────────────
+    /// <summary>Hotness: function/program entries + loop back-edges. Once
+    /// this reaches JsEngineOptions.JitHotThreshold the JIT tier compiles
+    /// the unit (or refuses, once — never retried).</summary>
+    internal long HotCount;
+    /// <summary>Cached compiled entry (null until hot + compiled).</summary>
+    internal JsJitEntry? JitEntry;
+    /// <summary>Set when a compilation was attempted (success or refusal);
+    /// refusals never retry.</summary>
+    internal bool JitTried;
+    /// <summary>Refusal reason for the fallback log.</summary>
+    internal string? JitRefusal;
+
     public override string ToString() => DebugName;
 }
 
