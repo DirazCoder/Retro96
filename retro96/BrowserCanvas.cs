@@ -6303,6 +6303,109 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         Invalidate();
     }
 
+    // ── Dragging the scrollbars of overflow:auto/scroll boxes ────────────
+    private DomElement? _overflowDragElement;
+    private bool _overflowDragVertical;
+    private float _overflowDragGrab;
+
+    /// <summary>Track and thumb along one axis, matching
+    /// Renderer.PaintOverflowScrollbars.</summary>
+    private static (float Start, float Length, float Thumb, float Max) OverflowTrack(
+        LayoutBox box, OverflowScrollMetrics metrics, bool vertical)
+    {
+        var viewport = box.PaddingRect;
+        float length = vertical ? metrics.ViewportHeight : metrics.ViewportWidth;
+        float content = vertical
+            ? Math.Max(viewport.Height, metrics.ContentBottom - viewport.Top)
+            : Math.Max(viewport.Width, metrics.ContentRight - viewport.Left);
+        float thumb = Math.Max(8f, length * length / Math.Max(1f, content));
+        return (vertical ? viewport.Top : viewport.Left, length, thumb,
+            vertical ? metrics.MaxScrollY : metrics.MaxScrollX);
+    }
+
+    /// <summary>Page coordinates to the box's own, undoing outer box scrolls.</summary>
+    private static (float X, float Y) ToBoxSpace(LayoutBox box, float x, float y)
+    {
+        for (var node = box.Parent; node != null; node = node.Parent)
+        {
+            x += node.ScrollOffsetX;
+            y += node.ScrollOffsetY;
+        }
+        return (x, y);
+    }
+
+    private bool TryBeginOverflowScrollbarDrag(float x, float y)
+    {
+        const float size = 14f;
+        if (_rootBox == null) return false;
+        var target = HitTestElement(_rootBox, x, y);
+
+        foreach (var box in _rootBox.Descendants().Reverse())
+        {
+            if (box.Element is not { } element ||
+                element.TagName is "textarea" or "select" ||
+                element.Style?.Overflow is not (OverflowValue.Scroll or OverflowValue.Auto) ||
+                !ReferenceEquals(element.LayoutBox, box))
+                continue;
+
+            // Something else on top of the box keeps the click.
+            DomNode? node = target;
+            while (node != null && !ReferenceEquals(node, element)) node = node.Parent;
+            if (node == null) continue;
+
+            var metrics = box.GetOverflowScrollMetrics();
+            var viewport = box.PaddingRect;
+            var (px, py) = ToBoxSpace(box, x, y);
+            bool vertical = metrics.HasVerticalScrollbar &&
+                px >= viewport.Right - size && px <= viewport.Right &&
+                py >= viewport.Top && py <= viewport.Top + metrics.ViewportHeight;
+            bool horizontal = !vertical && metrics.HasHorizontalScrollbar &&
+                py >= viewport.Bottom - size && py <= viewport.Bottom &&
+                px >= viewport.Left && px <= viewport.Left + metrics.ViewportWidth;
+            if (!vertical && !horizontal) continue;
+
+            var track = OverflowTrack(box, metrics, vertical);
+            float offset = vertical ? box.ScrollOffsetY : box.ScrollOffsetX;
+            float thumbStart = track.Start + (track.Length - track.Thumb) *
+                (track.Max <= 0f ? 0f : offset / track.Max);
+            float position = vertical ? py : px;
+
+            _overflowDragElement = element;
+            _overflowDragVertical = vertical;
+            // A click on the bare track jumps the thumb under the pointer.
+            bool onThumb = position >= thumbStart && position <= thumbStart + track.Thumb;
+            _overflowDragGrab = onThumb ? position - thumbStart : track.Thumb / 2f;
+            Capture = true;
+            if (!onThumb) UpdateOverflowScrollbarDrag(x, y);
+            return true;
+        }
+        return false;
+    }
+
+    private void UpdateOverflowScrollbarDrag(float x, float y)
+    {
+        // Looked up each time: a reflow during the drag replaces the box.
+        if (_overflowDragElement?.LayoutBox is not { } box) return;
+        bool vertical = _overflowDragVertical;
+        var track = OverflowTrack(box, box.GetOverflowScrollMetrics(), vertical);
+        float travel = track.Length - track.Thumb;
+        if (travel <= 0f || track.Max <= 0f) return;
+
+        var (px, py) = ToBoxSpace(box, x, y);
+        float next = Math.Clamp(
+            ((vertical ? py : px) - track.Start - _overflowDragGrab) / travel * track.Max,
+            0f, track.Max);
+        if (Math.Abs(next - (vertical ? box.ScrollOffsetY : box.ScrollOffsetX)) < 0.01f) return;
+        if (vertical) box.ScrollOffsetY = next;
+        else box.ScrollOffsetX = next;
+
+        // Scrolling inside a box can't change the page's size.
+        bool extentDirty = _documentContentExtentDirty;
+        InvalidateDisplayLists();
+        _documentContentExtentDirty = extentDirty;
+        Invalidate();
+    }
+
     private bool TryScrollOverflowBox(
         LayoutBox root, float x, float y, int wheelDelta, bool horizontal)
     {
@@ -8064,6 +8167,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         int scrollPy = e.Y;
         if (e.Button == MouseButtons.Left && TryBeginTopLevelScrollbarInteraction(scrollPx, scrollPy))
             return;
+        if (TryBeginOverflowScrollbarDrag(e.X / EffectiveZoom + PaintScrollX,
+                                          e.Y / EffectiveZoom + PaintScrollY))
+            return;
 
         // A new pointer press starts a new selection context.  Clearing here
         // prevents a previous Ctrl+A/drag/double-click highlight from
@@ -8737,6 +8843,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
 
+        if (_overflowDragElement != null && Capture)
+        {
+            UpdateOverflowScrollbarDrag(e.X / EffectiveZoom + PaintScrollX,
+                                        e.Y / EffectiveZoom + PaintScrollY);
+            return;
+        }
+
         if (_topScrollbarDragAxis != null && Capture)
         {
             UpdateTopLevelScrollbarDrag(e.X, e.Y);
@@ -9259,6 +9372,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+
+        if (_overflowDragElement != null)
+        {
+            _overflowDragElement = null;
+            Capture = false;
+            return;
+        }
 
         if (_topScrollbarDragAxis != null)
         {
