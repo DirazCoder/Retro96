@@ -32,6 +32,8 @@ public class Renderer : IDisposable
     private HashSet<LayoutBox>? _deferredStackedBoxes;
     private LayoutBox? _paintingDeferredStackingEntry;
     private HashSet<LayoutBox>? _deferredOverflowTextBoxes;
+    private int _clippedPaintDepth;
+    private readonly Dictionary<LayoutBox, SKRect?> _cullBounds = new();
 
     private static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
     private static readonly List<string> MonospaceFamily = ["Courier New", "monospace"];
@@ -1340,8 +1342,17 @@ public class Renderer : IDisposable
 
         PaintBorderedInlines(g, box);
 
+        bool clipsChildren = overflow != OverflowValue.Visible;
+        // Boxes move between paints, so bounds only live as long as the outermost clip.
+        if (clipsChildren && _clippedPaintDepth++ == 0)
+            _cullBounds.Clear();
+
         foreach (var child in PaintOrder(box))
         {
+            if (_clippedPaintDepth > 0 && CullBounds(child) is { } bounds &&
+                g.Canvas.QuickReject(bounds))
+                continue;
+
             // FIX: one bad subtree used to abort every sibling after it
             // (the exception unwound straight to the root catch).  Skip the
             // failure, log it, keep painting the rest of the page.
@@ -1356,12 +1367,47 @@ public class Renderer : IDisposable
             }
         }
 
+        if (clipsChildren)
+            _clippedPaintDepth--;
+
         if (overflow != OverflowValue.Visible)
         {
             g.Restore(clipState);
             if (scrollMetrics.HasVerticalScrollbar || scrollMetrics.HasHorizontalScrollbar)
                 PaintOverflowScrollbars(g, box, scrollMetrics);
         }
+    }
+
+    /// <summary>Everything a subtree can paint, or null when it must never be
+    /// skipped (fixed boxes and marquees draw away from their layout position).</summary>
+    private SKRect? CullBounds(LayoutBox box)
+    {
+        if (_cullBounds.TryGetValue(box, out var cached))
+            return cached;
+
+        SKRect? result = null;
+        if (box.EffectiveStyle?.Position != PositionValue.Fixed && box.Element?.TagName != "marquee")
+        {
+            // Slack for glyph overhang and list markers, which stick out of their box.
+            float slack = 64f + Math.Max(0f, box.EffectiveStyle?.OutlineWidth ?? 0f);
+            var rect = box.BorderRect;
+            var bounds = new SKRect(
+                rect.Left - slack, rect.Top - slack, rect.Right + slack, rect.Bottom + slack);
+            result = bounds;
+            foreach (var child in box.Children)
+            {
+                if (CullBounds(child) is not { } childBounds)
+                {
+                    result = null;
+                    break;
+                }
+                bounds.Union(childBounds);
+                result = bounds;
+            }
+        }
+
+        _cullBounds[box] = result;
+        return result;
     }
 
     private static List<LayoutBox> OverlayLayers(LayoutBox root) =>
