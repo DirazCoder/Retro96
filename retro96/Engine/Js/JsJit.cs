@@ -4444,13 +4444,24 @@ internal static class JsJit
             _il.Emit(OpCodes.Ldc_I4, (int)JsType.Function); _il.Emit(OpCodes.Bne_Un, slow);
             _il.Emit(OpCodes.Ldloca, _v3); Call(MiGetFunction); Stloc(_fn);
 
-            // ic.Fn == callee && interp.CurrentScope == ic.Scope
+            // ic.Fn == callee. The scope-chain guard only applies when the
+            // cached this WAS derived from a specific scope (HasThis — a
+            // with-object owner or the function-object-as-this host rule);
+            // a global-this call derives `this` live per call, and the
+            // callee itself is identity-checked, so recursion through
+            // POOLED activation scopes (a fresh scope object per depth
+            // level) keeps hitting the fast path instead of missing on
+            // every other call.
             _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcFn);
             _il.Emit(OpCodes.Ldloc, _fn); _il.Emit(OpCodes.Ceq);
             _il.Emit(OpCodes.Brfalse, slow);
+            var noScopeCheck = _il.DefineLabel();
+            _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcHasThis);
+            _il.Emit(OpCodes.Brfalse_S, noScopeCheck);
             _il.Emit(OpCodes.Ldarg_0); Call(MiGetCurrentScope);
             _il.Emit(OpCodes.Ldloc, _callIc); _il.Emit(OpCodes.Ldfld, FiCallIcScope);
             _il.Emit(OpCodes.Ceq); _il.Emit(OpCodes.Brfalse, slow);
+            _il.MarkLabel(noScopeCheck);
 
             if (argc <= 3)
             {
