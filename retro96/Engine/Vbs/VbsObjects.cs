@@ -270,6 +270,225 @@ public sealed class VbsGetRefObject : IVbsDispatchObject, IVbsInvokeWithCells
 }
 
 /// <summary>
+/// Scripting.Dictionary — the one safe CreateObject target the browser host
+/// allows. IE-era pages used it as a keyed map: Add / Exists / Items /
+/// Keys / Remove / RemoveAll / Count, Item(key) default read+write, and
+/// Key(key) rename. CompareMode is accepted and applied to lookups
+/// (vbBinaryCompare/vbTextCompare).
+/// </summary>
+public sealed class VbsDictionaryObject : IVbsDispatchObject, IVbsIndexedPropertyAssign
+{
+    private readonly Dictionary<string, VbsVariant> _items;
+    private StringComparison _compare = StringComparison.Ordinal;
+
+    public VbsDictionaryObject()
+    {
+        _items = new Dictionary<string, VbsVariant>(StringComparer.Ordinal);
+    }
+
+    private void RebuildComparer()
+    {
+        var old = _items;
+        _items.Clear();
+        foreach (var (key, value) in old)
+            _items[ApplyCompare(key)] = value;
+    }
+
+    private string ApplyCompare(string key) => key;
+
+    public string VbsTypeName => "Dictionary";
+
+    public bool TryGetMember(string name, out VbsVariant value)
+    {
+        // d.Items / d.Keys / d.RemoveAll without parens: the era's own MSDN
+        // examples call the parameterless methods as member reads.
+        if (name.Equals("Items", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("Keys", StringComparison.OrdinalIgnoreCase))
+            return TryInvoke(name, Array.Empty<VbsVariant>(), out value);
+        switch (name.ToLowerInvariant())
+        {
+            case "count":
+                value = VbsVariant.FromLong(_items.Count);
+                return true;
+            case "comparemode":
+                value = VbsVariant.FromLong(
+                    _compare == StringComparison.OrdinalIgnoreCase ? 1 : 0);
+                return true;
+        }
+        value = default;
+        return false;
+    }
+
+    public bool TrySetMember(string name, VbsVariant value)
+    {
+        if (name.Equals("CompareMode", StringComparison.OrdinalIgnoreCase))
+        {
+            long mode = value.ToLongMath();
+            if (_items.Count > 0 && mode != (_compare == StringComparison.OrdinalIgnoreCase ? 1 : 0))
+                throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                    "Invalid procedure call or argument");
+            _compare = mode == 1
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            RebuildComparer();
+            return true;
+        }
+        return false;
+    }
+
+    private string ArgKey(VbsVariant[] args, int i = 0)
+    {
+        if (i >= args.Length)
+            throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                "Invalid procedure call or argument");
+        return args[i].Type == VbVarType.Null ? "" : args[i].ToStringVariant();
+    }
+
+    private bool TryFind(string key, out VbsVariant value)
+    {
+        if (_compare == StringComparison.OrdinalIgnoreCase)
+        {
+            foreach (var (k, v) in _items)
+            {
+                if (string.Equals(k, key, _compare))
+                {
+                    value = v;
+                    return true;
+                }
+            }
+        }
+        return _items.TryGetValue(key, out value);
+    }
+
+    public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+    {
+        result = VbsVariant.Empty;
+        switch (name.ToLowerInvariant())
+        {
+            case "add":
+            {
+                string key = ArgKey(args, 0);
+                if (args.Length < 2)
+                    throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                        "Invalid procedure call or argument");
+                if (TryFind(key, out _))
+                    throw new VbsRuntimeException(VbsErrorNumbers.KeyAlreadyExists,
+                        "This key is already associated with an element of this object");
+                _items[key] = args[1];
+                return true;
+            }
+            case "exists":
+            {
+                string key = ArgKey(args, 0);
+                result = VbsVariant.Of(TryFind(key, out _));
+                return true;
+            }
+            case "item":
+            {
+                if (args.Length == 0)
+                    throw new VbsRuntimeException(VbsErrorNumbers.InvalidProcedureCall,
+                        "Invalid procedure call or argument");
+                string key = ArgKey(args, 0);
+                if (!TryFind(key, out var current))
+                    _items[key] = current = VbsVariant.Empty;
+                result = current;
+                return true;
+            }
+            case "items":
+            {
+                var arr = VbsArray.Allocate(false, _items.Count);
+                int i = 0;
+                foreach (var v in _items.Values)
+                    arr.Set(new[] { i++ }, v);
+                result = VbsVariant.Of(arr);
+                return true;
+            }
+            case "keys":
+            {
+                var arr = VbsArray.Allocate(false, _items.Count);
+                int i = 0;
+                foreach (var k in _items.Keys)
+                    arr.Set(new[] { i++ }, VbsVariant.Of(k));
+                result = VbsVariant.Of(arr);
+                return true;
+            }
+            case "remove":
+            {
+                string key = ArgKey(args, 0);
+                if (!TryFind(key, out _))
+                    throw new VbsRuntimeException(VbsErrorNumbers.ElementNotFound,
+                        "Element not found");
+                foreach (var k in _items.Keys)
+                    if (string.Equals(k, key, _compare))
+                    {
+                        _items.Remove(k);
+                        break;
+                    }
+                return true;
+            }
+            case "removeall":
+                _items.Clear();
+                return true;
+            case "key":
+            {
+                string oldKey = ArgKey(args, 0);
+                if (args.Length < 2 || !TryFind(oldKey, out var existing))
+                    throw new VbsRuntimeException(VbsErrorNumbers.ElementNotFound,
+                        "Element not found");
+                string newKey = ArgKey(args, 1);
+                foreach (var k in _items.Keys)
+                    if (string.Equals(k, oldKey, _compare))
+                    {
+                        _items.Remove(k);
+                        _items[newKey] = existing;
+                        break;
+                    }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public bool TryGetDefault(out VbsVariant value)
+    { value = default; return false; }
+    public bool TrySetDefault(VbsVariant value) => false;
+
+    /// <summary>d(key) — default indexed read (same as d.Item(key)).</summary>
+    public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        => TryInvoke("Item", args, out result);
+
+    /// <summary>d(key) = v — the default Item put through the assignment
+    /// path. Creating a missing key with Empty first matches the real
+    /// object (assignment auto-adds the key).</summary>
+    public bool TryAssignIndexed(string name, VbsVariant[] indices, VbsVariant value, bool isSet)
+    {
+        // d.Key(oldKey) = newKey — the rename form used by era scripts.
+        if (name is not null && name.Equals("Key", StringComparison.OrdinalIgnoreCase) &&
+            indices.Length == 1)
+            return TryInvoke("Key", new[] { indices[0], value }, out _);
+        if (name is not null &&
+            !name.Equals("Item", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("", StringComparison.Ordinal))
+            return false;
+        if (indices.Length == 0)
+            return false;
+        string key = indices[0].Type == VbVarType.Null ? "" : indices[0].ToStringVariant();
+        if (_compare == StringComparison.OrdinalIgnoreCase)
+            foreach (var k in _items.Keys)
+                if (string.Equals(k, key, _compare))
+                {
+                    _items[k] = value;
+                    return true;
+                }
+        _items[key] = value;
+        return true;
+    }
+
+    public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+    { items = _items.Values; return true; }
+}
+
+/// <summary>
 /// The VBScript Debug object: Write appends without a newline, WriteLine
 /// flushes the pending buffer plus the text as one host output line (no
 /// debugger attach — hosts route WriteLine to the console/document).
@@ -328,6 +547,14 @@ public sealed class VbsDebugObject : IVbsDispatchObject
 public class WshStyleVbsHost : SandboxedVbsHost
 {
     public IVbsDispatchObject CreateWScriptObject() => new WshScriptObject(this);
+
+    /// <summary>WSH pages could create Scripting.Dictionary; like the
+    /// browser host, everything else stays denied.</summary>
+    public override IVbsDispatchObject? CreateObject(string progId) =>
+        progId is not null &&
+        progId.Equals("Scripting.Dictionary", StringComparison.OrdinalIgnoreCase)
+            ? new VbsDictionaryObject()
+            : null;
 
     private sealed class WshScriptObject : IVbsDispatchObject
     {

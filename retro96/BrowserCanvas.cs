@@ -1508,7 +1508,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             string.IsNullOrEmpty(title) ? "Retro96" : title);
     }
 
-    public IVbsDispatchObject? CreateObject(string progId) => null;
+    /// <summary>Safety contract: page VBScript may create exactly one object —
+    /// Scripting.Dictionary (pure in-memory; no COM, no file, no process).
+    /// Everything else is denied with error 429.</summary>
+    public IVbsDispatchObject? CreateObject(string progId) =>
+        progId is not null &&
+        progId.Equals("Scripting.Dictionary", StringComparison.OrdinalIgnoreCase)
+            ? new VbsDictionaryObject()
+            : null;
     public IVbsDispatchObject? GetObject(string path, string progId) => null;
 
     /// <summary>Runs a page VBScript block in the document's persistent session.</summary>

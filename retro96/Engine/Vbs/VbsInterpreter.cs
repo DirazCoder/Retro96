@@ -563,6 +563,11 @@ public sealed class VbsInterpreter
                         var obj = cell.Value.AsObject() ??
                             throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
                                 "Object variable not set");
+                        // d(key) = v on indexed objects (Scripting.Dictionary):
+                        // default Item put through the indexed-assign hook.
+                        if (obj is IVbsIndexedPropertyAssign indexed &&
+                            indexed.TryAssignIndexed("", argVals, value, isSet))
+                            return;
                         if (argVals.Length == 0 && obj.TrySetDefault(value)) return;
                     }
                 }
