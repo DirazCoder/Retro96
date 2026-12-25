@@ -1253,6 +1253,82 @@ public sealed class Vbs50Tests
     // ── RegExp ───────────────────────────────────────────────────────────────
 
     [Fact]
+    public void ByteVariantAndMiscBuiltinsHaveTeeth()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            // Byte variants operate on bytes, not characters.
+            "WScript.Echo AscB(\"A\"), AscW(ChrW(931)), ChrB(66), ChrW(931)\n" +
+            "WScript.Echo InStrB(\"abc\", \"b\"), LeftB(\"abcdef\", 3), LenB(\"abc\")\n" +
+            "WScript.Echo MidB(\"abcdef\", 2, 3), RightB(\"abcdef\", 2)\n" +
+            // Misc strings and dates with edge shapes.
+            "WScript.Echo StrReverse(\"abc\"), InStrRev(\"abcabc\", \"a\")\n" +
+            "WScript.Echo WeekdayName(3), MonthName(12)\n" +
+            // Timer ticks up; Eqv/Imp are bitwise on integers too.
+            "WScript.Echo Timer > 0\n" +
+            "WScript.Echo (5 Eqv 3), (5 Imp 0), (0 Imp 5), (5 Imp 5)",
+            host);
+        Run(session);
+        Assert.Equal(new[]
+        {
+            "65 931 B Σ",
+            "2 abc 3",
+            "bcd ef",
+            "cba 4",
+            "Tuesday December",
+            "True",
+            "-7 -6 -1 -1"
+        }, host.Lines);
+    }
+
+    [Fact]
+    public void ColorConstantsMatchRGBValues()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "WScript.Echo vbBlack, vbRed, vbGreen, vbYellow\n" +
+            "WScript.Echo vbBlue, vbMagenta, vbCyan, vbWhite\n" +
+            "WScript.Echo vbRed = RGB(255, 0, 0), vbWhite = RGB(255, 255, 255)",
+            host);
+        Run(session);
+        Assert.Equal(new[]
+        {
+            "0 255 65280 65535",
+            "16711680 16711935 16776960 16777215",
+            "True True"
+        }, host.Lines);
+    }
+
+    [Fact]
+    public void GetLocaleSetLocaleRoundTrip()
+    {
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "Dim prev\n" +
+            "WScript.Echo GetLocale() = 127\n" +           // starts invariant (LCID 127)
+            "prev = SetLocale(\"de-DE\")\n" +             // German: comma decimal
+            "WScript.Echo prev, GetLocale()\n" +          // 127 then 1031
+            "WScript.Echo FormatNumber(1234.5)\n" +         // 1.234,50 in de-DE
+            "SetLocale prev\n" +
+            "WScript.Echo FormatNumber(1234.5)\n" +         // back to invariant
+            "On Error Resume Next\n" +
+            "SetLocale(\"xx-ZZ\")\n" +                     // bogus name -> 5
+            "WScript.Echo Err.Number",
+            host);
+        Run(session);
+        string german = host.Lines[2];
+        Assert.Contains("1.234,50", german);      // de-DE grouping + comma decimal
+        Assert.Equal(new[]
+        {
+            "True",
+            "127 1031",
+            german,
+            "1,234.50",                            // invariant default restored
+            "5"
+        }, host.Lines);
+    }
+
+    [Fact]
     public void ScriptingDictionaryFullMemberSurface()
     {
         var host = new RecordingHost();

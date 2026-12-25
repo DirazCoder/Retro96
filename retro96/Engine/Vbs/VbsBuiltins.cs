@@ -64,6 +64,18 @@ public static class VbsBuiltins
     public static readonly Dictionary<string, VbsVariant> Constants =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Script locale for GetLocale/SetLocale and locale-aware
+    /// string conversion (FormatNumber etc.). Starts invariant; SetLocale
+    /// (LCID or name) swaps it. ThreadStatic: sessions must not share it.</summary>
+    [ThreadStatic]
+    private static System.Globalization.CultureInfo? _localeField;
+    private static System.Globalization.CultureInfo _locale =>
+        _localeField ??= System.Globalization.CultureInfo.InvariantCulture;
+
+    /// <summary>Current script locale — used by the Variant string
+    /// conversion paths (FormatNumber, month/day names).</summary>
+    public static System.Globalization.CultureInfo Locale => _locale;
+
     public static readonly Dictionary<string, VbsBuiltinFunction> Table =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -185,6 +197,12 @@ public static class VbsBuiltins
         // TriState
         C("vbUseDefault", -2); C("vbTrue", -1); C("vbFalse", 0);
 
+        // Colour constants (RGB of the eight basic colours + black/white)
+        CL("vbBlack", 0x000000); CL("vbRed", 0xFF); CL("vbGreen", 0xFF00);
+        CL("vbYellow", 0xFFFF); CL("vbBlue", 0xFF0000);
+        CL("vbMagenta", 0xFF00FF); CL("vbCyan", 0xFFFF00);
+        CL("vbWhite", 0xFFFFFF);
+
         // Base for user-defined Err.Raise numbers (&H80040000)
         Constants["vbObjectError"] = VbsVariant.Of(unchecked((int)0x80040000));
     }
@@ -213,6 +231,125 @@ public static class VbsBuiltins
             string s = S(v);
             if (s.Length == 0) throw Err5();
             return VbsVariant.Of((short)s[0]);
+        };
+
+        // ── Byte variants (1.0): operate on BYTE counts, not characters.
+        // VBScript strings were ANSI-era byte sequences here; the engine
+        // stores them as UTF-16, so B-variants measure UTF-8 bytes — the
+        // closest faithful behaviour for era pages (ASCII inputs agree).
+        static int Utf8Len(string s) => System.Text.Encoding.UTF8.GetByteCount(s);
+
+        Table["AscB"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            string s = S(v);
+            if (s.Length == 0) throw Err5();
+            return VbsVariant.Of((short)System.Text.Encoding.UTF8.GetBytes(s)[0]);
+        };
+
+        Table["AscW"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            string s = S(v);
+            if (s.Length == 0) throw Err5();
+            // AscW is a full UNICODE code point (introduced 1.0 on W2K-era
+            // hosts; a superset of Asc's ANSI behaviour and always defined).
+            return VbsVariant.Of((short)(int)s[0]);
+        };
+
+        Table["ChrB"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            short code = (short)v.ToLongMath();
+            if (code < 0 || code > 255) throw Err5();
+            return VbsVariant.Of(System.Text.Encoding.Latin1.GetString(new[] { (byte)code }));
+        };
+
+        Table["ChrW"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            int code = (int)v.ToLongMath();
+            if (code < 0 || code > 65535) throw Err5();
+            return VbsVariant.Of(((char)code).ToString());
+        };
+
+        Table["LenB"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            return VbsVariant.FromLong(Utf8Len(S(v)));
+        };
+
+        Table["InStrB"] = (ctx, a) =>
+        {
+            // InStrB(start, s1, s2): byte offsets, 0 when absent.
+            if (a.Length < 2) throw Err5();
+            if (a.AnyNull()) return VbsVariant.Null;
+            int start = 1;
+            int argi = 0;
+            if (a.Length >= 3 && a[0].IsIntegralSubtype)
+            {
+                start = (int)a[0].ToLongMath();
+                argi = 1;
+                if (start < 1) throw Err5();
+            }
+            byte[] bytes1 = System.Text.Encoding.UTF8.GetBytes(S(a[argi]));
+            byte[] bytes2 = System.Text.Encoding.UTF8.GetBytes(S(a[argi + 1]));
+            if (start > bytes1.Length + 1) return VbsVariant.Of(0);
+            // Byte-subsequence search (0-based byte result, like InStrB's
+            // documented 1-based... actually InStrB returns the byte offset
+            // 1-based like InStr; empty needle -> start).
+            if (bytes2.Length == 0) return VbsVariant.FromLong(start);
+            for (int i = Math.Max(0, start - 1); i + bytes2.Length <= bytes1.Length; i++)
+            {
+                bool match = true;
+                for (int j = 0; j < bytes2.Length; j++)
+                    if (bytes1[i + j] != bytes2[j]) { match = false; break; }
+                if (match) return VbsVariant.FromLong(i + 1);
+            }
+            return VbsVariant.Of(0);
+        };
+
+        Table["LeftB"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            string s = S(v);
+            int n = (int)a[1].ToLongMath();
+            if (n < 0) throw Err5();
+            var bytes = System.Text.Encoding.UTF8.GetBytes(s);
+            return VbsVariant.Of(System.Text.Encoding.UTF8.GetString(bytes, 0, Math.Min(n, bytes.Length)));
+        };
+
+        Table["RightB"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            string s = S(v);
+            int n = (int)a[1].ToLongMath();
+            if (n < 0) throw Err5();
+            var bytes = System.Text.Encoding.UTF8.GetBytes(s);
+            int skip = Math.Max(0, bytes.Length - n);
+            return VbsVariant.Of(System.Text.Encoding.UTF8.GetString(bytes, skip, bytes.Length - skip));
+        };
+
+        Table["MidB"] = (ctx, a) =>
+        {
+            var v = Need1(a);
+            if (v.Type == VbVarType.Null) return VbsVariant.Null;
+            string s = S(v);
+            int start = (int)a[1].ToLongMath();
+            if (start < 1) throw Err5();
+            int length = a.Length >= 3 ? (int)a[2].ToLongMath() : int.MaxValue;
+            if (length < 0) throw Err5();
+            var bytes = System.Text.Encoding.UTF8.GetBytes(s);
+            int skip = Math.Min(start - 1, bytes.Length);
+            int take = Math.Min(length, bytes.Length - skip);
+            return VbsVariant.Of(System.Text.Encoding.UTF8.GetString(bytes, skip, take));
         };
 
         Table["Chr"] = (ctx, a) =>
@@ -907,7 +1044,7 @@ public static class VbsBuiltins
                                         bool leading, bool parens, bool group)
     {
         string pattern = group ? "N" + decimals : "F" + decimals;
-        string s = x.ToString(pattern, CultureInfo.CurrentCulture);
+        string s = x.ToString(pattern, _locale);
         if (parens && x < 0)
             s = "(" + s.TrimStart('-') + ")";
         if (!leading && Math.Abs(x) < 1 && x != 0)
@@ -1131,6 +1268,53 @@ public static class VbsBuiltins
         };
 
         // GetRef(procname) → callable reference.
+        // GetLocale() — the current LCID (an engine-side locale id, since a
+        // real LCID table isn't shipped; era scripts compared against
+        // GetLocale()'s own return value or passed it to SetLocale).
+        Table["GetLocale"] = (ctx, a) =>
+            VbsVariant.FromLong(_locale.LCID);
+
+        // SetLocale(lcid | "locale-name") — applies to CStr/FormatNumber
+        // string conversions; returns the PREVIOUS locale id, as documented.
+        Table["SetLocale"] = (ctx, a) =>
+        {
+            if (a.Length == 0) throw Err5();
+            int previous = _locale.LCID;
+            if (a[0].Type == VbVarType.String)
+            {
+                try
+                {
+                    var wanted = System.Globalization.CultureInfo.GetCultureInfo(
+                        a[0].ToStringVariant());
+                    // ICU synthesizes cultures for bare language-REGION pairs
+                    // ("xx-ZZ") flagged UserCustomCulture with LCID 4096;
+                    // era VBScript only knew real Windows locales.
+                    if (wanted.LCID is >= 0x1000 and <= 0x2FFF)
+                        throw Err5();
+                    _localeField = wanted;
+                }
+                catch (System.Globalization.CultureNotFoundException)
+                {
+                    throw Err5();
+                }
+            }
+            else
+            {
+                int lcid = (int)a[0].ToLongMath();
+                try
+                {
+                    _localeField = lcid == 2048 || lcid == 1024
+                        ? System.Globalization.CultureInfo.InvariantCulture
+                        : new System.Globalization.CultureInfo(lcid);
+                }
+                catch (System.Globalization.CultureNotFoundException)
+                {
+                    throw Err5();
+                }
+            }
+            return VbsVariant.FromLong(previous);
+        };
+
         Table["GetRef"] = (ctx, a) =>
             VbsVariant.Of(Runtime(ctx).CreateGetRef(S(Need1(a))));
 
