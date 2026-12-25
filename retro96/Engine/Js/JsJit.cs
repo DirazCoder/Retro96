@@ -1146,6 +1146,41 @@ internal static class JsJit
     /// double/int slot — the object lives in the region's pinObj local and
     /// materializes (FromObject) only where a frame-stack slot is needed.</summary>
     internal const int KPinBase = 4;
+    /// <summary>Kinds ≥ KMathBase encode "the Math-builtin callee loaded
+    /// from a pinned receiver's dictionary, property #i" (see
+    /// MathPropId). The function value rides the frame stack (eagerly
+    /// written by the loading GetProp); the abstract kind tracks WHICH
+    /// builtin it must be so a [pin, KMathFn, KNum] CallMethod can emit a
+    /// direct System.Math CLR call. Anything else consuming the slot treats
+    /// it as tagged.</summary>
+    internal const int KMathBase = 32;
+
+    /// <summary>The Math builtins the JIT inlines as direct System.Math CLR
+    /// calls. The engine's own implementations are exactly
+    /// Math.X(ToNumber(arg)) on a Number argument (verified per-property in
+    /// JsRuntime.RegisterMath), so the inline is semantically identical;
+    /// every other shape (non-Number arg, replaced callee, other receiver)
+    /// runs the normal call path. Indices are the NativeTag values stored on
+    /// the builtin JsFunctions.</summary>
+    internal static int MathPropId(string name) => name switch
+    {
+        "sin" => 0,
+        "cos" => 1,
+        "sqrt" => 2,
+        "abs" => 3,
+        "floor" => 4,
+        _ => -1,
+    };
+
+    /// <summary>True when the callee value IS the engine's tagged Math
+    /// builtin for propId (identity against the NativeTag stamped at
+    /// RegisterMath — a replaced or user function never matches, so the
+    /// inline can only ever replace the genuine builtin).</summary>
+    internal static bool IsMathBuiltin(in JsValue callee, int propId)
+    {
+        if (callee.Type != JsType.Function) return false;
+        return callee.GetFunction().NativeTag is int tag && tag == propId;
+    }
 
     /// <summary>One loop-invariant OBJECT receiver pinned for a region's
     /// lifetime: the guard verifies the name resolves to an exact plain
@@ -1528,7 +1563,17 @@ internal static class JsJit
                         case JsOp.Jmp:
                         {
                             int t = I32At(buf, opnd);
-                            if (t == head) return RunResult.Fail;           // continue-style re-entry
+                            if (t == head)
+                            {
+                                // continue-style re-entry: a `continue` in a
+                                // while loop jumps to the test at the head.
+                                // Legal at statement depth (sp == 0 — the
+                                // recorded head state), re-merged like a
+                                // back-edge. The while head's own Checkpoint
+                                // still guards the timeout budget.
+                                if (sp != 0) return RunResult.Fail;
+                                goto doneOp;
+                            }
                             if (t < p) return RunResult.Fail;                // backward jump
                             if (t > backedge) goto doneOp;                    // break-style exit
                             work.Push((t, sp, kinds));
@@ -1554,7 +1599,15 @@ internal static class JsJit
                             if (r >= KPinBase)
                             {
                                 useNamed.Add(r - KPinBase);
-                                Push(KNum);        // pinned read: Number → unboxed, else deopt
+                                // A Math-builtin property name on a pinned
+                                // receiver pushes the callee kind instead of
+                                // the numeric-read kind — the CallMethod below
+                                // turns [pin, KMathFn, KNum] into a direct
+                                // System.Math call. The runtime identity
+                                // check lives in the emitter (miss/replacement
+                                // deopts to the template).
+                                int mprop = MathPropId((string)code.Constants[U16At(buf, opnd)]!);
+                                Push(mprop >= 0 ? KMathBase + mprop : KNum);
                             }
                             else Push(KTagged);
                             break;
@@ -1649,6 +1702,41 @@ internal static class JsJit
                             }
                             break;
                         }
+                        case JsOp.ExitsLoop:
+                        {
+                            // Loop tail in a dynamic-flow function (guards
+                            // not elided). Inside a region the flow state is
+                            // provably None — no FlowBreak/FlowContinue/
+                            // FlowReturn op can appear in the safe set, and
+                            // the guard refuses entry with pending flow — so
+                            // the op is a no-op here; the emitter still emits
+                            // the live check (defence in depth) with its
+                            // exit branch beyond the region.
+                            int t = I32At(buf, opnd + 2);
+                            if (t < head) return RunResult.Fail;
+                            break;
+                        }
+                        case JsOp.ConsumeBreak:
+                            // Labeled-break landing tail: reads/consumes the
+                            // flow state, never taken in-region (see above).
+                            break;
+                        case JsOp.CallMethod:
+                        {
+                            // The only member call a region can inline:
+                            // <pinned>.<mathBuiltin>(unboxedArg). Everything
+                            // else (wider argc, other callees, tagged args)
+                            // deopts to the template's full CallMethod.
+                            int argc = U16At(buf, opnd);
+                            if (argc == 1 && At(2) >= KPinBase &&
+                                At(1) >= KMathBase && At(0) == KNum)
+                            {
+                                Pop(3); Push(KNum);
+                                break;
+                            }
+                            deopt.Add(p);
+                            Pop(argc + 2); Push(KTagged);
+                            break;
+                        }
                         case JsOp.LoopBackedge:
                         {
                             int t = I32At(buf, opnd);
@@ -1697,17 +1785,22 @@ internal static class JsJit
             if (run.IsFail) return null;
         }
 
-        // every region pc must be reachable with a recorded state
+        // Only REACHABLE pcs join the plan. The compiler emits dead-code
+        // tails after a static break/continue jump (the stack-accounting
+        // LdUndef fallbacks in EmitBreak/EmitContinue) — those pcs have no
+        // recorded entry state, and nothing inside the region can branch
+        // to them (no in-edges is what "dead" means), so they are simply
+        // omitted from the spec emission instead of refusing the region.
+        // This was the gap that kept every while-with-break/continue loop
+        // on the template path.
         var pcs = new List<int>();
         pc = head;
         while (pc <= backedge)
         {
-            pcs.Add(pc);
+            if (run.Entry!.ContainsKey(pc))
+                pcs.Add(pc);
             pc += 1 + JsBytecode.OperandSize((JsOp)buf[pc]);
         }
-        foreach (var p2 in pcs)
-            if (!run.Entry!.TryGetValue(p2, out _))
-                return null;
 
         // pin role assembly: stack-based uses from the final run, site-based
         // element roles from the fused superinstructions
@@ -2056,6 +2149,10 @@ internal static class JsJit
         private readonly Dictionary<int, RegionSpec> _regionByHead = new();
         private LocalBuilder[] _specD = Array.Empty<LocalBuilder>();
         private LocalBuilder[] _specB = Array.Empty<LocalBuilder>();
+        /// <summary>CallMethod pc → Math propId for template-level
+        /// System.Math inlining (discovered by the marker scan in
+        /// Compile).</summary>
+        private Dictionary<int, int> _mathInlineByPc = new();
 
         internal Emitter(JsFunctionCode code, ILGenerator il)
         {
@@ -2169,6 +2266,53 @@ internal static class JsJit
                     _specB[i] ??= _il.DeclareLocal(typeof(int));
                 }
             }
+
+            // ── Math-builtin call-site discovery (template path): the member
+            // call callee setup is always [receiver][Dup][GetProp prop]
+            // (bare-identifier receiver) or [.. GetPropDynKeep] (computed),
+            // and the arg expression between it and its CallMethod is a
+            // balanced sub-language (nested member calls close their own
+            // markers first). A marker stack over the linear op stream
+            // therefore nests exactly like parentheses; an inline site is
+            // a CallMethod argc==1 closing a MATH marker — a bare-identifier
+            // receiver whose GetProp loaded sin/cos/sqrt/abs/floor. The
+            // runtime guard re-verifies callee identity (the engine's own
+            // tagged builtin) and a Number argument on every execution, so
+            // replaced callees and coercion shapes run the normal path.
+            var mathInlineByPc = new Dictionary<int, int>();
+            {
+                var pending = new List<int>();   // -1 = non-math marker, ≥0 = Math propId
+                int scan3 = 0;
+                while (scan3 < _buf.Length)
+                {
+                    var o = (JsOp)_buf[scan3];
+                    int opnd3 = scan3 + 1;
+                    if (o == JsOp.Dup && opnd3 < _buf.Length && (JsOp)_buf[opnd3] == JsOp.GetProp)
+                    {
+                        bool bareReceiver = scan3 >= 3 && (JsOp)_buf[scan3 - 3] == JsOp.LdName;
+                        int propId = bareReceiver
+                            ? MathPropId((string)_code.Constants[U16(opnd3 + 1)]!)
+                            : -1;
+                        pending.Add(propId);
+                    }
+                    else if (o == JsOp.GetPropDynKeep)
+                    {
+                        pending.Add(-1);   // computed member call: all[k](…)
+                    }
+                    else if (o == JsOp.CallMethod)
+                    {
+                        if (pending.Count > 0)
+                        {
+                            int marker = pending[^1];
+                            pending.RemoveAt(pending.Count - 1);
+                            if (marker >= 0 && U16(opnd3) == 1)
+                                mathInlineByPc[scan3] = marker;
+                        }
+                    }
+                    scan3 += 1 + JsBytecode.OperandSize(o);
+                }
+            }
+            _mathInlineByPc = mathInlineByPc;
 
             // inline-cache budget: property ICs exist for every template
             // GetProp/SetProp plus one per specialized emission of the same
@@ -2525,6 +2669,11 @@ internal static class JsJit
                 case JsOp.CallMethod:
                 {
                     StorePc(opPc);
+                    if (_mathInlineByPc.TryGetValue(opPc, out int mprop))
+                    {
+                        EmitMathCallInline(mprop);
+                        break;
+                    }
                     SpOut();
                     _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
                     _il.Emit(OpCodes.Ldc_I4, U16(pc)); Call(MiCallMethodOp);
@@ -2967,6 +3116,12 @@ internal static class JsJit
                 _il.Emit(OpCodes.Ldloc, _sp);
                 _il.Emit(OpCodes.Brtrue, spBad);
 
+                // pending flow (a break/continue/return unwinding toward the
+                // region) must run the template — no op inside a specialized
+                // region can observe or consume it.
+                _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldfld, FiFlow);
+                _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Bne_Un, spBad);
+
                 // sticky deopt: a frame that already deoptimized out of
                 // this region (or whose probe already failed once) goes
                 // straight to the template — no re-probe, no per-iteration
@@ -3123,6 +3278,8 @@ internal static class JsJit
                 // slot stale, and the template then computed NaN for the
                 // first iteration (verified: interpreter "00x3x…" vs jit
                 // "NaN3x…" on a 5-iteration differential probe).
+                if (kind >= KMathBase)
+                    return;   // Math callee: already tagged on the frame slot
                 _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldc_I4, depth);
                 if (kind == KNum) { _il.Emit(OpCodes.Ldloc, _specD[depth]); Call(MiFromDouble); }
                 else if (kind == KBool) { _il.Emit(OpCodes.Ldloc, _specB[depth]); Call(MiFromBool); }
@@ -3543,6 +3700,39 @@ internal static class JsJit
                             // result (pop 1 push 1 → net zero).
                             int pi = kinds[sp - 1] - KPinBase;
                             int nameK = U16(opnd);
+                            int mprop = MathPropId((string)_code.Constants[nameK]!);
+                            if (mprop >= 0)
+                            {
+                                // Math-builtin callee load: read the property
+                                // LIVE from the hoisted dictionary every
+                                // iteration and verify it is still the engine's
+                                // genuine builtin (identity via NativeTag). A
+                                // replaced Math.sin or a plain object's own
+                                // `sin` data property deopts to the template's
+                                // GetProp, which loads whatever is installed.
+                                // The function value is written to the frame
+                                // slot eagerly so any later deopt (e.g. the
+                                // CallMethod with a tagged arg) materializes
+                                // the real callee for the template call.
+                                StorePc(opPc);
+                                var mMiss = _il.DefineLabel();
+                                var mDone = _il.DefineLabel();
+                                _il.Emit(OpCodes.Ldloc, pinDict[pi]);
+                                ConstStringToStack(nameK);
+                                _il.Emit(OpCodes.Ldloca_S, _v1); Call(MiDictTryGetValue);
+                                _il.Emit(OpCodes.Brfalse, mMiss);
+                                Ldloca(_v1); _il.Emit(OpCodes.Ldc_I4, mprop);
+                                Call(MiIsMathBuiltin);
+                                _il.Emit(OpCodes.Brfalse, mMiss);
+                                _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldc_I4, sp - 1);
+                                _il.Emit(OpCodes.Ldloc, _v1); StelemValue();
+                                _il.Emit(OpCodes.Br_S, mDone);
+                                _il.MarkLabel(mMiss);
+                                DeoptTo(opPc);
+                                _il.MarkLabel(mDone);
+                                kinds[^1] = KMathBase + mprop;
+                                break;
+                            }
                             StorePc(opPc);
                             var miss = _il.DefineLabel();
                             var deoptL = _il.DefineLabel();
@@ -4027,6 +4217,81 @@ internal static class JsJit
                         if (t > plan.Backedge) ExitTo(t);
                         else ReconcileTo(t);
                         _il.MarkLabel(cont);
+                        break;
+                    }
+
+                    case JsOp.ExitsLoop:
+                    {
+                        // loop tail of a dynamic-flow function: live check +
+                        // exit branch (never taken in-region — the guard
+                        // refused entry with pending flow and nothing inside
+                        // a region can set it — but emitted live for safety).
+                        int t = I32(opnd + 2);
+                        StorePc(opPc);
+                        var taken = _il.DefineLabel();
+                        var cont = _il.DefineLabel();
+                        _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+                        _il.Emit(OpCodes.Ldc_I4, U16(opnd)); Call(MiExitsLoopOp);
+                        _il.Emit(OpCodes.Brtrue, taken);
+                        _il.Emit(OpCodes.Br, cont);
+                        _il.MarkLabel(taken);
+                        if (t > plan.Backedge) ExitTo(t);
+                        else ReconcileTo(t);
+                        _il.MarkLabel(cont);
+                        break;
+                    }
+
+                    case JsOp.ConsumeBreak:
+                        // labeled-break landing tail: reads (and possibly
+                        // consumes) the flow state — a no-op in-region, but
+                        // kept live exactly like the template's op.
+                        StorePc(opPc);
+                        _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+                        _il.Emit(OpCodes.Ldc_I4, U16(opnd)); Call(MiConsumeBreakOp);
+                        break;
+
+                    case JsOp.CallMethod:
+                    {
+                        // [pin, Math-builtin callee, unboxed arg] → direct
+                        // System.Math CLR call, zero boxing. The callee is
+                        // re-verified against the engine's builtin identity
+                        // every iteration (it was loaded live from the pinned
+                        // dictionary by this iteration's GetProp), so a
+                        // mid-loop replacement takes the deopt path and the
+                        // template calls whatever is installed.
+                        int argc = U16(opnd);
+                        if (argc == 1 && kinds[sp - 3] >= KPinBase &&
+                            kinds[sp - 2] >= KMathBase && kinds[sp - 1] == KNum)
+                        {
+                            int mprop = kinds[sp - 2] - KMathBase;
+                            StorePc(opPc);
+                            var deoptL = _il.DefineLabel();
+                            var doneL = _il.DefineLabel();
+                            PeekTo(_v1, 2);                       // the callee slot
+                            Ldloca(_v1); _il.Emit(OpCodes.Ldc_I4, mprop);
+                            Call(MiIsMathBuiltin);
+                            _il.Emit(OpCodes.Brfalse, deoptL);
+                            _il.Emit(OpCodes.Ldloc, _specD[sp - 1]);  // the arg
+                            switch (mprop)
+                            {
+                                case 0: Call(MiMathSin); break;
+                                case 1: Call(MiMathCos); break;
+                                case 2: Call(MiMathSqrt); break;
+                                case 3: Call(MiMathAbs); break;
+                                default: Call(MiMathFloor); break;
+                            }
+                            _il.Emit(OpCodes.Stloc, _specD[sp - 3]);  // result at the receiver slot
+                            _il.Emit(OpCodes.Br_S, doneL);
+                            _il.MarkLabel(deoptL);
+                            DeoptTo(opPc);
+                            _il.MarkLabel(doneL);
+                            // pop 3 push 1: recv+callee slots vanish, the arg
+                            // slot becomes the (still unboxed) result slot
+                            SpAdd(-2); sp -= 2; kinds = kinds[..^2];
+                            kinds[^1] = KNum;
+                            break;
+                        }
+                        DeoptTo(opPc);
                         break;
                     }
 
@@ -4544,6 +4809,50 @@ internal static class JsJit
             _il.MarkLabel(done);
         }
 
+        /// <summary>Guarded direct System.Math call for a discovered
+        /// Math.sin/cos/sqrt/abs/floor member-call site (argc == 1, the
+        /// callee loaded by this execution's GetProp). Guards: the callee
+        /// IS the engine's tagged builtin (identity — a replaced Math.sin or
+        /// a same-named user function runs the normal CallMethod) and the
+        /// argument is a Number (the builtin's Arg() ToNumber coercion is
+        /// the identity only then). Net stack effect identical to
+        /// CallMethod: pops argc+2 = 3, pushes 1.</summary>
+        private void EmitMathCallInline(int mprop)
+        {
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            // callee → _v1 (stack[sp-2]); identity against the builtin
+            PeekTo(_v1, 2);
+            Ldloca(_v1); _il.Emit(OpCodes.Ldc_I4, mprop); Call(MiIsMathBuiltin);
+            _il.Emit(OpCodes.Brfalse, slow);
+
+            // argument must be a Number (no coercion inline)
+            PeekTo(_v1, 1);
+            Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT);
+            _il.Emit(OpCodes.Bne_Un, slow);
+            Ldloca(_v1); Call(MiGetNumber);
+            switch (mprop)
+            {
+                case 0: Call(MiMathSin); break;
+                case 1: Call(MiMathCos); break;
+                case 2: Call(MiMathSqrt); break;
+                case 3: Call(MiMathAbs); break;
+                default: Call(MiMathFloor); break;
+            }
+            Call(MiFromDouble); Stloc(_v1);
+            SpAdd(-3);
+            PushLocal(_v1);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            SpOut();
+            _il.Emit(OpCodes.Ldarg_0); _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldc_I4, 1); Call(MiCallMethodOp);
+            SpIn();
+            _il.MarkLabel(done);
+        }
+
         private void PushLocal(LocalBuilder v)
         {
             _il.Emit(OpCodes.Ldloc, _stack); _il.Emit(OpCodes.Ldloc, _sp);
@@ -4894,6 +5203,14 @@ internal static class JsJit
         private static readonly MethodInfo MiPropICMissGet = typeof(JsJit).GetMethod(nameof(PropICMissGet), NPS)!;
         private static readonly MethodInfo MiPropICMissSet = typeof(JsJit).GetMethod(nameof(PropICMissSet), NPS)!;
         private static readonly MethodInfo MiCallICMiss = typeof(JsJit).GetMethod(nameof(CallICMiss), NPS)!;
+        private static readonly MethodInfo MiIsMathBuiltin = typeof(JsJit).GetMethod(nameof(IsMathBuiltin),
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static,
+            binder: null, new[] { typeof(JsValue).MakeByRefType(), typeof(int) }, modifiers: null)!;
+        private static readonly MethodInfo MiMathSin = typeof(Math).GetMethod(nameof(Math.Sin), new[] { typeof(double) })!;
+        private static readonly MethodInfo MiMathCos = typeof(Math).GetMethod(nameof(Math.Cos), new[] { typeof(double) })!;
+        private static readonly MethodInfo MiMathSqrt = typeof(Math).GetMethod(nameof(Math.Sqrt), new[] { typeof(double) })!;
+        private static readonly MethodInfo MiMathAbs = typeof(Math).GetMethod(nameof(Math.Abs), new[] { typeof(double) })!;
+        private static readonly MethodInfo MiMathFloor = typeof(Math).GetMethod(nameof(Math.Floor), new[] { typeof(double) })!;
         private static readonly FieldInfo FiPropIcPool = typeof(JsJit).GetField(nameof(PropIcPool), NPS)!;
         private static readonly FieldInfo FiCallIcPool = typeof(JsJit).GetField(nameof(CallIcPool), NPS)!;
         private static readonly FieldInfo FiPlainObjectType = typeof(JsJit).GetField(nameof(PlainObjectType), NPS)!;

@@ -881,6 +881,13 @@ public class JsFunction : JsObject
     internal JsInterpreter.FastScopeTemplate? _fastScopeTemplate;
     internal bool _fastScopeTried;
 
+    /// <summary>Stable identity tag for native builtins the JIT recognises
+    /// (the Math.sin/cos/sqrt/abs/floor family — values match JsJit.
+    /// MathPropId). A user function or a replaced builtin never carries a
+    /// matching tag, so an inline can only ever replace the genuine
+    /// builtin. Null for everything else.</summary>
+    internal object? NativeTag;
+
     /// <summary>Eligibility check + template, computed once per function:
     /// null keeps the generic CallScriptFunction path. Eligible = a
     /// compiled body that never aliases its activation scope (no closures

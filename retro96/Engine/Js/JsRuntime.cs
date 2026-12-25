@@ -1938,11 +1938,11 @@ public static class JsRuntime
             }
             return JsValue.From(Math.Pow(x, y));
         }));
-        math.Set("sqrt",  Fn(scope, "sqrt", 1,  (s, a) => JsValue.From(Math.Sqrt(Arg(a, 0)))));
+        math.Set("sqrt",  TaggedMath(scope, "sqrt", 1, 2, (s, a) => JsValue.From(Math.Sqrt(Arg(a, 0)))));
         math.Set("log",   Fn(scope, "log", 1,   (s, a) => JsValue.From(Math.Log(Arg(a, 0)))));
         math.Set("exp",   Fn(scope, "exp", 1,   (s, a) => JsValue.From(Math.Exp(Arg(a, 0)))));
-        math.Set("sin",   Fn(scope, "sin", 1,   (s, a) => JsValue.From(Math.Sin(Arg(a, 0)))));
-        math.Set("cos",   Fn(scope, "cos", 1,   (s, a) => JsValue.From(Math.Cos(Arg(a, 0)))));
+        math.Set("sin",   TaggedMath(scope, "sin", 1, 0, (s, a) => JsValue.From(Math.Sin(Arg(a, 0)))));
+        math.Set("cos",   TaggedMath(scope, "cos", 1, 1, (s, a) => JsValue.From(Math.Cos(Arg(a, 0)))));
         math.Set("tan",   Fn(scope, "tan", 1,   (s, a) => JsValue.From(Math.Tan(Arg(a, 0)))));
         math.Set("asin",  Fn(scope, "asin", 1,  (s, a) => JsValue.From(Math.Asin(Arg(a, 0)))));
         math.Set("acos",  Fn(scope, "acos", 1,  (s, a) => JsValue.From(Math.Acos(Arg(a, 0)))));
@@ -1965,6 +1965,18 @@ public static class JsRuntime
 
         scope.Define("Math", JsValue.FromObject(math));
     }
+
+    /// <summary>A Math builtin the JIT can inline as a direct System.Math
+    /// CLR call (JsJit.MathPropId): the NativeTag stamps the identity the
+    /// inline guards on. The implementations are exactly
+    /// Math.X(ToNumber(arg)) — ToNumber of a Number is the identity, so the
+    /// inline on a Number argument is semantically identical.</summary>
+    private static JsValue TaggedMath(JsScope scope, string name, int length, int propId,
+        Func<JsValue, JsValue[], JsValue> impl) =>
+        JsValue.FromFunction(new JsFunction(impl, scope, name, length: length)
+        {
+            NativeTag = propId
+        });
 
     // ─────────────────────────────────────────────────────────────────────
     // Date

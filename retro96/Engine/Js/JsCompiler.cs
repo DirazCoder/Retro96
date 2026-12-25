@@ -396,6 +396,11 @@ internal static class JsCompiler
                 case DoWhileStatement dw:
                 {
                     // do { CheckTimeout(); body; ExitsLoop } while (test)
+                    // Canonical back-edge: test; JmpFalse end; LoopBackedge
+                    // head (the plain `JmpTrue head` the first cut emitted was
+                    // invisible to the loop machinery — hot-edge counting,
+                    // OSR and the unboxed region tier all key on
+                    // LoopBackedge, so do-while loops never tiered up).
                     var ctx = Push(new Ctx { Kind = CtxLoop });
                     int head = Here;
                     Op(JsOp.Checkpoint);
@@ -407,8 +412,10 @@ internal static class JsCompiler
                     if (!ElideFlowGuards) EmitExitsLoop(null, out exitsEnd);
                     ctx.ContinuePc = Here;               // continue → test
                     CompileExpr(dw.Test);
-                    int back = OpI32(JsOp.JmpTrue, head); Stack(-1);
+                    int exitFix = OpI32(JsOp.JmpFalse, 0); Stack(-1);
+                    int back = OpI32(JsOp.LoopBackedge, head);
                     int end = Here;
+                    Patch(exitFix, end);
                     if (exitsEnd >= 0) Patch(exitsEnd, end);
                     if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
@@ -776,6 +783,10 @@ internal static class JsCompiler
                 }
                 case DoWhileStatement dw:
                 {
+                    // Canonical back-edge like the unlabeled shape above:
+                    // test; JmpFalse end; LoopBackedge head — the loop
+                    // machinery (hot counting, OSR, region tier) keys on
+                    // LoopBackedge.
                     var ctx = Push(new Ctx { Kind = CtxLoop, LoopLabels = labels });
                     int head = Here;
                     Op(JsOp.Checkpoint);
@@ -787,8 +798,10 @@ internal static class JsCompiler
                     if (!ElideFlowGuards) EmitExitsLoop(labels, out exitsEnd);
                     ctx.ContinuePc = Here;
                     CompileExpr(dw.Test);
-                    int back = OpI32(JsOp.JmpTrue, head); Stack(-1);
+                    int exitFix = OpI32(JsOp.JmpFalse, 0); Stack(-1);
+                    int back = OpI32(JsOp.LoopBackedge, head);
                     int end = Here;
+                    Patch(exitFix, end);
                     if (exitsEnd >= 0) Patch(exitsEnd, end);
                     if (flowCheck >= 0) Patch(flowCheck, end);
                     PatchBack(back, head);
