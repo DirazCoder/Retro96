@@ -85,6 +85,15 @@ public sealed class VbsArray
         _elements[Linear(indices)] = value;
     }
 
+    /// <summary>Cell view of one element — ByRef parameters passed as array
+    /// elements alias this, so `arr(0)` reads the new value while the callee
+    /// is still running (VBScript passes the element's storage, not a copy).</summary>
+    public VbsCell CellAt(int[] indices)
+    {
+        Validate(indices);
+        return new VbsArrayCell(this, (int[])indices.Clone());
+    }
+
     /// <summary>For Each order (row-major).</summary>
     public IEnumerable<VbsVariant> Elements()
     {

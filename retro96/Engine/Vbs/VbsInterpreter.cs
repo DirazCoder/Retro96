@@ -5,10 +5,49 @@ using System.Linq;
 namespace Retro96.Engine.Vbs;
 
 /// <summary>Storage cell — ByRef parameters alias the caller's cell.</summary>
-public sealed class VbsCell
+public class VbsCell
 {
-    public VbsVariant Value;
+    public virtual VbsVariant Value { get; set; }
     public VbsCell(VbsVariant value = default) => Value = value;
+}
+
+// note: VbsCell's constructor assigns the virtual property; derived classes
+// that override Value must not depend on state initialized after base() --
+// VbsArrayCell below therefore stores its own snapshot in _value lazily.
+
+/// <summary>Live view of one array element. A ByRef parameter bound to
+/// `arr(i)` aliases this cell: writes are visible in the array immediately
+/// (even if the call later fails), and a ReDim that replaces the array
+/// object detaches harmlessly instead of writing through a dead reference.</summary>
+public sealed class VbsArrayCell : VbsCell
+{
+    private readonly VbsArray _array;
+    private readonly int[] _indices;
+    private VbsVariant _value;
+    private bool _dirty;
+
+    internal VbsArrayCell(VbsArray array, int[] indices)
+    {
+        _array = array ?? throw new ArgumentNullException(nameof(array));
+        _indices = indices ?? throw new ArgumentNullException(nameof(indices));
+        _value = array.Get(indices);
+        _dirty = false;
+    }
+
+    public override VbsVariant Value
+    {
+        get => _dirty ? (_value = _array.Get(_indices)) : _value;
+        set
+        {
+            // the base VbsCell ctor assigns Value before this ctor runs;
+            // if the array fields are not live yet, keep the value locally
+            // and mirror it into the array on first read/write.
+            if (_array == null) { _value = value; _dirty = true; return; }
+            _value = value;
+            _dirty = false;
+            _array.Set(_indices, value);
+        }
+    }
 }
 
 internal sealed class VbsFrame
@@ -155,6 +194,47 @@ public sealed class VbsInterpreter
         var argExprs = args.Select(a => (VbsExpr)new VbsLiteralExpr(0, a)).ToList();
         var frame = new VbsFrame { Locals = _globals, IsGlobal = true };
         return InvokeProcedure(proc, argExprs, frame, byrefAllowed: false);
+    }
+
+    /// <summary>Cell-carrying call used by IVbsInvokeWithCells targets
+    /// (GetRef): non-null cells bind ByRef like a direct call.</summary>
+    internal VbsVariant CallProcedureCells(VbsProcedure proc, VbsCell?[] args)
+    {
+        ArgumentNullException.ThrowIfNull(proc);
+        if (args.Length != proc.Params.Count)
+            throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
+                $"Wrong number of arguments: '{proc.Name}'");
+
+        if (++_callDepth > MaxCallDepth)
+        {
+            _callDepth--;
+            throw new VbsRuntimeException(VbsErrorNumbers.OutOfStackSpace,
+                "Out of stack space");
+        }
+        try
+        {
+            var frame = new VbsFrame();
+            for (int i = 0; i < proc.Params.Count; i++)
+                frame.Locals[proc.Params[i].Name] =
+                    args[i] ?? new VbsCell(VbsVariant.Empty);
+
+            VbsCell? ret = null;
+            if (proc.IsFunction)
+            {
+                ret = new VbsCell();
+                frame.Locals[proc.Name] = ret;
+                frame.ReturnCell = ret;
+            }
+
+            try { ExecuteStatementList(proc.Body, frame); }
+            catch (VbsExitProcedureException) { }
+
+            return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
+        }
+        finally
+        {
+            _callDepth--;
+        }
     }
 
     internal void UpdateErr(VbsRuntimeException ex)
@@ -653,6 +733,17 @@ public sealed class VbsInterpreter
 
     // ── Expressions ─────────────────────────────────────────────────────────
 
+    /// <summary>Argument evaluation for cell-carrying invokes: ByRef-shaped
+    /// arguments (plain variable, array element) come back as their live
+    /// cell; everything else as a fresh value cell.</summary>
+    private VbsCell?[] EvalArgCells(IReadOnlyList<VbsExpr> args, VbsFrame f, bool byrefAllowed)
+    {
+        var cells = new VbsCell?[args.Count];
+        for (int i = 0; i < args.Count; i++)
+            cells[i] = BindArgCell(args[i], f, byrefAllowed);
+        return cells;
+    }
+
     private VbsVariant[] EvalArgs(IReadOnlyList<VbsExpr> args, VbsFrame f)
     {
         var vals = new VbsVariant[args.Count];
@@ -806,6 +897,20 @@ public sealed class VbsInterpreter
             if (_procedures.TryGetValue(n, out var proc))
                 return InvokeProcedure(proc, e.Args, f, byrefAllowed);
 
+            // Unqualified name(args) inside class code: a method or property
+            // of Me (methods see their siblings without the Me. prefix).
+            // Script-level procedures were checked above; Me's members win
+            // over builtins and variables, mirroring Me.Helper(...).
+            if (f.Me is { } me)
+            {
+                var argCells = EvalArgCells(e.Args, f, byrefAllowed);
+                if (me.TryInvokeWithCells(n, argCells, out var meResult))
+                    return meResult;
+                if (argCells.Length == 0 && me.TryGetMember(n, out meResult))
+                    return meResult;
+                // fall through: not a member of Me — try builtins/variables
+            }
+
             if (VbsBuiltins.Table.TryGetValue(n, out var builtin))
             {
                 var vals = EvalArgs(e.Args, f);
@@ -815,15 +920,29 @@ public sealed class VbsInterpreter
 
             if (TryFindCell(n, f, out var cell))
             {
-                var argVals = EvalArgs(e.Args, f);
                 var v = cell.Value;
                 if (v.Type == VbVarType.Array)
+                {
+                    var argVals = EvalArgs(e.Args, f);
                     return v.AsArray().Get(ToIndices(argVals));
+                }
                 if (v.Type == VbVarType.Object)
                 {
                     var obj = v.AsObject() ??
                         throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
                             "Object variable not set");
+                    // GetRef targets accept ByRef cells; other objects take values.
+                    if (obj is IVbsInvokeWithCells cellTarget)
+                    {
+                        var argCells = EvalArgCells(e.Args, f, byrefAllowed);
+                        if (cellTarget.TryInvokeWithCells(n, argCells, out var cellRes))
+                            return cellRes;
+                        if (argCells.Length == 0 && obj.TryGetMember(n, out cellRes))
+                            return cellRes;
+                        throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
+                            "Object doesn't support this property or method");
+                    }
+                    var argVals = EvalArgs(e.Args, f);
                     if (obj.TryInvokeDefault(argVals, out var res)) return res;
                     throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                         "Object doesn't support this property or method");
@@ -847,6 +966,19 @@ public sealed class VbsInterpreter
             var obj = objVal.AsObject() ??
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
                     "Object variable not set");
+            // Cell-carrying call first: script classes and GetRef targets
+            // write ByRef arguments back into the caller's storage. Foreign
+            // host objects keep the value-only TryInvoke path.
+            if (obj is IVbsInvokeWithCells cellTarget)
+            {
+                var argCells = EvalArgCells(e.Args, f, byrefAllowed);
+                if (cellTarget.TryInvokeWithCells(mem.Member, argCells, out var cellResult))
+                    return cellResult;
+                if (argCells.Length == 0 && obj.TryGetMember(mem.Member, out cellResult))
+                    return cellResult;
+                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
+                    $"Object doesn't support this property or method: '{mem.Member}'");
+            }
             var argVals = EvalArgs(e.Args, f);
             if (obj.TryInvoke(mem.Member, argVals, out var result)) return result;
             if (argVals.Length == 0 && obj.TryGetMember(mem.Member, out result)) return result;
@@ -860,6 +992,16 @@ public sealed class VbsInterpreter
             var inner = CurrentWithObject(f) ??
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
                     "Object required");
+            if (inner is IVbsInvokeWithCells cellTarget)
+            {
+                var argCells = EvalArgCells(e.Args, f, byrefAllowed);
+                if (cellTarget.TryInvokeWithCells(wm.Member, argCells, out var cellResult))
+                    return cellResult;
+                if (argCells.Length == 0 && inner.TryGetMember(wm.Member, out cellResult))
+                    return cellResult;
+                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
+                    $"Object doesn't support this property or method: '{wm.Member}'");
+            }
             var argVals = EvalArgs(e.Args, f);
             if (inner.TryInvoke(wm.Member, argVals, out var result)) return result;
             if (argVals.Length == 0 && inner.TryGetMember(wm.Member, out result)) return result;
@@ -886,6 +1028,50 @@ public sealed class VbsInterpreter
 
     // ── Procedures ──────────────────────────────────────────────────────────
 
+    /// <summary>ByRef argument binding (InvokeProcedure + EvalInvoke):
+    /// a plain variable binds its cell; an array element `a(i,…)` binds a
+    /// LIVE cell over the element (changes visible while the callee runs);
+    /// anything else evaluates to a value cell. `byrefAllowed` is false for
+    /// the `f(x)` statement form and for parenthesized arguments.</summary>
+    private VbsCell BindArgCell(VbsExpr argExpr, VbsFrame caller, bool byrefAllowed)
+    {
+        if (byrefAllowed && argExpr is VbsParenExpr par)
+            return new VbsCell(EvalExpr(par, caller));
+
+        if (byrefAllowed && argExpr is VbsNameExpr n)
+        {
+            // Plain local/global variable: alias its cell. But a CLASS
+            // FIELD of the enclosing instance is an object member in
+            // VBScript's dispatch world — real VBScript passes a temporary
+            // for it (verified: wine cscript; Eric Lippert's object-member
+            // semantics posts), so the callee never writes back.
+            if (caller.Me is { } callerMe &&
+                !caller.Locals.ContainsKey(n.Name) &&
+                callerMe.Fields.TryGetValue(n.Name, out _))
+            {
+                return new VbsCell(EvalExpr(argExpr, caller));
+            }
+            if (TryFindCell(n.Name, caller, out var found))
+                return found;
+        }
+
+        if (byrefAllowed && argExpr is VbsInvokeExpr inv &&
+            inv.Target is VbsNameExpr arrName)
+        {
+            if (_procedures.ContainsKey(arrName.Name))
+                return new VbsCell(EvalExpr(inv, caller));   // procedure shadow: call it
+            if (TryFindCell(arrName.Name, caller, out var cell) &&
+                cell.Value.Type == VbVarType.Array)
+            {
+                var arr = cell.Value.AsArray();
+                var idx = ToIndices(EvalArgs(inv.Args, caller));
+                return arr.CellAt(idx);
+            }
+        }
+
+        return new VbsCell(EvalExpr(argExpr, caller));
+    }
+
     private VbsVariant InvokeProcedure(VbsProcedure proc, IReadOnlyList<VbsExpr> argExprs,
                                        VbsFrame caller, bool byrefAllowed)
     {
@@ -906,20 +1092,12 @@ public sealed class VbsInterpreter
             for (int i = 0; i < proc.Params.Count; i++)
             {
                 var (pname, byval) = proc.Params[i];
-                var argExpr = argExprs[i];
-
-                // ByRef binds the caller's CELL — but only for a plain variable
-                // reference (VbsNameExpr). `(x)` or expressions -> ByVal.
-                VbsCell? cell = null;
-                if (!byval && byrefAllowed && argExpr is VbsNameExpr n &&
-                    TryFindCell(n.Name, caller, out var found))
-                {
-                    cell = found;
-                }
-                if (cell == null)
-                    cell = new VbsCell(EvalExpr(argExpr, caller));
-
-                frame.Locals[pname] = cell;
+                // ByRef binds the caller's storage: a plain variable's cell,
+                // or a LIVE cell over an array element. ByVal, `(x)` and any
+                // other expression evaluate to a fresh value cell.
+                frame.Locals[pname] = !byval
+                    ? BindArgCell(argExprs[i], caller, byrefAllowed)
+                    : new VbsCell(EvalExpr(argExprs[i], caller));
             }
 
             VbsCell? ret = null;
@@ -945,10 +1123,12 @@ public sealed class VbsInterpreter
 
     /// <summary>
     /// Invokes a class method or property accessor with `me` bound and
-    /// private access enabled. Arguments are values (ByVal only) — the
-    /// IVbsDispatchObject interface cannot carry cells for ByRef writeback.
+    /// private access enabled. The cell-based entry keeps ByRef semantics:
+    /// a non-null arg cell aliases the caller's storage (variable or array
+    /// element) so the callee's writes land in it directly; a null cell is
+    /// ByVal (the value-only dispatch path).
     /// </summary>
-    internal VbsVariant InvokeMethod(VbsProcedure proc, VbsVariant[] args, VbsClassInstance me)
+    internal VbsVariant InvokeMethod(VbsProcedure proc, VbsCell?[] args, VbsClassInstance me)
     {
         if (args.Length != proc.Params.Count)
             throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
@@ -964,7 +1144,14 @@ public sealed class VbsInterpreter
         {
             var frame = new VbsFrame { Me = me };
             for (int i = 0; i < proc.Params.Count; i++)
-                frame.Locals[proc.Params[i].Name] = new VbsCell(args[i]);
+            {
+                var (pname, byval) = proc.Params[i];
+                // ByVal parameters copy the incoming cell's value — the
+                // dispatcher may still hand us the caller's live cell.
+                frame.Locals[pname] = args[i] is { } cell
+                    ? (byval ? new VbsCell(cell.Value) : cell)
+                    : new VbsCell(VbsVariant.Empty);
+            }
 
             VbsCell? ret = null;
             if (proc.IsFunction)   // Function or Property Get: name = return var
@@ -985,6 +1172,15 @@ public sealed class VbsInterpreter
         {
             _callDepth--;
         }
+    }
+
+    /// <summary>Value-only convenience wrapper over the cell-based
+    /// InvokeMethod (foreign dispatch paths that hold plain values).</summary>
+    internal VbsVariant InvokeMethod(VbsProcedure proc, VbsVariant[] args, VbsClassInstance me)
+    {
+        var cells = new VbsCell?[args.Length];
+        for (int i = 0; i < args.Length; i++) cells[i] = new VbsCell(args[i]);
+        return InvokeMethod(proc, cells, me);
     }
 
     /// <summary>GetRef(name) -> callable reference to a script procedure.</summary>

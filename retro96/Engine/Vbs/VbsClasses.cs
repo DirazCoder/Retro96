@@ -139,10 +139,12 @@ internal sealed class VbsClassProperty
 /// read, like WScript.Echo WScript.ScriptEngine). Private members answer
 /// "no such member" (error 438) unless a method of this instance is on the
 /// stack (MethodDepth, maintained by the interpreter).
-/// Method/property arguments are ByVal only — the dispatch interface passes
-/// values, not cells (documented deviation).
+/// Also implements IVbsInvokeWithCells: ByRef parameters of methods and
+/// property accessors alias the caller's storage (variable cell or a live
+/// array-element cell), matching plain procedure calls.
 /// </summary>
-public sealed class VbsClassInstance : IVbsDispatchObject, IVbsIndexedPropertyAssign
+public sealed class VbsClassInstance : IVbsDispatchObject, IVbsInvokeWithCells,
+    IVbsIndexedPropertyAssign
 {
     private readonly VbsClass _class;
     private readonly VbsInterpreter _interpreter;
@@ -252,6 +254,29 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsIndexedPropertyAs
     }
 
     public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+    {
+        result = VbsVariant.Empty;
+        if (_class.Properties.TryGetValue(name, out var prop))
+        {
+            if (prop.Get is { } g && CanAccess(g.IsPublic) && g.Proc.Params.Count == args.Length)
+            {
+                result = _interpreter.InvokeMethod(g.Proc, args, this);
+                return true;
+            }
+            return false;
+        }
+        if (_class.Methods.TryGetValue(name, out var m) &&
+            CanAccess(m.IsPublic) && m.Proc.Params.Count == args.Length)
+        {
+            result = _interpreter.InvokeMethod(m.Proc, args, this);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Cell-carrying invoke (ByRef write-back). A null cell means
+    /// ByVal (evaluate-only); non-null cells alias the caller's storage.</summary>
+    public bool TryInvokeWithCells(string name, VbsCell?[] args, out VbsVariant result)
     {
         result = VbsVariant.Empty;
         if (_class.Properties.TryGetValue(name, out var prop))

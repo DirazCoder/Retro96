@@ -28,6 +28,20 @@ public interface IVbsDispatchObject
 }
 
 /// <summary>
+/// OPTIONAL dispatch extension for objects that support ByRef arguments on
+/// their methods (script class instances, GetRef targets). The interpreter
+/// probes for this interface before falling back to IVbsDispatchObject's
+/// value-only TryInvoke; args carry one cell per argument — a non-null cell
+/// is written back into the caller's storage after the call, exactly like a
+/// plain procedure call. Objects that don't implement it keep the
+/// value-only semantics (documented deviation for foreign host objects).
+/// </summary>
+public interface IVbsInvokeWithCells
+{
+    bool TryInvokeWithCells(string name, VbsCell?[] args, out VbsVariant result);
+}
+
+/// <summary>
 /// The VBScript Err object: Number / Description / Source / HelpFile /
 /// HelpContext, Raise and Clear. The interpreter writes the last error into
 /// it; scripts read and raise.
@@ -199,7 +213,7 @@ public sealed class VbsQuitException : Exception
 /// comes back. Callable via `f(args)`, `f arg`, `Call f(args)` and passable
 /// as an argument to other procedures.
 /// </summary>
-public sealed class VbsGetRefObject : IVbsDispatchObject
+public sealed class VbsGetRefObject : IVbsDispatchObject, IVbsInvokeWithCells
 {
     private readonly VbsInterpreter _interpreter;
     private readonly VbsProcedure _proc;
@@ -237,6 +251,17 @@ public sealed class VbsGetRefObject : IVbsDispatchObject
     public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
     {
         result = _interpreter.CallProcedure(_proc.Name, args);
+        return true;
+    }
+
+    /// <summary>Cell-carrying default invoke: ByRef arguments of the
+    /// referenced procedure write back into the caller's storage.</summary>
+    public bool TryInvokeWithCells(string name, VbsCell?[] args, out VbsVariant result)
+    {
+        var values = new VbsVariant[args.Length];
+        for (int i = 0; i < args.Length; i++)
+            values[i] = args[i]?.Value ?? VbsVariant.Empty;
+        result = _interpreter.CallProcedureCells(_proc, args);
         return true;
     }
 
