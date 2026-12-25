@@ -66,6 +66,15 @@ internal enum JsOp : byte
     GetProp,
     /// <summary>pop key, pop object — push obj[key.ToJsString()].</summary>
     GetPropDyn,
+    /// <summary>u16 objSite, u16 idxSite — fused identifier[index]
+    /// element read (slot-cached locals + numeric fast path).</summary>
+    GetIndexName,
+    /// <summary>i32 n — pop value; push value + n (the constant-add
+    /// superinstruction for + 1 / += small-int shapes).</summary>
+    AddI32,
+    /// <summary>u16 objCell, u16 keyCell — pop value; obj/key come from
+    /// frame cells (the computed-member store superinstruction).</summary>
+    SetPropCells,
     /// <summary>pop key, pop object — push [object, obj[key]] (member-call
     /// receiver retention: the object evaluates exactly once).</summary>
     GetPropDynKeep,
@@ -418,6 +427,12 @@ internal static class JsBytecode
                 { int k = ReadU16(buf, ref pc); int end = ReadI32(buf, ref pc); operand = $"k[{k}] end={end}"; break; }
                 case JsOp.NavMemberDynIfString:
                 { int end = ReadI32(buf, ref pc); operand = $"end={end}"; break; }
+                case JsOp.GetIndexName:
+                { int a = ReadU16(buf, ref pc); int b = ReadU16(buf, ref pc); operand = $"obj[{a}] idx[{b}]"; break; }
+                case JsOp.AddI32:
+                { int n = ReadI32(buf, ref pc); operand = $"n={n}"; break; }
+                case JsOp.SetPropCells:
+                { int a = ReadU16(buf, ref pc); int b = ReadU16(buf, ref pc); operand = $"objCell[{a}] keyCell[{b}]"; break; }
                 case JsOp.NavIfString:
                 { int end = ReadI32(buf, ref pc); operand = $"end={end}"; break; }
                 case JsOp.SetPropForIn:
@@ -482,6 +497,8 @@ internal static class JsBytecode
         JsOp.ExitsLoop or JsOp.NavMemberIfString => 6,
         JsOp.NavMemberDynIfString or JsOp.NavIfString => 4,
         JsOp.SetPropForIn => 2,
+        JsOp.GetIndexName or JsOp.SetPropCells => 4,
+        JsOp.AddI32 => 4,
         JsOp.Call or JsOp.New => 4,             // u16 + u16
         JsOp.UpdateName or JsOp.UpdateProp => 4,// b + b + u16
         JsOp.Binary or JsOp.Compound => 1,

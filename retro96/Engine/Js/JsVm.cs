@@ -39,6 +39,8 @@ internal sealed class JsVm
         Environment.GetEnvironmentVariable("RETRO96_JS_DISASM") == "1";
     private static readonly bool _fallbackLogEnabled =
         Environment.GetEnvironmentVariable("RETRO96_VM_FALLBACK_LOG") == "1";
+    internal static readonly long[] OpCounts = new long[256];
+    internal static bool _opStatsEnabled;
     private static readonly bool _opTraceEnabled =
         Environment.GetEnvironmentVariable("VM_OP_TRACE") == "1";
     private static readonly bool _spTraceEnabled =
@@ -288,6 +290,7 @@ internal sealed class JsVm
             int newPc = -1;                    // branch target (>= 0 ⇒ jumped)
 
 
+            if (_opStatsEnabled) OpCounts[(byte)op]++;
             if (_opTraceEnabled)
                 Console.Error.WriteLine($"{f.Code.DebugName}:{opPc,4} {op,-15} sp={f.Sp}");
 
@@ -428,7 +431,7 @@ internal sealed class JsVm
                     if (key.Type != JsType.Number || target.Type is not (JsType.Object or JsType.Function))
                         return false;
                     var o = target.GetObjectOrFunction();
-                    if (o.GetType() != typeof(JsObject) || o.Class != "Array")
+                    if (o is not JsObject pj || pj.Class != "Array")
                         return false;
                     double d = key.GetNumber();
                     if (d < 0 || d >= uint.MaxValue || d != (uint)d)
@@ -505,6 +508,56 @@ internal sealed class JsVm
                         stack[f.Sp++] = JsValue.From(plainD.Delete(JsObject.IndexString(idxD)));
                     else
                         stack[f.Sp++] = DeleteMember(target, key.ToJsString());
+                    break;
+                }
+                case JsOp.GetIndexName:
+                {
+                    // fused identifier[index]: slot-cached locals + the
+                    // numeric element fast path
+                    int objK = code[pc] | (code[pc + 1] << 8);
+                    int idxK = code[pc + 2] | (code[pc + 3] << 8);
+                    var objSite = (JsNameSite)consts[objK]!;
+                    var idxSite = (JsNameSite)consts[idxK]!;
+                    JsValue objValue, idxValue;
+                    var scope = interp.CurrentScope;
+                    if (!scope.TryGetSlot(objSite.Name, ref objSite.Slot, out objValue) &&
+                        !scope.TryGet(objSite.Name, out objValue))
+                        throw new JsReferenceErrorException($"{objSite.Name} is not defined");
+                    if (!scope.TryGetSlot(idxSite.Name, ref idxSite.Slot, out idxValue) &&
+                        !scope.TryGet(idxSite.Name, out idxValue))
+                        throw new JsReferenceErrorException($"{idxSite.Name} is not defined");
+                    if (TryFastIndex(idxValue, objValue, out uint gi, out var gplain))
+                        stack[f.Sp++] = gplain.GetElementOrDefault(gi);
+                    else
+                        stack[f.Sp++] = JsInterpreter.GetProperty(objValue, idxValue.ToJsString());
+                    break;
+                }
+                case JsOp.AddI32:
+                {
+                    int n = code[pc] | (code[pc + 1] << 8) | (code[pc + 2] << 16) | (code[pc + 3] << 24);
+                    // the tree-walker's Add: both operands ToPrimitive'd; for
+                    // the number+number and string-constant shapes this is
+                    // exact, otherwise fall back to the generic Add
+                    var v = stack[f.Sp - 1];
+                    if (v.Type == JsType.Number)
+                        stack[f.Sp - 1] = JsValue.From(v.GetNumber() + n);
+                    else
+                        stack[f.Sp - 1] = interp.Add(v, JsValue.From(n));
+                    break;
+                }
+                case JsOp.SetPropCells:
+                {
+                    int objCellK = code[pc] | (code[pc + 1] << 8);
+                    int keyCellK = code[pc + 2] | (code[pc + 3] << 8);
+                    var value = stack[f.Sp - 1];
+                    var objValue = f.Cells[objCellK];
+                    var keyValue = f.Cells[keyCellK];
+                    if (TryFastIndex(keyValue, objValue, out uint si, out var splain))
+                    {
+                        splain.SetElement(si, value);
+                        break;
+                    }
+                    JsInterpreter.SetProperty(objValue, keyValue.ToJsString(), value);
                     break;
                 }
                 case JsOp.NavMemberIfString:
@@ -1142,6 +1195,15 @@ internal sealed class JsVm
 
             f.Pc = newPc >= 0 ? newPc : next;
         }
+    }
+
+    internal static void DumpOpStats()
+    {
+        var lines = new (string Name, long Count)[256];
+        for (int i = 0; i < 256; i++)
+            lines[i] = (((JsOp)i).ToString(), OpCounts[i]);
+        foreach (var (name, count) in lines.OrderByDescending(l => l.Count).Take(25))
+            if (count > 0) Console.Error.WriteLine($"{name,-15} {count,13}");
     }
 
     // ─────────────────────────────────────────────────────────────────────
