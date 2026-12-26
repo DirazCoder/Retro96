@@ -1454,7 +1454,8 @@ public static class TableLayout
     private static float CachedCellMin(LayoutBox cell, float cellPadding, float horizontalBorderWidth)
     {
         if (cell.Element != null &&
-            LayoutInvalidation.GetCellMetrics(cell.Element) is { } m)
+            LayoutInvalidation.GetCellMetrics(cell.Element) is { } m &&
+            m.MinWidth > 0f)
             return m.MinWidth;
         float v = MeasureCellMin(cell, cellPadding, horizontalBorderWidth);
         if (cell.Element != null)
