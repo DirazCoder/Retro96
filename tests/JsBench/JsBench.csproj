@@ -32,6 +32,8 @@
     <Compile Include="../../retro96/Engine/Css/CssSelector.cs" />
     <Compile Include="../../retro96/Engine/Css/StyleResolver.cs" />
     <Compile Include="../../retro96/Engine/Layout/LayoutBox.cs" />
+    <Compile Include="../../retro96/Engine/Layout/LayoutInvalidation.cs" />
+    <Compile Include="../../retro96/Engine/Layout/IncrementalLayout.cs" />
     <Compile Include="../../retro96/Engine/Layout/InlineLayout.cs" />
     <Compile Include="../../retro96/Engine/Layout/LayoutEngine.cs" />
     <Compile Include="../../retro96/Engine/Layout/TableLayout.cs" />

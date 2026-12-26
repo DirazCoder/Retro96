@@ -14,6 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Svg.Skia" Version="5.2.3" />
     <PackageReference Include="Microsoft.Playwright" Version="1.62.0" />
     <PackageReference Include="SkiaSharp" Version="4.153.1" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="4.153.1" />
@@ -34,6 +35,8 @@
     <Compile Include="../../retro96/Engine/Css/CssSelector.cs" />
     <Compile Include="../../retro96/Engine/Css/StyleResolver.cs" />
     <Compile Include="../../retro96/Engine/Layout/LayoutBox.cs" />
+    <Compile Include="../../retro96/Engine/Layout/LayoutInvalidation.cs" />
+    <Compile Include="../../retro96/Engine/Layout/IncrementalLayout.cs" />
     <Compile Include="../../retro96/Engine/Layout/InlineLayout.cs" />
     <Compile Include="../../retro96/Engine/Layout/LayoutEngine.cs" />
     <Compile Include="../../retro96/Engine/Layout/TableLayout.cs" />
@@ -84,6 +87,8 @@
     <Compile Include="../../retro96/Engine/Css/CssSelector.cs" />
     <Compile Include="../../retro96/Engine/Css/StyleResolver.cs" />
     <Compile Include="../../retro96/Engine/Layout/LayoutBox.cs" />
+    <Compile Include="../../retro96/Engine/Layout/LayoutInvalidation.cs" />
+    <Compile Include="../../retro96/Engine/Layout/IncrementalLayout.cs" />
     <Compile Include="../../retro96/Engine/Layout/InlineLayout.cs" />
     <Compile Include="../../retro96/Engine/Layout/LayoutEngine.cs" />
     <Compile Include="../../retro96/Engine/Layout/TableLayout.cs" />
