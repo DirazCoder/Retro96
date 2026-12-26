@@ -10,6 +10,7 @@ public static class DebugLog
     public static void JsWrite(string message) { }
     public static void Write(string message) => Console.WriteLine("[log] " + message);
     public static void WritePerformanceOnce(string key, string message) { }
+    public static void Note(string note) { }
     public static void WriteException(string context, Exception ex) =>
         Console.WriteLine($"[log] {context} THREW: {ex.GetType().Name}: {ex.Message}");
 }

@@ -171,6 +171,7 @@ public sealed class DocumentBindingsState
         [CallerMemberName] string caller = "", [CallerLineNumber] int line = 0)
     {
         _compositedStyleUpdates.Clear();
+        Retro96.DebugLog.Note(reason ?? $"{caller}:{line}");
         if (Interpreter is { IsExecuting: true } interpreter)
         {
             WatchScriptCompletion(interpreter);
@@ -582,7 +583,7 @@ public sealed class DocumentBindingsState
         {
             Retro96.DebugLog.WritePerformanceOnce(
                 $"dom-reflow:{_pendingReflowSource}",
-                $"DOM timer mutation requested full document reflow ({_pendingReflowSource}).");
+                $"DOM mutation requested full document reflow ({_pendingReflowSource}).");
             _reflowPending = false;
             _pendingReflowSource = null;
             _compositedStyleUpdates.Clear();

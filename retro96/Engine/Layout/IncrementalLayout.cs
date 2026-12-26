@@ -29,14 +29,9 @@ namespace Retro96.Engine.Layout;
 /// </summary>
 internal static class IncrementalLayout
 {
-    // Fallback reasons are logged once per reason (DebugLog.WritePerformanceOnce
-    // semantics) so a pathological page cannot spam the log.
-    private static readonly HashSet<string> ReportedFallbacks = new();
-
     internal static void NoteFallback(string reason)
     {
-        if (!ReportedFallbacks.Add(reason))
-            return;
+        Retro96.DebugLog.Note("full rebuild: " + reason);
         Retro96.DebugLog.WritePerformanceOnce(
             "incremental-fallback:" + reason,
             $"Incremental layout fell back to a full rebuild: {reason}.");

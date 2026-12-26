@@ -5,6 +5,7 @@ public static class DebugLog
 {
     public static void Write(string message) { }
     public static void WritePerformanceOnce(string key, string message) { }
+    public static void Note(string note) { }
     public static void WriteException(string context, Exception ex) { }
     public static readonly bool Enabled = false;
     public static readonly bool JsEnabled = false;

@@ -47,7 +47,7 @@ public static class DebugLog
     private static readonly string Path =
         System.IO.Path.Combine(AppContext.BaseDirectory, "retro96-debug.log");
     private static readonly object Lock = new();
-    private static readonly HashSet<string> PerformanceKeys = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, int> PerformanceCounts = new(StringComparer.Ordinal);
 
     public static void Write(string message)
     {
@@ -90,8 +90,19 @@ public static class DebugLog
         }
     }
 
-    /// <summary>Logs how long the enclosing scope took if it was slow enough
-    /// to notice.</summary>
+    [ThreadStatic] private static ScopeTimer? _currentScope;
+    [ThreadStatic] private static Dictionary<string, int>? _notes;
+
+    /// <summary>Attaches a cause to the next reflow line in the timing log.</summary>
+    public static void Note(string note)
+    {
+        var notes = _notes ??= new(StringComparer.Ordinal);
+        if (notes.TryGetValue(note, out int count)) notes[note] = count + 1;
+        else if (notes.Count < 8) notes[note] = 1;
+    }
+
+    /// <summary>Times the enclosing scope. A slow outermost scope is logged on
+    /// one line together with every scope nested inside it.</summary>
     public static IDisposable Time(string label)
     {
         if (!_timingHeaderWritten)
@@ -99,18 +110,37 @@ public static class DebugLog
             _timingHeaderWritten = true;
             AppendTiming("timing started");
         }
-        return new ScopeTimer(label);
+        return _currentScope = new ScopeTimer(label, _currentScope);
     }
 
-    private sealed class ScopeTimer(string label) : IDisposable
+    private sealed class ScopeTimer(string label, ScopeTimer? parent) : IDisposable
     {
         private readonly long _start = System.Diagnostics.Stopwatch.GetTimestamp();
+        private readonly List<string> _children = new();
+        private double _childMs;
 
         public void Dispose()
         {
             double ms = System.Diagnostics.Stopwatch.GetElapsedTime(_start).TotalMilliseconds;
-            if (ms >= 20)
-                AppendTiming($"{label} {ms:F0} ms");
+            _currentScope = parent;
+
+            string text = $"{label} {ms:F0} ms";
+            if (label == "reflow" && _notes is { Count: > 0 })
+            {
+                text += " {" + string.Join("; ", _notes.Select(note =>
+                    note.Value == 1 ? note.Key : $"{note.Key} x{note.Value}")) + "}";
+                _notes.Clear();
+            }
+            if (_children.Count > 0)
+                text += $" [{string.Join(", ", _children)}, other {ms - _childMs:F0} ms]";
+
+            if (parent != null)
+            {
+                parent._children.Add(text);
+                parent._childMs += ms;
+            }
+            else if (ms >= 20)
+                AppendTiming(text);
         }
     }
 
@@ -121,9 +151,15 @@ public static class DebugLog
         {
             lock (Lock)
             {
-                if (!PerformanceKeys.Add(key)) return;
+                int count = PerformanceCounts.GetValueOrDefault(key) + 1;
+                PerformanceCounts[key] = count;
+                // Log the 1st, 10th, 100th... hit so repeats show without flooding.
+                int step = count;
+                while (step % 10 == 0) step /= 10;
+                if (step != 1) return;
+                string times = count == 1 ? "" : $" (x{count})";
                 File.AppendAllText(Path,
-                    $"[{DateTime.Now:HH:mm:ss.fff}] [PERF] {message}{Environment.NewLine}");
+                    $"[{DateTime.Now:HH:mm:ss.fff}] [PERF] {message}{times}{Environment.NewLine}");
             }
         }
         catch
