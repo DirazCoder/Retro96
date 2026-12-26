@@ -1216,7 +1216,7 @@ public sealed class CompositedPageCache : IDisposable
     {
         if (_chunks.Count == 0) return null;
         using var recorder = new SKPictureRecorder();
-        var canvas = recorder.BeginRecording(SKRect.Create(0, 0, width, height));
+        var canvas = recorder.BeginRecording(SKRect.Create(0, 0, width, height), useRTree: true);
         foreach (var chunk in _chunks)
         {
             if (chunk.Element != null && _layers.ContainsKey(chunk.Element)) continue;

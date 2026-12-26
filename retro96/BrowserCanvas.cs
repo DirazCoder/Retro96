@@ -3722,7 +3722,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         using var recorder = new SKPictureRecorder();
-        var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height));
+        var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height), useRTree: true);
         using var recordTiming2 = Retro96.DebugLog.Time("record-page");
         renderer.RenderToCanvas(canvas, _rootBox, _document,
             _fontCache, _imageCache, width, height, 0f, 0f,
@@ -3753,7 +3753,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float height = Math.Max(1f, Math.Max(view.RootBox.Height, size.Height));
         _frameDisplayListSizes[view] = new SizeF(width, height);
         using var recorder = new SKPictureRecorder();
-        var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height));
+        var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height), useRTree: true);
         renderer.RenderToCanvas(canvas, view.RootBox, view.Document,
             _fontCache, _imageCache, width, height, 0f, 0f,
             view.Document.HoveredElement, _blinkVisible,
