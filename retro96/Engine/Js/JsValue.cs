@@ -562,9 +562,9 @@ public class JsObject
     {
         if (FastElements != null) return;
         double length = ReadArrayLength();
-        // bounded regardless of the array's logical length, which can be
-        // near uint.MaxValue
-        int cap = (int)Math.Min(length, InitialDenseCap);
+        // Sized from the declared length so filling `new Array(n)` never
+        // resizes mid-loop, which would knock the JIT off its fast path.
+        int cap = (int)Math.Min(length, DenseWindowLimit);
         cap = Math.Max(cap, 8);
         if (forIndex < (uint)cap) cap = Math.Max(cap, (int)forIndex + 1);
         FastElements = new JsValue[cap];

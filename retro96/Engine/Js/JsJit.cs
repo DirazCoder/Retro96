@@ -3498,6 +3498,7 @@ internal static class JsJit
                 // A boolean element may stay unboxed only if a branch consumes
                 // it at once: anywhere else `true` would turn into 1.
                 int next = opPcOfMiss + 1 + JsBytecode.OperandSize((JsOp)_buf[opPcOfMiss]);
+                if ((JsOp)_buf[next] == JsOp.DebugIfTest) next++;   // sits between an `if` test and its jump
                 bool feedsBranch = (JsOp)_buf[next] is JsOp.JmpTrue or JsOp.JmpFalse;
                 var deoptL = _il.DefineLabel();
                 _il.Emit(OpCodes.Ldloc, pinFeLen[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, deoptL);
