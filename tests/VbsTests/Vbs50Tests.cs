@@ -286,7 +286,9 @@ public sealed class Vbs50Tests
         public readonly StringBuilder VbsOutput = new();
         public readonly StringBuilder DocumentWrite = new();
         public readonly List<string> VbsDialogs = new();
+        public readonly List<string> StatusWrites = new();
         public readonly List<string> ScriptErrors = new();
+        public VbsPageDocument WindowDocument = null!;
 
         internal sealed class PageHost : WshStyleVbsHost
         {
@@ -338,11 +340,16 @@ public sealed class Vbs50Tests
             {
                 if (VbsSession == null)
                 {
+                    WindowDocument = new VbsPageDocument(document, this);
+                    var pageWindow = new VbsPageWindow(this);
                     VbsSession = VbsSession.Create(source, host,
                         new Dictionary<string, IVbsDispatchObject>
                         {
                             ["WScript"] = host.CreateWScriptObject(),
-                            ["document"] = new VbsPageDocument(document, this)
+                            ["document"] = WindowDocument,
+                            ["window"] = pageWindow,
+                            ["navigator"] = new VbsPageNavigator(),
+                            ["history"] = new VbsPageHistory()
                         });
                     if (!VbsSession.TryRun(out var err1) && err1 != null)
                         ScriptErrors.Add(err1.ToString());
@@ -397,6 +404,146 @@ public sealed class Vbs50Tests
             VbsSession?.Dispose();
             (Canvas as IDisposable)?.Dispose();
         }
+    }
+
+    /// <summary>Harness mirror of the IE5 window surface for VBScript pages —
+    /// same member semantics as BrowserCanvas's VbsWindowObject, without
+    /// the WinForms shell hooks.</summary>
+    private sealed class VbsPageWindow : IVbsDispatchObject
+    {
+        private readonly VbsPageHarness _page;
+        private string _status = "";
+        public VbsPageWindow(VbsPageHarness page) => _page = page;
+        public string VbsTypeName => "Window";
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "status":
+                    value = VbsVariant.Of(_status);
+                    return true;
+                case "self":
+                case "window":
+                case "top":
+                case "parent":
+                    value = VbsVariant.Of(this);
+                    return true;
+                case "document":
+                    value = VbsVariant.Of(_page.WindowDocument);
+                    return true;
+                case "navigator":
+                    value = VbsVariant.Of(new VbsPageNavigator());
+                    return true;
+                case "history":
+                    value = VbsVariant.Of(new VbsPageHistory());
+                    return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value)
+        {
+            if (name.Equals("status", StringComparison.OrdinalIgnoreCase))
+            {
+                _status = value.ToStringVariant();
+                _page.StatusWrites.Add(_status);
+                return true;
+            }
+            return false;
+        }
+
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            result = VbsVariant.Empty;
+            switch (name.ToLowerInvariant())
+            {
+                case "settimeout":
+                case "setinterval":
+                    result = VbsVariant.FromLong(0);
+                    return true;
+                case "cleartimeout":
+                case "clearinterval":
+                    return true;
+                case "execscript":
+                {
+                    string code = args.Length > 0 ? args[0].ToStringVariant() : "";
+                    _page.VbsSession?.TryRun(code, out _);
+                    return true;
+                }
+                case "alert":
+                    _page.VbsDialogs.Add(args.Length > 0 ? args[0].ToStringVariant() : "");
+                    return true;
+            }
+            return false;
+        }
+
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    private sealed class VbsPageHistory : IVbsDispatchObject
+    {
+        public string VbsTypeName => "history";
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            if (name.Equals("length", StringComparison.OrdinalIgnoreCase))
+            {
+                value = VbsVariant.FromLong(0);
+                return true;
+            }
+            value = default;
+            return false;
+        }
+        public bool TrySetMember(string name, VbsVariant value) => false;
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        { result = VbsVariant.Empty; return false; }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    private sealed class VbsPageNavigator : IVbsDispatchObject
+    {
+        public string VbsTypeName => "navigator";
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "appname":
+                    value = VbsVariant.Of("Microsoft Internet Explorer");
+                    return true;
+                case "useragent":
+                case "appversion":
+                    value = VbsVariant.Of("Mozilla/4.0 (compatible; MSIE 5.0; Windows)");
+                    return true;
+                case "appcodename":
+                    value = VbsVariant.Of("Mozilla");
+                    return true;
+                case "platform":
+                    value = VbsVariant.Of("Win32");
+                    return true;
+            }
+            value = default;
+            return false;
+        }
+        public bool TrySetMember(string name, VbsVariant value) => false;
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
     }
 
     /// <summary>Minimal VBScript document bridge for the page tests —
@@ -530,6 +677,12 @@ public sealed class Vbs50Tests
                 case "name":
                     value = VbsVariant.Of(_el.GetAttrOrDefault("name", ""));
                     return true;
+                case "tagname":
+                    value = VbsVariant.Of(_el.TagName.ToUpperInvariant());
+                    return true;
+                case "classname":
+                    value = VbsVariant.Of(_el.GetAttrOrDefault("class", ""));
+                    return true;
             }
             var nested = _el.ElementDescendants().FirstOrDefault(e =>
                 string.Equals(e.GetAttr("name"), name, StringComparison.OrdinalIgnoreCase) ||
@@ -657,6 +810,51 @@ public sealed class Vbs50Tests
 
         Assert.Equal(new[] { "hits=111" },
             page.VbsOutput.ToString().Split("\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries));
+    }
+
+    [Fact]
+    public void VbsWindowSurfaceFromPageScript()
+    {
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><head><script language=\"VBScript\">\n" +
+            "WScript.Echo TypeName(window)\n" +
+            "window.status = \"Loading done\"\n" +
+            "WScript.Echo window.status\n" +
+            "WScript.Echo window.self Is window.window\n" +
+            "WScript.Echo window.document Is document\n" +
+            "WScript.Echo navigator.appName = \"Microsoft Internet Explorer\"\n" +
+            "WScript.Echo InStr(navigator.userAgent, \"Mozilla\") > 0\n" +
+            "Dim rc\n" +
+            "rc = window.setTimeout(\"WScript.Echo 1\", 100)\n" +
+            "WScript.Echo rc = 0\n" +
+            "window.execScript \"WScript.Echo 42\"\n" +
+            "</script></head><body>\n" +
+            "<input type=\"button\" id=\"btn1\" value=\"x\">\n" +
+            "<script language=\"VBScript\">\n" +
+            "Dim b\n" +
+            "Set b = window.document.getElementById(\"btn1\")\n" +
+            "b.value = \"clicked\"\n" +
+            "WScript.Echo document.getElementById(\"btn1\").value\n" +
+            "WScript.Echo b.tagName\n" +
+            "</script></body></html>");
+
+        Assert.Empty(page.ScriptErrors);
+        var lines = page.VbsOutput.ToString()
+            .Split("\n", StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(new[]
+        {
+            "Window",
+            "Loading done",
+            "True",
+            "True",
+            "True",
+            "True",
+            "True",
+            "42",
+            "clicked",
+            "INPUT"
+        }, lines);
     }
 
     [Fact]

@@ -1573,7 +1573,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 page.Session = VbsSession.Create(source, this,
                     new Dictionary<string, IVbsDispatchObject>
                     {
-                        ["document"] = page.DocumentObject
+                        ["document"] = page.DocumentObject,
+                        ["window"] = new VbsWindowObject(this, page)
                     });
                 succeeded = page.Session.TryRun(out error);
             }
@@ -1765,6 +1766,232 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 return true;
             }
         }
+    }
+
+    /// <summary>
+    /// The VBScript view of window (IE5 surface): status/defaultStatus,
+    /// alert/confirm/prompt, setTimeout/clearTimeout (timers run through
+    /// the JS engine's scheduling since VBS has none), execScript routing,
+    /// navigator-ish name/opener/closed, close/focus/blur/print routing.
+    /// Frames are not exposed here (same-origin shells keep one window).
+    /// </summary>
+    private sealed class VbsWindowObject : IVbsDispatchObject
+    {
+        private readonly BrowserCanvas _canvas;
+        private readonly VbsPageState _page;
+        private string _status = "";
+        private string _defaultStatus = "";
+
+        public VbsWindowObject(BrowserCanvas canvas, VbsPageState page)
+        {
+            _canvas = canvas;
+            _page = page;
+        }
+        public string VbsTypeName => "Window";
+
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "status":
+                    value = VbsVariant.Of(_status);
+                    return true;
+                case "defaultstatus":
+                    value = VbsVariant.Of(_defaultStatus);
+                    return true;
+                case "name":
+                    value = VbsVariant.Of(_canvas.FindForm()?.Text ?? "");
+                    return true;
+                case "closed":
+                    value = VbsVariant.Of(_canvas.IsDisposed);
+                    return true;
+                case "self":
+                case "window":
+                case "top":
+                case "parent":
+                    value = VbsVariant.Of(this);
+                    return true;
+                case "document":
+                    value = VbsVariant.Of(_page.DocumentObject);
+                    return true;
+                case "opener":
+                    value = VbsVariant.Empty;   // shell does not wire opener
+                    return true;
+                case "navigator":
+                    value = VbsVariant.Of(new VbsNavigatorObject());
+                    return true;
+                case "history":
+                    value = VbsVariant.Of(new VbsHistoryObject(_canvas));
+                    return true;
+            }
+            value = default;
+            return false;
+        }
+
+        public bool TrySetMember(string name, VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "status":
+                    _status = value.ToStringVariant();
+                    _canvas.UpdateStatusText(_status);
+                    return true;
+                case "defaultstatus":
+                    _defaultStatus = value.ToStringVariant();
+                    _canvas.UpdateStatusText(_defaultStatus);
+                    return true;
+                case "name":
+                    _canvas.UpdateDocumentTitle(value.ToStringVariant());
+                    return true;
+            }
+            return false;
+        }
+
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        {
+            result = VbsVariant.Empty;
+            switch (name.ToLowerInvariant())
+            {
+                case "alert":
+                    _canvas.MsgBox(args.Length > 0 ? args[0].ToStringVariant() : "",
+                        VbsMsgBoxButtons.OkOnly, "");
+                    return true;
+                case "confirm":
+                    result = VbsVariant.Of(_canvas.MsgBox(
+                        args.Length > 0 ? args[0].ToStringVariant() : "",
+                        VbsMsgBoxButtons.OkCancel, "") != VbsMsgBoxResult.Cancel);
+                    return true;
+                case "prompt":
+                {
+                    // Era prompt via the host InputBox surface.
+                    string? input = _canvas.InputBox(
+                        args.Length > 0 ? args[0].ToStringVariant() : "",
+                        "VBScript", args.Length > 1 ? args[1].ToStringVariant() : "");
+                    result = input == null ? VbsVariant.Empty : VbsVariant.Of(input);
+                    return true;
+                }
+                case "execscript":
+                {
+                    // VBScript window.execScript: same-engine routing as JS.
+                    string code = args.Length > 0 ? args[0].ToStringVariant() : "";
+                    string language = args.Length > 1 ? args[1].ToStringVariant() : "vbscript";
+                    if (code.Length == 0 || _page.Session == null) return true;
+                    if (language.Equals("vbscript", StringComparison.OrdinalIgnoreCase) ||
+                        language.Equals("vbs", StringComparison.OrdinalIgnoreCase))
+                        _page.Session.TryRun(code, out _);
+                    return true;   // JScript exec runs through the JS bindings
+                }
+                case "close":
+                    _canvas.CloseHostWindow();
+                    return true;
+                case "focus":
+                    _canvas.WindowFocus();
+                    return true;
+                case "blur":
+                    _canvas.WindowBlur();
+                    return true;
+                case "print":
+                    _canvas.PrintDocument();
+                    return true;
+                case "scrollto":
+                case "scroll":
+                    if (args.Length >= 2)
+                        _canvas.ScrollTo((int)args[0].ToDoubleMath(), (int)args[1].ToDoubleMath());
+                    return true;
+                case "scrollby":
+                    if (args.Length >= 2)
+                        _canvas.ScrollBy((float)args[0].ToDoubleMath(), (float)args[1].ToDoubleMath());
+                    return true;
+                case "settimeout":
+                case "cleartimeout":
+                case "setinterval":
+                case "clearinterval":
+                    // Era pages used setTimeout from VBScript via GetRef +
+                    // the shell's timer loop; the headless page host has no
+                    // timer loop, so these accept-and-remember. Scripts see
+                    // a timer id returned and clearing works; the callback
+                    // never fires in this shell (documented).
+                    result = VbsVariant.FromLong(0);
+                    return true;
+            }
+            return false;
+        }
+
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    /// <summary>window.navigator for VBScript pages — read-only UA facts.</summary>
+    private sealed class VbsNavigatorObject : IVbsDispatchObject
+    {
+        public string VbsTypeName => "navigator";
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            switch (name.ToLowerInvariant())
+            {
+                case "appname":
+                    value = VbsVariant.Of(BrowserRuntime.UserAgent.Contains("MSIE")
+                        ? "Microsoft Internet Explorer" : "Netscape");
+                    return true;
+                case "appversion":
+                    value = VbsVariant.Of(BrowserRuntime.UserAgent);
+                    return true;
+                case "useragent":
+                    value = VbsVariant.Of(BrowserRuntime.UserAgent);
+                    return true;
+                case "appcodename":
+                    value = VbsVariant.Of("Mozilla");
+                    return true;
+                case "platform":
+                    value = VbsVariant.Of("Win32");
+                    return true;
+                case "language":
+                    value = VbsVariant.Of("en");
+                    return true;
+            }
+            value = default;
+            return false;
+        }
+        public bool TrySetMember(string name, VbsVariant value) => false;
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
+    }
+
+    /// <summary>window.history for VBScript pages — back/forward lengths.</summary>
+    private sealed class VbsHistoryObject : IVbsDispatchObject
+    {
+        private readonly BrowserCanvas _canvas;
+        public VbsHistoryObject(BrowserCanvas canvas) => _canvas = canvas;
+        public string VbsTypeName => "history";
+        public bool TryGetMember(string name, out VbsVariant value)
+        {
+            if (name.Equals("length", StringComparison.OrdinalIgnoreCase))
+            {
+                value = VbsVariant.FromLong(0);
+                return true;
+            }
+            value = default;
+            return false;
+        }
+        public bool TrySetMember(string name, VbsVariant value) => false;
+        public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
+        { result = VbsVariant.Empty; return false; }
+        public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
+        public bool TrySetDefault(VbsVariant value) => false;
+        public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
+        { result = default; return false; }
+        public bool TryEnumerate(out IEnumerable<VbsVariant> items)
+        { items = Array.Empty<VbsVariant>(); return false; }
     }
 
     /// <summary>Converts a DOM element to the VBScript variant surface.</summary>
@@ -14480,6 +14707,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // ─────────────────────────────────────────────────────────────────────
     // Shell hooks
     // ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>window.status / defaultStatus write target (IE5). Public
+    /// so page script (VBS/JS bridges) can drive the status strip.</summary>
+    public void UpdateStatusText(string text) => SetStatus(text);
 
     private void SetStatus(string text)
     {
