@@ -100,7 +100,7 @@ internal static class IncrementalLayout
 
         // 1 ─ incremental style: re-resolve styles for dirty elements (and
         //     descendants, because inheritance flows downward).
-        RestyleDirty(document, body);
+        RestyleDirty(document, body, viewportWidth);
 
         // 2 ─ incremental boxes: same code path as a full build, adoption
         //     inside GenerateBoxes, then translation of moved frozen boxes.
@@ -230,47 +230,39 @@ internal static class IncrementalLayout
 
     // ── style pass ─────────────────────────────────────────────────────
 
-    private static void RestyleDirty(DomDocument document, DomElement body)
+    private static void RestyleDirty(
+        DomDocument document, DomElement body, float viewportWidth)
     {
-        // Restyle the body itself if marked (its style feeds everything).
-        if (LayoutInvalidation.GetDirty(body) == LayoutDirtyKind.Self)
-            StyleResolver.Resolve(document, 800f);
-        // Per-element incremental resolve: dirty elements + descendants.
+        // A dirty body feeds everything, so one document resolve covers all of it.
+        bool resolvedAll = LayoutInvalidation.GetDirty(body) == LayoutDirtyKind.Self;
+        if (resolvedAll)
+            StyleResolver.Resolve(document, viewportWidth);
+
+        // Resolving an element also resolves its subtree; don't repeat that.
+        var covered = new HashSet<DomElement>();
         foreach (var element in body.ElementDescendants())
         {
-            if (LayoutInvalidation.GetDirty(element) != LayoutDirtyKind.Self)
+            bool inherited = element.Parent is DomElement parent && covered.Contains(parent);
+            bool dirty = LayoutInvalidation.GetDirty(element) == LayoutDirtyKind.Self;
+            if (dirty && !inherited && !resolvedAll)
+            {
+                // No author-rule cache yet: resolve the whole document once.
+                if (!StyleResolver.TryResolveElement(element, document, viewportWidth))
+                {
+                    StyleResolver.Resolve(document, viewportWidth);
+                    resolvedAll = true;
+                }
+                LayoutInvalidation.RestyledElements++;
+            }
+
+            if (!dirty && !inherited)
                 continue;
-            ResolveSubtreeStyle(element, document);
-        }
-    }
 
-    private static bool StyleNeedsRecalc(DomElement element) =>
-        LayoutInvalidation.GetDirty(element) == LayoutDirtyKind.Self;
-
-    private static void ResolveSubtreeStyle(DomElement element, DomDocument document)
-    {
-        // ResolveNode walks children with the parent's computed style; the
-        // public TryResolveElement resolves one element (and the resolver's
-        // ResolveNode recursion below it), which is exactly what an
-        // inheritance-driven subtree restyle needs.
-        float viewportWidth = 800f;
-        if (!StyleResolver.TryResolveElement(element, document, viewportWidth))
-        {
-            // No author-rule cache (first pass) — resolve whole document once.
-            StyleResolver.Resolve(document, viewportWidth);
-            return;
-        }
-
-        LayoutInvalidation.RestyledElements++;
-
-        // The restyle may change properties that inherit (color, font, …):
-        // mark descendants so their own cascade re-runs.  Geometric
-        // inheritance is covered because the box pass re-lays the dirty
-        // element's box, which re-reads the fresh styles of its children.
-        foreach (var child in element.ElementDescendants())
-        {
-            if (LayoutInvalidation.GetDirty(child) == LayoutDirtyKind.Clean)
-                LayoutInvalidation.MarkSelfDirty(child);
+            // Inherited properties may have changed, so the box pass must not
+            // adopt anything below a restyled element.
+            covered.Add(element);
+            if (!dirty)
+                LayoutInvalidation.MarkSelfDirty(element);
         }
     }
 }
