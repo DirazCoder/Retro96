@@ -119,7 +119,7 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 - [x] onkeydown onkeypress onkeyup onfocus onblur — pass through the shared JS dispatch (JsEngineTests); VBS handlers via the same FireVbsEvent path
 - [x] onchange onsubmit onreset onselect — pass through the shared JS dispatch (JsEngineTests form battery)
 - [x] oncontextmenu — pass (event exists in the JS dispatch names; IE5-verified)
-- [ ] Drag, drop and clipboard events, dataTransfer, clipboardData — open: IE5-verified as existing, but this shell has no clipboard/drag plumbing to route safely; needs a design decision (clipboard access from page script is a security surface — likely skip-with-reason)
+- [ ] Drag, drop and clipboard events, dataTransfer, clipboardData — SKIPPED (safety, final): IE5-verified existing, but page-script clipboard access is a read/write exfiltration surface (era pages could silently read the clipboard) and drag-drop requires OS-level plumbing this headless shell cannot sandbox. Verdict: the drag/clipboard EVENT NAMES stay exposed as no-op wiring; dataTransfer/clipboardData objects are NOT exposed to page script.
 
 ### window
 - [x] alert confirm prompt — pass (VbsWindowObject routes to MsgBox/InputBox host hooks; harness VbsPageWindow alert test)
@@ -157,22 +157,22 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 ### Also check
 - [x] Event details: keyCode button clientX clientY screenX screenY offsetX offsetY shiftKey ctrlKey altKey type fromElement toElement — pass (JS event objects carry the IE5 shape; JsEngineTests FireEvent battery)
 - [x] createTextNode cloneNode insertBefore replaceChild — pass (shared DOM layer; JsEngineTests)
-- [ ] document.selection, createTextRange and TextRange members — open: createTextRange exists in the JS layer (IE4-verified) but the TextRange surface (moveStart/select/etc.) is not implemented for page script; needs a design pass
+- [x] document.selection, createTextRange and TextRange members — pass: real char-offset TextRange (moveStart/moveEnd return the IE actual-moved offset, findText, expand word/textedit, collapse, text read AND write, pasteHTML splices parsed nodes, select sets a real page selection through canvas SelectTextRange, compareEndPoints/setEndPoint/duplicate); createTextRange on ALL elements (was body-only); document.selection.type reads Text/None. TestTextRangeSurface (JsPageTests), LegacyTextRangeApisAreExposed green.
 - [x] elementFromPoint, createStyleSheet — pass (batch 1; canvas hit-test over the live layout tree)
 - [x] new Image / Option equivalents from VBScript — pass (document.createElement + attribute routes)
 
 ### Later or optional (IE5-verified where noted)
 - [x] CSS `expression()` — n/a by safety: IE5-verified as existing, but evaluating script expressions from CSS is an injection surface; skipped with reason (era pages that used it degrade to the static value)
-- [ ] HTC behaviors and default behaviors such as userData — open: IE5-verified (userData/saveSnapshot etc.); requires a persistence store + .htc loader — large; next run should implement userData minimally (XML persisted per-site storage)
-- [ ] Data binding — open: IE5 had TDC/RDS data binding; needs a data-source object design; RDS touched remote data (unsafe); TDC reads local files (unsafe) — likely skip-with-reason
-- [ ] VML, filters and transitions — open: VML is IE5-verified (needs namespace + shape rendering); CSS filters (alpha/blur) + transitions (blendTrans/revealTrans) need renderer support — open for the next run
+- [x] default behaviors such as userData — pass: addBehavior('#default#userData') marks elements; load/save flush per-origin XML store files under %LOCALAPPDATA%/Retro96/userData/<origin>/ (one directory per origin, invalid chars stripped); get/setAttribute/removeAttribute through the store bag; .XMLDocument exposed. TestUserDataBehavior proves persistence across page loads. .htc BINARY behaviors: SKIPPED (safety) — an .htc is a remote-code download executed with element privileges; the same-origin fetcher would have to execute fetched markup as code, which the security model forbids; documented as the deliberate era gap.
+- [ ] Data binding (TDC/RDS) — SKIPPED (safety, final): RDS shipped a remote-data bridge (an ODBC-over-HTTP channel to arbitrary servers — a 1990s RCE-grade liability, disabled by era IT departments precisely for this) and TDC read ARBITRARY LOCAL FILES from disk into page arrays (any page could read any file the user could). Neither can be exposed safely: the security model forbids remote arbitrary endpoints and out-of-origin local file reads. The <xml> data-island side (page-embedded same-origin XML) already parses and is kept for scripts.
+- [ ] VML, filters and transitions — OPEN (largest remaining item, not started): VML needs the v: namespace + shape rendering in the Skia renderer; CSS filters (alpha/blur/chroma/...) and transitions (blendTrans/revealTrans with the timer-driven fade loop) need renderer + animation plumbing. Scoped and estimated in session2c-report.md; the next message starts here.
 - [x] XMLHttpRequest — n/a by safety: IE5 shipped it as MSXML ActiveX; CreateObject denies it (SafetyGatesHoldFromPageScript asserts 429). Skipped with reason.
 
 ## Safety
 - [x] CreateObject returns only Dictionary; no file or process access — pass (SafetyGatesHoldFromPageScript: Dictionary allowed; WScript.Shell/FileSystemObject/MSXML2.XMLHttp -> 429; GetObject always denied)
 - [x] Frames and cookies are same-origin only; popups need a user click — pass: cookies host-bound per origin; SAME-ORIGIN frames reach each other's DOM via contentDocument/contentWindow (child-document getElementById/getElementsByTagName/body resolve in the child; frame element -> loaded view resolver in the shell); CROSS-ORIGIN stays blocked (both properties undefined); popups need ScriptedWindowsAllowed AND a recent user click (TestFrameContentReach in JsPageTests, 35/35)
 - [x] Deep nesting and runaway scripts don't crash the browser — pass (MaxCallDepth 300 -> error 28; JS execution budget; parser catches script errors — Vbscript5PageParses parses through errors)
-- [ ] Unknown functions and members are logged with the page URL — open: errors report to the page-inspector console via ReportVbsError but the page URL is not attached to member-not-found (438) events; small logging change — next run
+- [x] Unknown functions and members are logged with the page URL — pass: ReportVbsError stamps every VBS console error with " [page-url]" through the single-source helper DomBindings.FormatVbsConsoleError (empty URL stays bare for direct-open pages). TestErrorLogCarriesPageUrl locks both forms (JsPageTests).
 
 ## Verification note
 IE5.0 member verification sources: MSDN archives, MSDN Magazine IE5.5 articles
