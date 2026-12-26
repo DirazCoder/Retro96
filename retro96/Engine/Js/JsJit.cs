@@ -3495,13 +3495,24 @@ internal static class JsJit
             // the IL eval stack.
             void EmitPinnedElemReadTail(int pi, int opPcOfMiss)
             {
+                // A boolean element may stay unboxed only if a branch consumes
+                // it at once: anywhere else `true` would turn into 1.
+                int next = opPcOfMiss + 1 + JsBytecode.OperandSize((JsOp)_buf[opPcOfMiss]);
+                bool feedsBranch = (JsOp)_buf[next] is JsOp.JmpTrue or JsOp.JmpFalse;
                 var deoptL = _il.DefineLabel();
                 _il.Emit(OpCodes.Ldloc, pinFeLen[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ble, deoptL);
                 _il.Emit(OpCodes.Ldloc, pinPresent[pi]); _il.Emit(OpCodes.Ldloc, _i); _il.Emit(OpCodes.Ldelem, typeof(bool));
                 _il.Emit(OpCodes.Brfalse, deoptL);
                 _il.Emit(OpCodes.Ldloc, pinFe[pi]); _il.Emit(OpCodes.Ldloc, _i); LdelemValue(); _il.Emit(OpCodes.Stloc, _v1);
-                Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Bne_Un, deoptL);
-                Ldloca(_v1); Call(MiGetNumber);
+                var typeOk = _il.DefineLabel();
+                Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, NumT); _il.Emit(OpCodes.Beq, typeOk);
+                if (feedsBranch)
+                {
+                    Ldloca(_v1); Call(MiGetType); _il.Emit(OpCodes.Ldc_I4, (int)JsType.Boolean); _il.Emit(OpCodes.Beq, typeOk);
+                }
+                _il.Emit(OpCodes.Br, deoptL);
+                _il.MarkLabel(typeOk);
+                Ldloca(_v1); Call(feedsBranch ? MiToNumber : MiGetNumber);
                 var doneL = _il.DefineLabel();
                 _il.Emit(OpCodes.Br_S, doneL);
                 _il.MarkLabel(deoptL);
@@ -5329,6 +5340,7 @@ internal static class JsJit
         // + - * / % < > == != ever ran a single compiled instruction, and
         // the 'jit' tier was the bytecode VM plus doomed-compile overhead.
         private static readonly MethodInfo MiGetNumber = typeof(JsValue).GetMethod(nameof(JsValue.GetNumber))!;
+        private static readonly MethodInfo MiToNumber = typeof(JsValue).GetMethod(nameof(JsValue.ToNumber), Type.EmptyTypes)!;
         private static readonly MethodInfo MiToBoolean = typeof(JsValue).GetMethod(nameof(JsValue.ToBoolean))!;
         private static readonly MethodInfo MiFromDouble = typeof(JsValue).GetMethod("From", new[] { typeof(double) })!;
         private static readonly MethodInfo MiFromBool = typeof(JsValue).GetMethod("From", new[] { typeof(bool) })!;
