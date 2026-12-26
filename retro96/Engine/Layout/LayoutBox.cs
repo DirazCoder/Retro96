@@ -70,6 +70,10 @@ public class LayoutBox
     /// out or recurse into it).</summary>
     public bool IsReusedSubtree { get; set; }
 
+    /// <summary>A reused subtree now under a rebuilt parent. Placement moves
+    /// it whole, so later shifts of an ancestor carry it correctly.</summary>
+    public bool MovesAsSubtree { get; set; }
+
     // Spacing (px)
     public float MarginTop, MarginRight, MarginBottom, MarginLeft;
     public float? MarginTopPercent, MarginRightPercent, MarginBottomPercent, MarginLeftPercent;

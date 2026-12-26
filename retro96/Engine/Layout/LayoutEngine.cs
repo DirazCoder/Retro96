@@ -313,10 +313,30 @@ public static class LayoutEngine
             LayoutInvalidation.IsSubtreeDirty(element))
             return null;
         var cached = LayoutInvalidation.ReuseBoxFor(element);
-        if (cached == null || cached.Parent != parentBox)
+        if (cached == null)
             return null;
+        if (cached.Parent == parentBox)
+        {
+            cached.MovesAsSubtree = false;
+            return cached;
+        }
+        if (!CanChangeParent(element, cached, parentBox))
+            return null;
+        cached.Parent = parentBox;
+        cached.MovesAsSubtree = true;
         return cached;
     }
+
+    // Limited to authored widths, which are known before the new parent is laid
+    // out. Percent heights and positioned roots depend on more than width.
+    private static bool CanChangeParent(DomElement element, LayoutBox cached, LayoutBox parentBox) =>
+        cached.Parent is { } oldParent &&
+        parentBox.Element != null && oldParent.Element == parentBox.Element &&
+        parentBox.BoxType == BoxType.Block &&
+        cached.BoxType is BoxType.Block or BoxType.Table &&
+        parentBox.Width > 0f && Math.Abs(oldParent.Width - parentBox.Width) <= 0.01f &&
+        element.Style is { Position: PositionValue.Static,
+            HeightPercent: null, MinHeightPercent: null, MaxHeightPercent: null };
 
     private static float ResolveStyleLength(float? absolute, float? percent, float fallback,
         float containingWidth, bool allowNegative = false)
@@ -1695,8 +1715,17 @@ public static class LayoutEngine
 
             float collapsedMargin = CollapseMargins(prevMarginBottom, child.MarginTop);
 
-            child.X = contentX + child.MarginLeft;
-            child.Y = currentY + collapsedMargin;
+            float placedX = contentX + child.MarginLeft;
+            float placedY = currentY + collapsedMargin;
+            if (child.MovesAsSubtree)
+            {
+                OffsetBoxTree(child, placedX - child.X, placedY - child.Y);
+            }
+            else
+            {
+                child.X = placedX;
+                child.Y = placedY;
+            }
 
             if (child.BoxType == BoxType.Anonymous)
             {
