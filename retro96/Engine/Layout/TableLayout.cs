@@ -472,10 +472,10 @@ public static class TableLayout
                 if (box.Element?.OwnerDocument()?.UsesModernQuirks == true)
                     authoredH -= box.PaddingTop + box.PaddingBottom
                                  + cellBorderTop + cellBorderBottom;
-                if (authoredH > 0f)
-                    box.Height = Math.Max(box.Height, authoredH);
 
-                float outerCellH = box.Height + box.PaddingTop + box.PaddingBottom
+                // box.Height stays at the content height until pass B, which
+                // needs it to know how much room there is for valign.
+                float outerCellH = Math.Max(box.Height, authoredH) + box.PaddingTop + box.PaddingBottom
                                              + cellBorderTop + cellBorderBottom;
 
                 if (cell.RowSpan > 1)
