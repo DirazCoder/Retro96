@@ -7818,8 +7818,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         int stableScore = int.MaxValue;
         bool stableIsLatest = false;
 
-        foreach (var state in states.Distinct())
+        var probeOrder = states.Distinct().ToList();
+        for (int probe = 0; probe < probeOrder.Count; probe++)
         {
+            var state = probeOrder[probe];
             var vp = GetLayoutViewportSizeForScrollbarState(state.Vertical, state.Horizontal, zoom);
             if (vp.Width <= 0 || vp.Height <= 0) continue;
 
@@ -7852,7 +7854,17 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             int score = (state.Vertical ? 1 : 0) + (state.Horizontal ? 1 : 0);
             if (expected.Vertical != state.Vertical || expected.Horizontal != state.Horizontal)
+            {
+                // Every extra probe is a full rebuild (the viewport size
+                // differs), so when the current state fails, try the one its
+                // extent asks for before scanning the rest.
+                if (probe == 0 && probeOrder.IndexOf(expected) is int at && at > 1)
+                {
+                    probeOrder.RemoveAt(at);
+                    probeOrder.Insert(1, expected);
+                }
                 continue;
+            }
 
             if (score < stableScore)
             {
@@ -7865,8 +7877,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 stableIsLatest = true;
             }
 
-            // The current state is probed first and the rest in rising score
-            // order, so the first state that holds is the one to keep.
+            // The first state that holds is kept: the current one, then the
+            // one it asked for, then the rest in rising score order.
             if (stableIsLatest)
                 break;
         }
