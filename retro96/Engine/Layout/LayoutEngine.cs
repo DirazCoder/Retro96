@@ -1407,10 +1407,30 @@ public static class LayoutEngine
             OverflowValue.Hidden or OverflowValue.Auto or OverflowValue.Scroll
                 ? new FloatContext()
                 : inheritedFloats;
+        float authoredHeight = box.Height;
         LayoutBlockChildren(box, containingWidth, containingHeight, childFloats);
 
         ClampHeightToBounds(box, containingHeight);
+
+        if (NeedsVerticalScrollbarRoom(box))
+        {
+            // Whether the bar exists is only known after a first pass, so the
+            // children are laid out again in the narrower space beside it.
+            float width = box.Width;
+            box.Width = Math.Max(0f, width - LayoutBox.ScrollbarSize);
+            box.Height = authoredHeight;
+            LayoutBlockChildren(box, containingWidth, containingHeight, new FloatContext());
+            box.Width = width;
+            ClampHeightToBounds(box, containingHeight);
+        }
     }
+
+    private static bool NeedsVerticalScrollbarRoom(LayoutBox box) =>
+        box.Element is { TagName: not ("html" or "body"), Style: { } style } element &&
+        ReferenceEquals(element.LayoutBox, box) &&
+        (style.Overflow == OverflowValue.Scroll ||
+         style.Overflow == OverflowValue.Auto &&
+         box.GetOverflowScrollMetrics().HasVerticalScrollbar);
 
     internal static float LayoutInlineRun(
         IReadOnlyList<LayoutBox> inlineBoxes, float containerWidth,
