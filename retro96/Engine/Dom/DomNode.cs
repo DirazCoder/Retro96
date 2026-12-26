@@ -73,6 +73,7 @@ public abstract class DomNode
             child.Parent.Children.Remove(child);
         child.Parent = this;
         Children.Add(child);
+        LayoutInvalidation.MarkStructureDirty(this);
         // structure revision: the id/name index rebuilds lazily on the
         // next indexed lookup (removals cannot update it incrementally
         // without a subtree walk, so they mark the index dirty instead).
@@ -122,6 +123,7 @@ public abstract class DomNode
 
         newNode.Parent = this;
         Children.Insert(idx, newNode);
+        LayoutInvalidation.MarkStructureDirty(this);
         if (newNode is DomElement)
         {
             oldDocument?.MarkStructureChanged();
@@ -167,6 +169,8 @@ public abstract class DomNode
         if (Children.Remove(child))
         {
             child.Parent = null;
+            LayoutInvalidation.MarkSelfDirty(child);
+            LayoutInvalidation.MarkStructureDirty(this);
             if (child is DomElement)
                 document?.MarkStructureChanged();
             if (affectsStyles)
@@ -547,6 +551,13 @@ public class DomElement : DomNode
             (TagName == "basefont" &&
              name.Equals("size", StringComparison.OrdinalIgnoreCase)))
             OwnerDocument()?.MarkStyleRulesChanged();
+
+        // Every attribute write can affect presentation (style/class change
+        // computed style; width/height/src/align change box geometry), so the
+        // element needs a restyle and its box re-laid-out.  Marked here, in
+        // the single attribute mutator, so setAttribute, the routed property
+        // writes, the VBScript bridge and the parser all land in one place.
+        LayoutInvalidation.MarkSelfDirty(this);
     }
 
     /// <summary>
@@ -599,6 +610,8 @@ public class DomText : DomNode
             _data = normalized;
             if (Parent is DomElement { TagName: "style" } style)
                 style.OwnerDocument()?.MarkStyleRulesChanged();
+            else if (Parent != null)
+                LayoutInvalidation.MarkSelfDirty(this);
         }
     }
 

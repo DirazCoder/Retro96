@@ -64,6 +64,12 @@ public class LayoutBox
     public float TableGridBottomInset { get; set; }
     public bool IsRunIn { get; set; }
 
+    /// <summary>Incremental layout: this subtree was adopted from the previous
+    /// pass with unchanged layout inputs.  Its geometry is complete and
+    /// document-absolute; placement may only translate it (never re-lay it
+    /// out or recurse into it).</summary>
+    public bool IsReusedSubtree { get; set; }
+
     // Spacing (px)
     public float MarginTop, MarginRight, MarginBottom, MarginLeft;
     public float? MarginTopPercent, MarginRightPercent, MarginBottomPercent, MarginLeftPercent;
