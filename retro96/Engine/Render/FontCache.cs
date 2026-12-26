@@ -13,9 +13,9 @@ namespace Retro96.Engine.Render;
 ///
 /// FACE= fallback chain per the era: each comma-separated family is tried
 /// in order against the installed fonts, generic CSS families map to the shared Skia font catalog
-/// generics, name heuristics catch the common period families ("courier",
-/// "helvetica", "verdana"…), and the platform default (serif) catches the
-/// rest.  Bold/italic variants are resolved or synthesized by SkiaSharp.
+/// generics, missing families are skipped, and the platform default (serif)
+/// applies once the list runs out.  Bold/italic variants are resolved or
+/// synthesized by SkiaSharp.
 /// </summary>
 public class FontCache : IDisposable
 {
@@ -202,19 +202,9 @@ public class FontCache : IDisposable
             case "impact":
                 return TryOwnedFamily("Impact") ?? FontFamily.GenericSerif;
             default:
-                try { return OwnedFamily(name); }
-                catch
-                {
-                    // Loose heuristics for near-miss family names
-                    var lower = name.ToLowerInvariant();
-                    if (lower.Contains("mono") || lower.Contains("courier"))
-                        return FontFamily.GenericMonospace;
-                    if (lower.Contains("sans") || lower.Contains("arial") ||
-                        lower.Contains("helvetica") || lower.Contains("verdana"))
-                        return FontFamily.GenericSansSerif;
-                    // serif / times / georgia / book … and everything else
-                    return FontFamily.GenericSerif;
-                }
+                // Throws for a missing family, so Resolve moves on to the
+                // next name in the list instead of settling for a guess.
+                return OwnedFamily(name);
         }
     }
 
