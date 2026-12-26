@@ -40,6 +40,97 @@ public static class Program
             $"Could not locate testdata/{name} above {AppContext.BaseDirectory}.");
     }
 
+    // ─────────────────────────────────────────────────────────────────
+    // Same-origin frame reach vs cross-origin block (checklist §5)
+    // ─────────────────────────────────────────────────────────────────
+    // ─────────────────────────────────────────────────────────────────
+    // Same-origin frame reach vs cross-origin block (checklist §5)
+    // ─────────────────────────────────────────────────────────────────
+    private static void TestFrameContentReach()
+    {
+        string dir = Path.Combine(Path.GetTempPath(),
+            "jpagetests-frames-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        try
+        {
+            string parentSame = Path.Combine(dir, "parent-same.html");
+            string childSame = Path.Combine(dir, "child-same.html");
+            File.WriteAllText(childSame,
+                "<html><body><p id=\"child-marker\">from-child</p></body></html>");
+            File.WriteAllText(parentSame,
+                "<html><body><iframe id=\"fr\" src=\"child-same.html\" width=\"100\" height=\"50\"></iframe></body></html>");
+
+            // Same-origin: parent file:// + child file:// in the same dir
+            // (the era local model - one origin per directory, matching the
+            // cookie store). The resolver parses the child page for the
+            // frame element, like the shell resolves the loaded FrameView.
+            var page = new PageHarness
+            {
+                FrameContentResolver = frameEl =>
+                {
+                    string src = frameEl.GetAttrOrDefault("src", "");
+                    if (src.Length == 0) return null;
+                    string local = Path.Combine(dir, src);
+                    return File.Exists(local)
+                        ? HtmlParser.Parse(File.ReadAllText(local),
+                            ParsedUrl.Parse("file://" + local), new CookieStore())
+                        : null;
+                }
+            };
+            page.Load(parentSame);
+
+            var fr = page.Document.GetElementByIdFast("fr");
+            var wrapper = DomBindings.WrapElement(fr!, page.State);
+            var contentDoc = wrapper.Get("contentDocument");
+            Check(contentDoc.Type == JsType.Object,
+                "same-origin contentDocument returns the child document object",
+                "type=" + contentDoc.Type);
+            if (contentDoc.Type == JsType.Object)
+            {
+                var getElementById = contentDoc.GetObject().Get("getElementById");
+                Check(getElementById.Type == JsType.Function,
+                    "child document exposes getElementById (real DOM reach)",
+                    "type=" + getElementById.Type);
+                var marker = contentDoc.GetObject().Get("URL");
+                Check(marker.Type == JsType.String &&
+                      marker.GetString().Contains("child-same.html"),
+                    "child document carries its own URL",
+                    "URL=" + (marker.Type == JsType.String ? marker.GetString() : "?"));
+            }
+
+            // Cross-origin: parent file://, child http://other.example.com.
+            var page2 = new PageHarness
+            {
+                FrameContentResolver = frameEl =>
+                {
+                    string src = frameEl.GetAttrOrDefault("src", "");
+                    if (!src.StartsWith("http")) return null;
+                    return HtmlParser.Parse("<html><body><p id='x'>other</p></body></html>",
+                        ParsedUrl.Parse(src), new CookieStore());
+                }
+            };
+            string parentCross = Path.Combine(dir, "parent-cross.html");
+            File.WriteAllText(parentCross,
+                "<html><body><iframe id=\"fr\" src=\"http://other.example.com/child.html\" width=\"100\" height=\"50\"></iframe></body></html>");
+            page2.Load(parentCross);
+
+            var fr2 = page2.Document.GetElementByIdFast("fr");
+            var wrapper2 = DomBindings.WrapElement(fr2!, page2.State);
+            var crossDoc = wrapper2.Get("contentDocument");
+            Check(crossDoc.Type == JsType.Undefined,
+                "cross-origin contentDocument is undefined (blocked)",
+                "type=" + crossDoc.Type);
+            var crossWin = wrapper2.Get("contentWindow");
+            Check(crossWin.Type == JsType.Undefined,
+                "cross-origin contentWindow is undefined (blocked)",
+                "type=" + crossWin.Type);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, true); } catch { }
+        }
+    }
+
     public static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -50,6 +141,7 @@ public static class Program
         TestAcmeScripts();
         TestVoyagerCounterScripts();
         TestFramesetParseContract();
+        TestFrameContentReach();
 
         Console.WriteLine($"\n{(_failed == 0 ? $"ALL {_passed} CHECKS PASS" : _failed + " FAILURES")}");
         return _failed == 0 ? 0 : 1;
@@ -106,6 +198,10 @@ public static class Program
         public DomDocument Document = null!;
         public List<string> ScriptErrors = new();
 
+        /// <summary>Optional frame-element -> child-document resolver,
+        /// copied into the bindings state on Load (same-origin frame reach).</summary>
+        public Func<DomElement, DomDocument?>? FrameContentResolver;
+
         public DomDocument Load(string path)
         {
             string html = File.ReadAllText(path);
@@ -116,7 +212,12 @@ public static class Program
             Interpreter = new JsInterpreter(Scope, null,
                 _ => { }, _ => { });
             Interpreter.RegisterRuntimeBuiltins();
-            State = new DocumentBindingsState { Interpreter = Interpreter, Canvas = Canvas };
+            State = new DocumentBindingsState
+            {
+                Interpreter = Interpreter,
+                Canvas = Canvas,
+                FrameContentResolver = FrameContentResolver
+            };
             Interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, State);
 
             Document = HtmlParser.Parse(html, url, new CookieStore(),
