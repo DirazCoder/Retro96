@@ -14420,6 +14420,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
 
+        using var timing = Retro96.DebugLog.Time("js-tick");
+
         // A modal dialog inside a timer re-enters this tick; only the outer one flushes.
         bool outerBatch = !_batchingReflow;
         _batchingReflow = true;
