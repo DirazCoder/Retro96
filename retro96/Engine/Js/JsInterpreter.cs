@@ -250,8 +250,34 @@ public class JsInterpreter
     {
         if (_attachEventHandlers.TryGetValue(element, out var byEvent) &&
             byEvent.TryGetValue(normalizedEvent, out var list))
-            return list;
+            return list.ToArray();   // a handler may detach itself mid-dispatch
         return Array.Empty<JsValue>();
+    }
+
+    // window is not a DomElement, so its attachEvent handlers live apart.
+    private readonly List<(string Event, JsValue Handler)> _windowHandlers = new();
+
+    internal void AttachWindowHandler(string eventName, JsValue handler) =>
+        _windowHandlers.Add((NormalizeEventKey(eventName), handler));
+
+    internal bool DetachWindowHandler(string eventName, JsValue handler)
+    {
+        string key = NormalizeEventKey(eventName);
+        int i = _windowHandlers.FindIndex(h => h.Event == key && h.Handler.StrictEquals(handler));
+        if (i < 0) return false;
+        _windowHandlers.RemoveAt(i);
+        return true;
+    }
+
+    /// <summary>Runs window.on&lt;event&gt;, then the window.attachEvent registrations.</summary>
+    public void FireWindowEvent(JsObject window, string eventName)
+    {
+        string key = NormalizeEventKey(eventName);
+        var thisValue = JsValue.FromObject(window);
+        var attached = _windowHandlers.Where(h => h.Event == key).Select(h => h.Handler).ToArray();
+        CallHandler(window.Get(key), thisValue);
+        foreach (var handler in attached)
+            CallHandler(handler, thisValue);
     }
 
     // Timer registry — ids are handed to script and used by clearTimeout
