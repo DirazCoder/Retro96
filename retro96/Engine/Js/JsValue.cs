@@ -830,7 +830,7 @@ public class JsObject
         index < uint.MaxValue &&
         index.ToString(CultureInfo.InvariantCulture) == name;
 
-    public bool Has(string name)
+    public virtual bool Has(string name)
     {
         if (Class == "Array" && IsElementIndex(name, out uint idx))
         {
@@ -850,7 +850,7 @@ public class JsObject
         return false;
     }
 
-    public bool HasOwn(string name)
+    public virtual bool HasOwn(string name)
     {
         if (Class == "Array" && IsElementIndex(name, out uint idx))
         {

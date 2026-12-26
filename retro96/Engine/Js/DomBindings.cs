@@ -3099,16 +3099,19 @@ public static class DomBindings
             _scope = scope ?? new JsScope();
             _state = state;
             Class = "Element";
-
-            // Keep the legacy DOM methods as own properties as well as virtual
-            // Get() members. This matters for JS code that first probes the
-            // member (`if (el.setAttribute)`) before calling it. Some old DOM
-            // code paths only inspect the wrapper's own property map.
-            Properties["setAttribute"] = MakeSetAttributeFunction();
-            Properties["getAttribute"] = MakeGetAttributeFunction();
         }
 
         public DomElement Element => _element;
+
+        // Built on first read: most elements in a large page never have a method called.
+        private JsValue? _setAttribute, _getAttribute, _appendChild;
+
+        // `in` and hasOwnProperty must still see these before anything has read them.
+        private static bool IsLazyOwnMethod(string name) =>
+            name is "setAttribute" or "getAttribute";
+
+        public override bool Has(string name) => IsLazyOwnMethod(name) || base.Has(name);
+        public override bool HasOwn(string name) => IsLazyOwnMethod(name) || base.HasOwn(name);
 
         /// <summary>True when this wrapper's owner document and the frame's
         /// document share an origin. file:// pages share one origin when
@@ -3734,9 +3737,9 @@ public static class DomBindings
             // element.setAttribute` and `typeof element.getAttribute` are
             // always functions, matching the legacy DOM surface.
             if (string.Equals(name, "setAttribute", StringComparison.OrdinalIgnoreCase))
-                return MakeSetAttributeFunction();
+                return _setAttribute ??= MakeSetAttributeFunction();
             if (string.Equals(name, "getAttribute", StringComparison.OrdinalIgnoreCase))
-                return MakeGetAttributeFunction();
+                return _getAttribute ??= MakeGetAttributeFunction();
             // insertAdjacentHTML is an IE4-era surface — expose it only on
             // IE-compatible profiles so typeof checks don't lie in NN mode.
             if (string.Equals(name, "insertAdjacentHTML", StringComparison.OrdinalIgnoreCase) &&
@@ -4301,7 +4304,7 @@ public static class DomBindings
             // at runtime. Elements AND text nodes (document.createTextNode)
             // are accepted as children.
             if (name == "appendChild")
-                return JsValue.FromFunction(new JsFunction((self, args) =>
+                return _appendChild ??= JsValue.FromFunction(new JsFunction((self, args) =>
                 {
                     if (args.Length == 0) return JsValue.Null;
                     var child = UnwrapNodeArg(args[0]);
