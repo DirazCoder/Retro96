@@ -188,7 +188,7 @@ public static class StyleResolver
         float effectiveViewportWidth =
             viewportWidth ?? current?.ViewportWidth ?? 800f;
         var rules = ReadAuthorRules(doc, effectiveViewportWidth);
-        var index = new AuthorRuleIndex(rules, doc);
+        var index = new AuthorRuleIndex(rules);
         CacheHoverRules(doc, rules, effectiveViewportWidth);
         var entry = new AuthorRuleEntry(
             index, doc.StyleRulesRevision, doc.MediaType,
@@ -285,7 +285,7 @@ public static class StyleResolver
         var authorRules = ReadAuthorRules(doc, viewportWidth);
 
         CacheHoverRules(doc, authorRules, viewportWidth);
-        var ruleIndex = new AuthorRuleIndex(authorRules, doc);
+        var ruleIndex = new AuthorRuleIndex(authorRules);
         lock (HoverRuleCacheLock)
         {
             AuthorRuleCache.Remove(doc);
@@ -678,11 +678,13 @@ public static class StyleResolver
 
     private sealed class AuthorRuleIndex
     {
-        private readonly Dictionary<string, CssRule[]> _rulesByTag;
+        private readonly (CssRule Rule, HashSet<string>? Tags)[] _rules;
+        // Filled on demand: scripts create tags the page didn't have at load.
+        private readonly Dictionary<string, CssRule[]> _rulesByTag = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _importantProperties;
         private readonly CssSelector[] _siblingSelectors;
 
-        public AuthorRuleIndex(IReadOnlyList<CssRule> rules, DomDocument document)
+        public AuthorRuleIndex(IReadOnlyList<CssRule> rules)
         {
             _siblingSelectors = rules
                 .SelectMany(rule => rule.Selectors)
@@ -696,58 +698,34 @@ public static class StyleResolver
                 .Select(declaration => declaration.Property)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            var tags = document.ElementDescendants()
-                .Select(element => element.TagName)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            var candidates = tags.ToDictionary(
-                tag => tag,
-                _ => new List<CssRule>(),
-                StringComparer.OrdinalIgnoreCase);
+            _rules = rules.Select(rule => (rule, SubjectTags(rule))).ToArray();
+        }
 
-            foreach (var rule in rules)
+        // null means the rule can match any tag.
+        private static HashSet<string>? SubjectTags(CssRule rule)
+        {
+            var subjectTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var selector in rule.Selectors)
             {
-                var subjectTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                bool canMatchAnyTag = false;
-
-                foreach (var selector in rule.Selectors)
+                bool hasSubjectType = false;
+                for (int i = selector.Parts.Count - 1; i >= 0; i--)
                 {
-                    bool hasSubjectType = false;
-                    for (int i = selector.Parts.Count - 1; i >= 0; i--)
+                    var part = selector.Parts[i];
+                    if (part.Kind is PartType.Descendant or PartType.Child or
+                        PartType.AdjacentSibling or PartType.GeneralSibling)
+                        break;
+
+                    if (part.Kind == PartType.Type && !string.IsNullOrEmpty(part.Value))
                     {
-                        var part = selector.Parts[i];
-                        if (part.Kind is PartType.Descendant or PartType.Child or
-                            PartType.AdjacentSibling or PartType.GeneralSibling)
-                            break;
-
-                        if (part.Kind == PartType.Type && !string.IsNullOrEmpty(part.Value))
-                        {
-                            subjectTags.Add(part.Value);
-                            hasSubjectType = true;
-                        }
+                        subjectTags.Add(part.Value);
+                        hasSubjectType = true;
                     }
-
-                    if (!hasSubjectType)
-                        canMatchAnyTag = true;
                 }
 
-                if (canMatchAnyTag)
-                {
-                    foreach (var candidateList in candidates.Values)
-                        candidateList.Add(rule);
-                }
-                else
-                {
-                    foreach (var tag in subjectTags)
-                        if (candidates.TryGetValue(tag, out var candidateList))
-                            candidateList.Add(rule);
-                }
+                if (!hasSubjectType)
+                    return null;
             }
-
-            _rulesByTag = candidates.ToDictionary(
-                entry => entry.Key,
-                entry => entry.Value.ToArray(),
-                StringComparer.OrdinalIgnoreCase);
+            return subjectTags;
         }
 
         public bool HasSiblingSelectors => _siblingSelectors.Any();
@@ -820,8 +798,15 @@ public static class StyleResolver
             return false;
         }
 
-        public IReadOnlyList<CssRule> ForTag(string tag) =>
-            _rulesByTag.TryGetValue(tag, out var rules) ? rules : Array.Empty<CssRule>();
+        public IReadOnlyList<CssRule> ForTag(string tag)
+        {
+            if (!_rulesByTag.TryGetValue(tag, out var rules))
+                _rulesByTag[tag] = rules = _rules
+                    .Where(entry => entry.Tags?.Contains(tag) != false)
+                    .Select(entry => entry.Rule)
+                    .ToArray();
+            return rules;
+        }
 
         public bool HasImportantDeclaration(string property) =>
             _importantProperties.Contains(property);
