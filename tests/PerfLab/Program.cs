@@ -28,7 +28,9 @@ string html = File.ReadAllText(page);
 Console.WriteLine($"PerfLab {mode}: {Path.GetFileName(page)} {vw}x{vh}, {frames} frames");
 
 if (mode == "bench") return Bench(page, html, frames, vw, vh, tickMs);
-if (mode == "diff") return Diff(page, html, frames, vw, vh, outDir);
+string diffMode = Environment.GetEnvironmentVariable("RETRO96_DIFF_MODE") ?? "full";
+if (mode == "diff") return Diff(page, html, frames, vw, vh, outDir,
+    diffMode == "notiles", diffMode == "chunksonly");
 Console.WriteLine("unknown mode (bench|diff)");
 return 2;
 
@@ -37,6 +39,8 @@ return 2;
 static int Bench(string page, string html, int frames, int vw, int vh, int tickMs = 60)
 {
     var rig = new PageRig(vw, vh);
+    bool baseOnly = Environment.GetEnvironmentVariable("RETRO96_DIFF_MODE") == "baseonly";
+    rig.SuppressLayersInChunksOnly = baseOnly;
     rig.Load(html, "file://" + Path.GetFullPath(page));
 
     // Warm-up: 5 frames so fonts/images/layout reach steady state.
@@ -82,10 +86,16 @@ static int Bench(string page, string html, int frames, int vw, int vh, int tickM
 
 // ── diff ─────────────────────────────────────────────────────────────
 
-static int Diff(string page, string html, int frames, int vw, int vh, string outDir)
+static int Diff(string page, string html, int frames, int vw, int vh, string outDir,
+                bool noTiles = false, bool chunksOnly = false)
 {
     Directory.CreateDirectory(outDir);
+    bool compositorOn = Environment.GetEnvironmentVariable("RETRO96_COMPOSITE_LAYERS") == "1";
+    Console.WriteLine($"[diag] diff running with compositor={(compositorOn ? "ON" : "OFF")}" +
+                      (noTiles ? " [NO TILES]" : "") + (chunksOnly ? " [CHUNKS ONLY]" : ""));
     var rig = new PageRig(vw, vh);
+    bool baseOnly = Environment.GetEnvironmentVariable("RETRO96_DIFF_MODE") == "baseonly";
+    rig.SuppressLayersInChunksOnly = baseOnly;
     rig.Load(html, "file://" + Path.GetFullPath(page));
 
     int worst = 0;
@@ -95,8 +105,19 @@ static int Diff(string page, string html, int frames, int vw, int vh, string out
         rig.RunFrame(t);
         // Compare what the compositor produced vs a full re-render of the
         // current tree (the ground-truth non-layered renderer output).
-        using SKBitmap composited = rig.RenderComposited(vw, vh);
-        using SKBitmap reference = rig.RenderReference(vw, vh);
+        using SKBitmap composited = (chunksOnly || baseOnly)
+            ? rig.RenderChunksOnly(vw, vh)
+            : noTiles
+                ? rig.RenderCompositedDirect(vw, vh)
+                : rig.RenderComposited(vw, vh);
+        using SKBitmap reference = (chunksOnly || baseOnly)
+            ? rig.RenderPagePictureReference(vw, vh)
+            : rig.RenderReference(vw, vh);
+        if (Environment.GetEnvironmentVariable("RETRO96_DIFF_SAVEALL") == "1")
+        {
+            Save(composited, Path.Combine(outDir, $"composited-f{f}.png"));
+            Save(reference, Path.Combine(outDir, $"reference-f{f}.png"));
+        }
         int diff = CountDiffPixels(composited, reference, out int worstDelta);
         worst = Math.Max(worst, diff);
         Console.WriteLine($"frame {f,3}: diff pixels = {diff,6}  (max channel delta {worstDelta})");

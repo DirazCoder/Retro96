@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  .trail { position: absolute; width: 12px; height: 12px; left: 0px; top: 0px; }
+  #trail1 { background: #ff0000; z-index: 1; }
+  #trail2 { background: #00ff00; z-index: 1; }
+</style>
+</head>
+<body bgcolor="#000030">
+<h2>Trail only</h2>
+<div id="trail1" class="trail"></div>
+<div id="trail2" class="trail"></div>
+<script>
+var trail = [document.getElementById("trail1"), document.getElementById("trail2")];
+var spots = [{x:40,y:200},{x:80,y:220}];
+function moveTrail()
+{
+  var head = spots[0];
+  for (var k = spots.length - 1; k > 0; k--) spots[k] = spots[k-1];
+  head.x = 40 + (head.x - 39) % 300;
+  head.y = 200 + Math.abs(Math.sin(head.x / 40)) * 100;
+  spots[0] = head;
+  for (var m = 0; m < trail.length; m++)
+  {
+    trail[m].style.left = spots[m].x + "px";
+    trail[m].style.top = spots[m].y + "px";
+  }
+}
+setInterval(moveTrail, 60);
+</script>
+</body>
+</html>

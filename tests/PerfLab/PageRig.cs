@@ -493,18 +493,202 @@ public sealed class PageRig
     public SKBitmap RenderReference(int width, int height)
     {
         Renderer.AnimationClockOverride = FrameClock;
+        if (System.Diagnostics.Debugger.IsAttached) { }
+        // trace: where is the table now?
+        if (RootBox != null)
+        {
+            var tbl = RootBox.Descendants().FirstOrDefault(b => b.Element?.TagName == "table");
+            if (tbl != null)
+            {
+                var cell = tbl.Descendants().FirstOrDefault(b => b.Element?.TagName == "th");
+                var row = tbl.Descendants().FirstOrDefault(b => b.Element?.TagName == "tr");
+                var grid = tbl.Children.FirstOrDefault();
+                Console.WriteLine($"[trace] f={_frameIndex} table X={tbl.X:F1} W={tbl.Width:F1} " +
+                    $"grid X={grid?.X ?? -1:F1} W={grid?.Width ?? -1:F1} " +
+                    $"row X={row?.X ?? -1:F1} th X={cell?.X ?? -1:F1} thW={cell?.Width ?? -1:F1}");
+            }
+        }
         var bmp = new SKBitmap(new SKImageInfo(width, height,
             SKColorType.Bgra8888, SKAlphaType.Premul));
         using var surface = SKSurface.Create(bmp.Info, bmp.GetPixels(), bmp.RowBytes);
         var cvs = surface.Canvas;
         cvs.Clear(SKColors.White);
         if (RootBox != null)
+        {
             _renderer.RenderToCanvas(cvs, RootBox, Document, _fontCache, _imageCache,
                 width, height, 0f, 0f, null, true);
+            // The shell's on-screen composition includes the two overlay
+            // passes over the page; the reference must match what the user
+            // sees, not the bare document render.
+            var overlays = Renderer.CollectOverlayBoxes(RootBox);
+            Renderer.PaintLegacyTableBorders(cvs, RootBox, overlays);
+            Renderer.PaintNativeControlBorders(cvs, RootBox);
+        }
         return bmp;
     }
 
     /// <summary>The composited surface produced by RunFrame — what the user sees.</summary>
+    /// <summary>Merged chunks picture alone (compositor ON) vs the shell's
+    /// monolithic page picture with the same skip flags (compositor OFF).
+    /// Isolates chunk-decomposition errors from layer/tile artifacts.</summary>
+    public bool SuppressLayersInChunksOnly;
+
+    public SKBitmap RenderChunksOnly(int width, int height)
+    {
+        Renderer.AnimationClockOverride = FrameClock;
+        var bmp = new SKBitmap(new SKImageInfo(width, height,
+            SKColorType.Bgra8888, SKAlphaType.Premul));
+        using var surface = SKSurface.Create(bmp.Info, bmp.GetPixels(), bmp.RowBytes);
+        var cvs = surface.Canvas;
+        cvs.Clear(SKColors.White);
+        if (_rootDisplayList != null)
+        {
+            cvs.DrawPicture(_rootDisplayList);
+            // Promoted layers replace their participant chunks in the page
+            // representation — include their blits (unless suppressed to
+            // isolate base-chunk bugs).
+            if (!SuppressLayersInChunksOnly && UseCompositor && _compositor != null)
+                _compositor.PaintLayers(cvs);
+        }
+        return bmp;
+    }
+
+    /// <summary>The shell's monolithic page picture (skip animated/images/
+    /// fixed), rendered fresh — the pixel-exact target of the chunks.</summary>
+    public SKBitmap RenderPagePictureReference(int width, int height)
+    {
+        Renderer.AnimationClockOverride = FrameClock;
+        var bmp = new SKBitmap(new SKImageInfo(width, height,
+            SKColorType.Bgra8888, SKAlphaType.Premul));
+        using var surface = SKSurface.Create(bmp.Info, bmp.GetPixels(), bmp.RowBytes);
+        var cvs = surface.Canvas;
+        cvs.Clear(SKColors.White);
+        if (RootBox != null)
+        {
+            float w = Math.Max(1f, Math.Max(RootBox.Width, width));
+            float h = Math.Max(1f, Math.Max(RootBox.Height, height));
+            _renderer.RenderToCanvas(cvs, RootBox, Document, _fontCache, _imageCache,
+                w, h, 0f, 0f, null, true, showBoxOutlines: false, null,
+                renderScale: 1f, clearBackground: true, gpuContext: null,
+                skipAnimatedContent: true, skipAnimatedImages: true,
+                skipFixedPositioned: true);
+        }
+        return bmp;
+    }
+
+    /// <summary>Same as RenderComposited but draws the merged picture
+    /// directly (no tiles) — isolates tile-seam artifacts.</summary>
+    public SKBitmap RenderCompositedDirect(int width, int height)
+    {
+        Renderer.AnimationClockOverride = FrameClock;
+        var bmp = new SKBitmap(new SKImageInfo(width, height,
+            SKColorType.Bgra8888, SKAlphaType.Premul));
+        using var surface = SKSurface.Create(bmp.Info, bmp.GetPixels(), bmp.RowBytes);
+        var cvs = surface.Canvas;
+        cvs.Clear(SKColors.White);
+        if (_rootDisplayList != null)
+        {
+            if (UseCompositor && _compositor != null)
+            {
+                // tiles + overlays + layers + animated + fixed, no tiling
+                _compositor.PaintLayers(cvs);
+            }
+            cvs.DrawPicture(_rootDisplayList);
+            if (UseCompositor && _compositor != null)
+                _compositor.PaintLayers(cvs);
+            if (_overlayBoxes == null && RootBox != null)
+                _overlayBoxes = Renderer.CollectOverlayBoxes(RootBox);
+            if (RootBox != null)
+            {
+                Renderer.PaintLegacyTableBorders(cvs, RootBox, _overlayBoxes);
+                Renderer.PaintNativeControlBorders(cvs, RootBox);
+                foreach (var box in _animatedSubtrees)
+                {
+                    if (box.Width <= 0f || box.Height <= 0f) continue;
+                    _renderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
+                        _fontCache, _imageCache, null, true, null);
+                }
+                // RepaintLayersAbove: animated content painted over the page
+                // must not cover participants stacked above it (the shell
+                // does exactly this after its animated pass).
+                if (UseCompositor && _compositor != null)
+                    _compositor.RepaintLayersAboveAnimated(cvs, _animatedSubtrees,
+                        box => _renderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
+                            _fontCache, _imageCache, null, true, null));
+                else
+                    RepaintLayersAboveStatic(cvs, _animatedSubtrees);
+                foreach (var box in _animatedImages)
+                {
+                    if (box.Width <= 0f || box.Height <= 0f) continue;
+                    _renderer.RenderAnimatedImageToCanvas(cvs, box, Document,
+                        _imageCache, _fontCache);
+                }
+                _renderer.RenderFixedToCanvas(cvs, RootBox, Document,
+                    _fontCache, _imageCache, width, height, 0f, 0f, null, true, null,
+                    gpuContext: null, fixedBoxes: _fixedBoxes);
+            }
+        }
+        return bmp;
+    }
+
+    /// <summary>The shell's RepaintLayersAbove (BrowserCanvas), for the
+    /// flag-OFF rig path: re-paint positioned participants above each
+    /// animated box, clipped to the animated area.</summary>
+    private void RepaintLayersAboveStatic(SKCanvas cvs, List<LayoutBox> animated)
+    {
+        if (animated.Count == 0 || RootBox == null) return;
+        var layers = Renderer.OverlayLayers(RootBox)
+            .Where(l => l.Element?.Style?.Position != PositionValue.Fixed)
+            .OrderBy(StackLevelOf)
+            .ToList();
+        if (layers.Count == 0) return;
+
+        foreach (var box in animated)
+        {
+            if (box.Width <= 0f || box.Height <= 0f) continue;
+            int level = StackLevelOf(box);
+            bool boxInLayer = layers.Any(l => BoxContains(l, box));
+            var area = box.BorderRect;
+            foreach (var layer in layers)
+            {
+                if (BoxContains(layer, box) || BoxContains(box, layer)) continue;
+                if (layers.Any(outer => outer != layer && BoxContains(outer, layer))) continue;
+                int layerLevel = StackLevelOf(layer);
+                if (layerLevel < level || (layerLevel == level && boxInLayer)) continue;
+                var rect = layer.BorderRect;
+                if (rect.Right <= area.Left || rect.Left >= area.Right ||
+                    rect.Bottom <= area.Top || rect.Top >= area.Bottom)
+                    continue;
+                int state = cvs.Save();
+                try
+                {
+                    cvs.ClipRect(SKRect.Create(area.Left, area.Top,
+                        area.Right - area.Left, area.Bottom - area.Top));
+                    _renderer.RenderAnimatedBoxToCanvas(cvs, layer, Document,
+                        _fontCache, _imageCache, null, true, null);
+                }
+                finally { cvs.RestoreToCount(state); }
+            }
+        }
+    }
+
+    private static bool BoxContains(LayoutBox outer, LayoutBox inner)
+    {
+        for (var node = inner; node != null; node = node.Parent)
+            if (ReferenceEquals(node, outer)) return true;
+        return false;
+    }
+
+    private static int StackLevelOf(LayoutBox box)
+    {
+        int level = 0;
+        for (var node = box; node != null; node = node.Parent)
+            if (node.Element?.Style is { } style && style.Position != PositionValue.Static &&
+                style.ZIndex != 0 && ReferenceEquals(node.Element.LayoutBox, node))
+                level = style.ZIndex;
+        return level;
+    }
+
     public SKBitmap RenderComposited(int width, int height)
     {
         Renderer.AnimationClockOverride = FrameClock;
@@ -530,6 +714,15 @@ public sealed class PageRig
                     _renderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
                         _fontCache, _imageCache, null, true, null);
                 }
+                // RepaintLayersAbove: animated content painted over the page
+                // must not cover participants stacked above it (the shell
+                // does exactly this after its animated pass).
+                if (UseCompositor && _compositor != null)
+                    _compositor.RepaintLayersAboveAnimated(cvs, _animatedSubtrees,
+                        box => _renderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
+                            _fontCache, _imageCache, null, true, null));
+                else
+                    RepaintLayersAboveStatic(cvs, _animatedSubtrees);
                 foreach (var box in _animatedImages)
                 {
                     if (box.Width <= 0f || box.Height <= 0f) continue;
@@ -543,6 +736,10 @@ public sealed class PageRig
         }
         return bmp;
     }
+
+    /// <summary>The shell's RepaintLayersAbove (BrowserCanvas), for the
+    /// flag-OFF rig path: re-paint positioned participants above each
+    /// animated box, clipped to the animated area.</summary>
 
     public void InvalidateDisplayLists()
     {

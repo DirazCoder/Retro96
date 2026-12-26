@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  .star { position: absolute; width: 9px; height: 9px; left: 0px; top: 0px; }
+</style>
+</head>
+<body bgcolor="#000030">
+<h2>Stars only</h2>
+<script>
+var stars = [];
+for (var s = 0; s < 12; s++)
+{
+  var d = document.createElement("div");
+  d.className = "star";
+  d.id = "star" + s;
+  d.style.left = (s % 6) * 100 + 10 + "px";
+  d.style.top = 300 + Math.floor(s / 6) * 50 + "px";
+  d.style.background = s % 2 ? "#ffffff" : "#8080ff";
+  document.body.appendChild(d);
+  stars.push(d);
+}
+var phase = 0;
+function twinkle()
+{
+  for (var t = 0; t < stars.length; t++)
+    stars[t].style.background = ((t + phase) % 3) ? "#8080ff" : "#ffff00";
+  phase++;
+}
+setInterval(twinkle, 60);
+</script>
+</body>
+</html>

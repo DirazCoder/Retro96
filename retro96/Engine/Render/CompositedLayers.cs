@@ -365,6 +365,42 @@ public sealed class CompositedPageCache : IDisposable
 
     // ── content fingerprints ──────────────────────────────────────────
 
+    /// <summary>Geometry+style fingerprint of the base flow: the root tree
+    /// with participant subtrees (and fixed/marquee boxes, which paint in
+    /// their own passes) excluded. Detects paint-time geometry changes the
+    /// dirty flags never see (TableLayout grid adjustments).</summary>
+    private static long BaseFlowKey(LayoutBox root, HashSet<LayoutBox> participants)
+    {
+        long key = 17;
+        int visited = 0;
+        AccumulateBase(root, ref key, ref visited);
+        return key;
+
+        void AccumulateBase(LayoutBox current, ref long key, ref int visited)
+        {
+            if (visited++ > 8192) return;
+            if (participants.Contains(current)) return;               // own chunk
+            if (current.EffectiveStyle?.Position == PositionValue.Fixed ||
+                current.Element?.TagName is "marquee" or "blink")
+                return;                                               // own pass
+            var rect = current.BorderRect;
+            key = key * 31 + rect.Left.GetHashCode();
+            key = key * 31 + rect.Top.GetHashCode();
+            key = key * 31 + rect.Width.GetHashCode();
+            key = key * 31 + rect.Height.GetHashCode();
+            key = key * 31 + (current.TextRun?.GetHashCode(StringComparison.Ordinal) ?? 0);
+            var style = current.StyleOverride ?? current.Element?.Style;
+            if (style != null)
+            {
+                key = key * 31 + style.BackgroundColor.GetHashCode();
+                key = key * 31 + (int)style.Visibility;
+                key = key * 31 + style.Color.GetHashCode();
+            }
+            foreach (var child in current.Children)
+                AccumulateBase(child, ref key, ref visited);
+        }
+    }
+
     /// <summary>Paint-relevant fingerprint of a subtree: geometry RELATIVE
     /// to the subtree's own origin (a pure move keeps the key stable — that
     /// is what makes layer content reusable across moves), plus style bits,
@@ -380,7 +416,7 @@ public sealed class CompositedPageCache : IDisposable
         static void Accumulate(LayoutBox current, ref long key, ref int visited,
             SKPoint origin, DomElement? hovered, DomElement? focused)
         {
-            if (visited++ > 192) return;
+            if (visited++ > 4096) return;
             var rect = current.BorderRect;
             key = key * 31 + (rect.Left - origin.X).GetHashCode();
             key = key * 31 + (rect.Top - origin.Y).GetHashCode();
@@ -536,9 +572,10 @@ public sealed class CompositedPageCache : IDisposable
             }
             if (_layers.ContainsKey(chunk.Element)) { chunk.Dirty = false; continue; }
 
-            var obr = chunk.Owner!.BorderRect;
-            var origin = new SKPoint(obr.X, obr.Y);
-            long key = SubtreeKey(chunk.Owner, origin, hoveredElement, focusedElement);
+            // ABSOLUTE coordinates in the key: a moved chunk re-records
+            // (its picture replays at absolute page coordinates).
+            long key = SubtreeKey(chunk.Owner, new SKPoint(0f, 0f),
+                hoveredElement, focusedElement);
             chunk.Dirty = chunk.Picture == null || chunk.Dirty || key != chunk.StyleKey ||
                           forcedDirtyElements?.Contains(chunk.Element) == true;
         }
@@ -571,6 +608,17 @@ public sealed class CompositedPageCache : IDisposable
         if (MathF.Abs(_lastBaseExtent.Width - rootBox.Width) > 0.01f ||
             MathF.Abs(_lastBaseExtent.Height - rootBox.Height) > 0.01f)
             return true;
+        // Geometry fingerprint of the BASE FLOW (participants excluded):
+        // some engine paths adjust table grids during paint (TableLayout),
+        // invisible to the DOM dirty flags. Any change re-records the base.
+        var participants = new HashSet<LayoutBox>(
+            _chunks.Where(c => c.Owner != null).Select(c => c.Owner!));
+        long geometryKey = BaseFlowKey(rootBox, participants);
+        if (geometryKey != _lastBaseGeometryKey)
+        {
+            _lastBaseGeometryKey = geometryKey;
+            return true;
+        }
         // The move fast paths leave style-dirty flags set forever (the
         // shell never runs layout to clear them), so IsDocumentDirty alone
         // false-positives every frame. Instead: the base chunk depends on
@@ -612,6 +660,7 @@ public sealed class CompositedPageCache : IDisposable
     }
 
     private string? _baseDirtyReason;
+    private long _lastBaseGeometryKey;
 
     private void SyncChunkList(List<LayoutBox> ordered)
     {
@@ -796,8 +845,13 @@ public sealed class CompositedPageCache : IDisposable
         var canvas = recorder.BeginRecording(recordBounds);
         if (chunk.Owner == null)
         {
+            // EXACTLY the shell's page-picture flags: animated content,
+            // animated images and fixed boxes paint in their own per-frame
+            // passes over the tiles, so the cached picture skips them.
             _renderer.RecordBaseChunk(canvas, rootBox, document, fonts, images,
-                viewportWidth, viewportHeight, hoveredElement, blinkVisible, focusedElement);
+                viewportWidth, viewportHeight, hoveredElement, blinkVisible, focusedElement,
+                skipAnimatedContent: true, skipAnimatedImages: true,
+                skipFixedPositioned: true);
         }
         else
         {
@@ -808,7 +862,7 @@ public sealed class CompositedPageCache : IDisposable
         chunk.Bounds = chunk.Owner == null ? recordBounds : SubtreeBounds(chunk.Owner);
         chunk.StyleKey = chunk.Owner == null
             ? 0
-            : SubtreeKey(chunk.Owner, new SKPoint(chunk.Owner.BorderRect.X, chunk.Owner.BorderRect.Y), hoveredElement, focusedElement);
+            : SubtreeKey(chunk.Owner, new SKPoint(0f, 0f), hoveredElement, focusedElement);
         chunk.Dirty = false;
     }
 
@@ -917,6 +971,10 @@ public sealed class CompositedPageCache : IDisposable
             float destY = origin.Y + local.Top;
             if (local.Width <= 0 || local.Height <= 0) continue;
 
+            if (CompositorFlags.DebugLayers)
+                Console.WriteLine($"[layer] {chunk.DebugName} blit at {destX:F1},{destY:F1} " +
+                    $"(origin {origin.X:F1},{origin.Y:F1} local {local.Left:F1},{local.Top:F1} " +
+                    $"{local.Width:F0}x{local.Height:F0})");
             canvas.DrawBitmap(layer.Raster, destX, destY,
                 new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
             _layerBlits++;
@@ -929,6 +987,83 @@ public sealed class CompositedPageCache : IDisposable
             if (CompositorFlags.DebugLayers)
                 Renderer.DrawCompositorDebugOutline(canvas, blit,
                     SKColors.Magenta, $"LAYER {layer.Reason} {chunk.DebugName}");
+        }
+    }
+
+    /// <summary>The shell's RepaintLayersAbove, compositor edition: after
+    /// the animated pass paints over the page, every participant chunk or
+    /// layer stacked above an animated box must paint again, clipped to
+    /// that box's area — the exact rule BrowserCanvas.RepaintLayersAbove
+    /// applies to its overlay layers.</summary>
+    public void RepaintLayersAboveAnimated(
+        SKCanvas canvas, IReadOnlyList<LayoutBox> animatedBoxes,
+        Action<LayoutBox> repaintParticipant)
+    {
+        if (animatedBoxes.Count == 0 || _rootBox == null) return;
+        var layers = Renderer.OverlayLayers(_rootBox)
+            .Where(l => l.Element?.Style?.Position != PositionValue.Fixed)
+            .OrderBy(StackLevel)
+            .ToList();
+        if (layers.Count == 0) return;
+
+        foreach (var animated in animatedBoxes)
+        {
+            if (animated.Width <= 0f || animated.Height <= 0f) continue;
+            int level = StackLevel(animated);
+            bool animatedInLayer = layers.Any(l => Contains(l, animated));
+            var area = animated.BorderRect;
+            foreach (var layer in layers)
+            {
+                if (Contains(layer, animated) || Contains(animated, layer)) continue;
+                if (layers.Any(outer => outer != layer && Contains(outer, layer))) continue;
+                int layerLevel = StackLevel(layer);
+                if (layerLevel < level || (layerLevel == level && animatedInLayer)) continue;
+                var rect = layer.BorderRect;
+                if (rect.Right <= area.Left || rect.Left >= area.Right ||
+                    rect.Bottom <= area.Top || rect.Top >= area.Bottom)
+                    continue;
+
+                int state = canvas.Save();
+                try
+                {
+                    canvas.ClipRect(SKRect.Create(area.Left, area.Top,
+                        area.Right - area.Left, area.Bottom - area.Top));
+                    // A promoted layer blits its raster; a plain chunk
+                    // re-renders through the caller's participant repaint.
+                    var layerElement = layer.Element!;
+                    if (_layers.TryGetValue(layerElement, out var rasterLayer) &&
+                        rasterLayer.Raster != null)
+                    {
+                        var origin2 = layer.BorderRect;
+                        var local2 = rasterLayer.LocalBounds;
+                        canvas.DrawBitmap(rasterLayer.Raster,
+                            origin2.X + local2.Left, origin2.Y + local2.Top,
+                            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+                    }
+                    else
+                    {
+                        repaintParticipant(layer);
+                    }
+                }
+                finally { canvas.RestoreToCount(state); }
+            }
+        }
+
+        static bool Contains(LayoutBox outer, LayoutBox inner)
+        {
+            for (var node = inner; node != null; node = node.Parent)
+                if (ReferenceEquals(node, outer)) return true;
+            return false;
+        }
+
+        static int StackLevel(LayoutBox box)
+        {
+            int level = 0;
+            for (var node = box; node != null; node = node.Parent)
+                if (node.Element?.Style is { } style && style.Position != PositionValue.Static &&
+                    style.ZIndex != 0 && ReferenceEquals(node.Element.LayoutBox, node))
+                    level = style.ZIndex;
+            return level;
         }
     }
 

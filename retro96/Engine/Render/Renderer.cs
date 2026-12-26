@@ -955,7 +955,9 @@ public class Renderer : IDisposable
     internal void RecordBaseChunk(SKCanvas canvas, LayoutBox rootBox, DomDocument document,
         FontCache fonts, ImageCache images,
         float viewportWidth, float viewportHeight,
-        DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement)
+        DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement,
+        bool skipAnimatedContent = true, bool skipAnimatedImages = true,
+        bool skipFixedPositioned = true)
     {
         _baseUrl = document.BaseUrl?.ToAbsolute();
         _scrollX = 0f;
@@ -998,8 +1000,9 @@ public class Renderer : IDisposable
             using var g = new SkiaRenderContext(canvas);
             PaintBodyBackgroundImage(document, images, g, docWidth, docHeight);
             PaintBoxWithClipAndFixed(g, rootBox, fonts, images, hoveredElement, blinkVisible,
-                focusedElement, skipAnimatedContent: false, skipAnimatedImages: false,
-                skipFixedPositioned: false, negativeParticipants: negative);
+                focusedElement, skipAnimatedContent: skipAnimatedContent,
+                skipAnimatedImages: skipAnimatedImages,
+                skipFixedPositioned: skipFixedPositioned, negativeParticipants: negative);
         }
         finally
         {
@@ -1015,7 +1018,9 @@ public class Renderer : IDisposable
     internal void RecordParticipantChunk(SKCanvas canvas, LayoutBox box, DomDocument document,
         FontCache fonts, ImageCache images,
         DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement,
-        float viewportWidth = 0f, float viewportHeight = 0f)
+        float viewportWidth = 0f, float viewportHeight = 0f,
+        bool skipAnimatedContent = false, bool skipAnimatedImages = false,
+        bool skipFixedPositioned = false)
     {
         _baseUrl = document.BaseUrl?.ToAbsolute();
         if (viewportWidth > 0f) _viewportWidth = viewportWidth;
@@ -1029,7 +1034,9 @@ public class Renderer : IDisposable
         {
             ClipToOverflowAncestors(g, box);
             PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement,
-                skipAnimatedContent: false, skipAnimatedImages: false, skipFixedPositioned: false);
+                skipAnimatedContent: skipAnimatedContent,
+                skipAnimatedImages: skipAnimatedImages,
+                skipFixedPositioned: skipFixedPositioned);
         }
         finally
         {
