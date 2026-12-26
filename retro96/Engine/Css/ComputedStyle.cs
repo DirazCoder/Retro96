@@ -222,7 +222,7 @@ public class ComputedStyle
     //   5:18pt→24px 6:24pt→32px 7:36pt→48px
     public static float FontScaleToPx(int size) => size switch
     {
-        <= 1 => 11f,
+        <= 1 => 10f,
         2 => 13f,
         3 => 16f,
         4 => 19f,
