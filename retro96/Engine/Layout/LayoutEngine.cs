@@ -486,7 +486,8 @@ public static class LayoutEngine
                         {
                             bool strip = ShouldStripLeadingNewline(textNode, element);
                             AddPreFormattedText(textNode.Data ?? "", element, parentBox,
-                                                result, strip);
+                                                result, strip,
+                                                HasFollowingContent(textNode));
                         }
                         else
                         {
@@ -561,9 +562,26 @@ public static class LayoutEngine
         return owner.Children.Count > 0 && ReferenceEquals(owner.Children[0], node);
     }
 
+    private static bool HasFollowingContent(DomNode node)
+    {
+        for (var current = node; current.Parent is DomElement parent; current = parent)
+        {
+            for (int i = parent.Children.IndexOf(current) + 1; i < parent.Children.Count; i++)
+            {
+                var sibling = parent.Children[i];
+                if (sibling is DomText { Data.Length: > 0 } ||
+                    sibling is DomElement element && !IsNonVisualTag(element.TagName))
+                    return true;
+            }
+            if (parent.Style?.Display != DisplayValue.Inline)
+                break;
+        }
+        return false;
+    }
+
     private static void AddPreFormattedText(
         string data, DomElement owner, LayoutBox parentBox, List<LayoutBox> result,
-        bool stripLeadingNewline)
+        bool stripLeadingNewline, bool hasFollowingContent)
     {
         if (stripLeadingNewline)
         {
@@ -573,7 +591,9 @@ public static class LayoutEngine
 
         var lines = data.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         int last = lines.Length - 1;
-        if (last > 0 && lines[last].Length == 0)
+        // Only the block's final newline is invisible. Scripts append one text
+        // node per log line, and those newlines must still break.
+        if (!hasFollowingContent && last > 0 && lines[last].Length == 0)
             last--;
 
         for (int i = 0; i <= last; i++)
