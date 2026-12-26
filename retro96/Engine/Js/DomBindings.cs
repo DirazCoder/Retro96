@@ -2382,9 +2382,7 @@ public static class DomBindings
             Class = "Array";
         }
 
-        private List<DomElement> Options() => _select.ElementChildren()
-            .Where(c => c.TagName == "option")
-            .ToList();
+        private List<DomElement> Options() => ElementWrapper.OptionsOf(_select).ToList();
 
         public override JsValue Get(string name)
         {
@@ -2402,7 +2400,7 @@ public static class DomBindings
                         int idx = (int)args[1].ToNumber();
                         var list = Options();
                         if (idx >= 0 && idx < list.Count)
-                            _select.InsertBefore(opt, list[idx]);
+                            (list[idx].Parent as DomElement)?.InsertBefore(opt, list[idx]);
                         else
                             _select.AppendChild(opt);
                     }
@@ -2419,7 +2417,7 @@ public static class DomBindings
                     var list = Options();
                     if (idx == -1 && list.Count > 0) idx = list.Count - 1;
                     if (idx < 0 || idx >= list.Count) return JsValue.Undefined;
-                    _select.RemoveChild(list[idx]);
+                    (list[idx].Parent as DomElement)?.RemoveChild(list[idx]);
                     _canvas?.RequestRerender();
                     return JsValue.Undefined;
                 }, _scope, "remove"));
@@ -2445,7 +2443,7 @@ public static class DomBindings
                 var list = Options();
                 while (list.Count > target)
                 {
-                    _select.RemoveChild(list[^1]);
+                    (list[^1].Parent as DomElement)?.RemoveChild(list[^1]);
                     list.RemoveAt(list.Count - 1);
                 }
                 _canvas?.RequestRerender();
