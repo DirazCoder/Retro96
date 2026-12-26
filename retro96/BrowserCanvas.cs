@@ -4151,6 +4151,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         box.X < viewport.Right && box.X + box.Width > viewport.Left &&
         box.Y < viewport.Bottom && box.Y + box.Height > viewport.Top;
 
+    // The buffer swap, and any vsync wait in it, happens after OnPaintSurface returns.
+    protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+    {
+        using var timing = Retro96.DebugLog.Time("present");
+        base.OnPaint(e);
+    }
+
     protected override void OnPaintSurface(SKPaintGLSurfaceEventArgs e)
     {
         using var timing = Retro96.DebugLog.Time("paint");

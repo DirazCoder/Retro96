@@ -108,7 +108,7 @@ public static class DebugLog
         if (!_timingHeaderWritten)
         {
             _timingHeaderWritten = true;
-            AppendTiming("timing started");
+            AppendTiming("| timing started");
         }
         return _currentScope = new ScopeTimer(label, _currentScope);
     }
@@ -116,7 +116,8 @@ public static class DebugLog
     private sealed class ScopeTimer(string label, ScopeTimer? parent) : IDisposable
     {
         private readonly long _start = System.Diagnostics.Stopwatch.GetTimestamp();
-        private readonly List<string> _children = new();
+        // One entry per nested scope: its own line, then its subtree already indented.
+        private readonly List<List<string>> _children = new();
         private double _childMs;
 
         public void Dispose()
@@ -124,23 +125,41 @@ public static class DebugLog
             double ms = System.Diagnostics.Stopwatch.GetElapsedTime(_start).TotalMilliseconds;
             _currentScope = parent;
 
-            string text = $"{label} {ms:F0} ms";
+            string notes = "";
             if (label == "reflow" && _notes is { Count: > 0 })
             {
-                text += " {" + string.Join("; ", _notes.Select(note =>
+                notes = " {" + string.Join("; ", _notes.Select(note =>
                     note.Value == 1 ? note.Key : $"{note.Key} x{note.Value}")) + "}";
                 _notes.Clear();
             }
-            if (_children.Count > 0)
-                text += $" [{string.Join(", ", _children)}, other {ms - _childMs:F0} ms]";
+
+            var tree = new List<string>();
+            int count = _children.Count == 0 ? 0 : _children.Count + 1;
+            for (int i = 0; i < count; i++)
+            {
+                bool last = i == count - 1;
+                var child = last ? new List<string> { $"other: {ms - _childMs:F0} ms" } : _children[i];
+                tree.Add((last ? "└─ " : "├─ ") + child[0]);
+                tree.AddRange(child.Skip(1).Select(line => (last ? "    " : "│   ") + line));
+            }
 
             if (parent != null)
             {
-                parent._children.Add(text);
+                tree.Insert(0, $"{label}: {ms:F0} ms{notes}");
+                parent._children.Add(tree);
                 parent._childMs += ms;
+                return;
             }
-            else if (ms >= 8)
-                AppendTiming(text);
+
+            // Every presented frame is logged, however quick, so the gaps between them show.
+            if (ms < 8 && label != "present")
+                return;
+
+            string text = $"| {label} | {ms:F0} ms{notes}";
+            if (tree.Count > 0)
+                text += string.Concat(tree.Select(line => $"{Environment.NewLine}             |   {line}")) +
+                    Environment.NewLine;
+            AppendTiming(text);
         }
     }
 
