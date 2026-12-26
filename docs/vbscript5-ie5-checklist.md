@@ -81,8 +81,10 @@ Verified present in IE5.0 (script-visible):
   childNodes appendChild(IE5 core DOM) removeChild insertBefore replaceChild
   cloneNode offset*/client*/scroll* measurements scrollIntoView click focus
   blur contains setCapture(IE5) releaseCapture(IE5) filters
-- events: attachEvent/detachEvent(IE5) oncontextmenu(IE5) mouseenter/
-  mouseleave(IE5, non-bubbling) all IE4 events; drag-drop: dragDrop() element
+- events: attachEvent/detachEvent(IE5) oncontextmenu(IE5) all IE4 events;
+  mouseenter/mouseleave are IE 5.5 (MSDN) — REMOVED from the IE5 persona
+  surface (IsMouseEventName rejects them there; the Retro96 superset keeps
+  them); drag-drop: dragDrop() element
   method + dataTransfer(IE5); clipboardData(IE5-era, restricted)
 - forms/controls: elements submit reset action method target value
   defaultValue checked disabled readOnly select() options selectedIndex

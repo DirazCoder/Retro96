@@ -872,6 +872,34 @@ public class JsEngineTests
     }
 
     [Fact]
+    public void MouseEnterLeaveIsIE55NotIE5()
+    {
+        // MSDN: mouseenter/mouseleave shipped in Internet Explorer 5.5 —
+        // the IE5 persona must not accept them as event handler names, the
+        // Retro96 superset persona does.
+        var previousSettings = BrowserRuntime.Settings.Clone();
+        try
+        {
+            BrowserRuntime.Apply(new UserSettings { EngineMode = RetroEngineMode.InternetExplorer5 });
+            Check.That(!Engine.Js.JsInterpreter.IsMouseEventName("onmouseenter"),
+                "IE5 persona: onmouseenter is not a mouse event name");
+            Check.That(!Engine.Js.JsInterpreter.IsMouseEventName("onmouseleave"),
+                "IE5 persona: onmouseleave is not a mouse event name");
+            Check.That(Engine.Js.JsInterpreter.IsMouseEventName("onclick"),
+                "IE5 persona: the IE4/IE5 mouse events stay");
+
+            BrowserRuntime.Apply(new UserSettings { EngineMode = RetroEngineMode.Retro96 });
+            Check.That(Engine.Js.JsInterpreter.IsMouseEventName("onmouseenter"),
+                "Retro96 superset persona keeps onmouseenter");
+        }
+        finally
+        {
+            BrowserRuntime.Apply(previousSettings);
+        }
+        Check.Done();
+    }
+
+    [Fact]
     public void LegacyTextRangeApisAreExposed()
     {
         var page = new PageHarness();

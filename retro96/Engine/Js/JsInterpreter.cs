@@ -1378,10 +1378,17 @@ public class JsInterpreter
             CallHandler(windowHandler, JsValue.FromObject(w), eventObj, srcValue);
     }
 
-    private static bool IsMouseEventName(string eventName) => eventName is
-        "onclick" or "ondblclick" or "onmousedown" or "onmouseup" or
-        "onmousemove" or "onmouseover" or "onmouseout" or "onmouseenter" or
-        "onmouseleave";
+    internal static bool IsMouseEventName(string eventName)
+    {
+        // mouseenter/mouseleave shipped in IE 5.5 — the IE5 persona must not
+        // accept them as event handlers (MSDN: introduced in Internet
+        // Explorer 5.5). Other personas (the Retro96 superset) keep them.
+        if (eventName is "onmouseenter" or "onmouseleave")
+            return !BrowserRuntime.IsInternetExplorer5;
+        return eventName is
+            "onclick" or "ondblclick" or "onmousedown" or "onmouseup" or
+            "onmousemove" or "onmouseover" or "onmouseout";
+    }
 
     /// <summary>Resolve Object.prototype from this interpreter's own global realm.
     /// The engine historically kept the built-in prototypes in static fields,
