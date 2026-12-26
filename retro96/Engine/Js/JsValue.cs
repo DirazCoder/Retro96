@@ -514,7 +514,10 @@ public class JsObject
     /// not cached; read the property).</summary>
     internal int FastLength = -1;
 
-    internal const int DenseWindowLimit = 4096;   // sparse beyond this
+    // Any index below InitialDenseCap is stored densely. Past it the window
+    // only grows for writes near its end, so a lone a[1000000] stays sparse.
+    private const int InitialDenseCap = 4096;
+    internal const int DenseWindowLimit = 1 << 20;
 
     /// <summary>Canonical array-index name (digits, no leading zero,
     /// &lt; uint.MaxValue). Fast manual parse — no TryFormat allocations.</summary>
@@ -559,15 +562,21 @@ public class JsObject
     {
         if (FastElements != null) return;
         double length = ReadArrayLength();
-        // dense capacity is bounded by the dense window regardless of the
-        // array's logical length (length can be near uint.MaxValue)
-        int cap = (int)Math.Min(length, DenseWindowLimit);
+        // bounded regardless of the array's logical length, which can be
+        // near uint.MaxValue
+        int cap = (int)Math.Min(length, InitialDenseCap);
         cap = Math.Max(cap, 8);
         if (forIndex < (uint)cap) cap = Math.Max(cap, (int)forIndex + 1);
         FastElements = new JsValue[cap];
         FastElementPresent = new bool[cap];
         FastLength = length >= 0 && length <= 1_000_000_000 ? (int)length : -1;
-        // migrate existing dictionary index keys inside the dense window
+        MigrateSparseElements();
+    }
+
+    // An index must never live in both stores below FastElements.Length, or
+    // deleting the dense slot would bring back the stale dictionary value.
+    private void MigrateSparseElements()
+    {
         List<uint>? migrate = null;
         foreach (var k in Properties.Keys)
         {
@@ -608,7 +617,7 @@ public class JsObject
         var fe = FastElements;
         if (fe is null)
         {
-            if (index >= DenseWindowLimit)
+            if (index >= InitialDenseCap)
             {
                 Properties[IndexString(index)] = value;   // sparse fallback
                 BumpLengthFor(index);
@@ -622,19 +631,13 @@ public class JsObject
             fe[index] = value;
             FastElementPresent![index] = true;
         }
-        else if (index < DenseWindowLimit && index < (uint)(fe.Length * 2 + 8))
+        else if (index < InitialDenseCap ||
+                 (index < DenseWindowLimit && index < (uint)(fe.Length * 2 + 8)))
         {
-            int newCap = Math.Max((int)index + 1, fe.Length * 2);
+            int newCap = Math.Max((int)index + 1, Math.Min(fe.Length * 2, DenseWindowLimit));
             Array.Resize(ref FastElements, newCap);
             Array.Resize(ref FastElementPresent, newCap);
-            FastElements[index] = value;
-            FastElementPresent[index] = true;
-        }
-        else if (index < DenseWindowLimit)
-        {
-            // index beyond the growth policy but still dense-worthy
-            Array.Resize(ref FastElements, (int)index + 1);
-            Array.Resize(ref FastElementPresent, (int)index + 1);
+            MigrateSparseElements();
             FastElements[index] = value;
             FastElementPresent[index] = true;
         }
