@@ -15314,6 +15314,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// Coalesced: any number of requests in one message-loop turn collapse
     /// into a single render.
     /// </summary>
+    /// <summary>Paint-only style updates land here (the twinkling-star
+    /// fast path) so the compositor can account for restyle frequency.</summary>
+    public virtual void NotePaintOnlyStyleUpdate(DomElement element) { }
+
     public void RequestRerender()
     {
         InvalidateDisplayLists();

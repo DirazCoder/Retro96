@@ -20,6 +20,7 @@ public sealed class RigCanvas : BrowserCanvas
     public int Reflows;
     public int Rerenders;
     public int CompositedUpdates;
+    public int PaintOnlyStyleUpdates;
 
     public RigCanvas(PageRig rig) => _rig = rig;
 
@@ -77,6 +78,12 @@ public sealed class RigCanvas : BrowserCanvas
     {
         Rerenders++;
         _rig.RequestRepaint();
+    }
+
+    public override void NotePaintOnlyStyleUpdate(DomElement element)
+    {
+        PaintOnlyStyleUpdates++;
+        _rig.NoteRestyled(element);
     }
 
     public override bool TryApplyCompositedLayerUpdates(

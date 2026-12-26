@@ -348,6 +348,7 @@ public sealed class DocumentBindingsState
             Canvas?.TryMoveWithoutReflow(element, box, 0f, 0f) == true)
             return true;
 
+        Canvas?.NotePaintOnlyStyleUpdate(element);
         Canvas?.RequestRerender();
         return true;
     }

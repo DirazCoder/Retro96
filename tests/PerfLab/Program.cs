@@ -70,6 +70,13 @@ static int Bench(string page, string html, int frames, int vw, int vh, int tickM
                           $"composited={rigCanvas.CompositedUpdates}");
     if (rig.Compositor != null)
         Console.WriteLine($"compositor          : {rig.Compositor.Describe()}");
+    var log = rig.Compositor?.LayerLog;
+    if (log != null)
+        foreach (var entry in log.Take(6))
+            Console.WriteLine($"  layer: {entry.Name} {entry.Reason} ({entry.Detail})");
+    var baseReason = rig.Compositor?.BaseDirtyReason;
+    if (baseReason != null)
+        Console.WriteLine($"  base dirty because of: {baseReason}");
     return 0;
 }
 

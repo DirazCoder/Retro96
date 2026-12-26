@@ -134,9 +134,11 @@ public sealed class PageRig
     // ── one animation frame ─────────────────────────────────────────────
 
     public long FrameClock { get; private set; }
+    private int _frameIndex;
 
     public StageTimings RunFrame(StageTimings t)
     {
+        _frameIndex++;
         var sw = Stopwatch.StartNew();
         // Pin the animation clock: composited and reference renders within
         // this frame must see the SAME marquee phase.
@@ -171,6 +173,15 @@ public sealed class PageRig
             rebuilt = true;
             ReflowRequested = false;
         }
+        if (_frameIndex == 5 && RootBox != null)
+        {
+            var dirty = new List<string>();
+            foreach (var el in Document.ElementDescendants())
+                if (Retro96.Engine.Layout.LayoutInvalidation.IsSubtreeDirty(el))
+                    dirty.Add(el.TagName + (el.GetAttr("id") is { } id ? "#" + id : ""));
+            Console.WriteLine($"[diag] frame 5 dirty elements: {string.Join(", ", dirty.Take(12))}" +
+                (dirty.Count > 12 ? $" ...+{dirty.Count - 12}" : ""));
+        }
         t.LayoutMs += stage.Elapsed.TotalMilliseconds;
 
         // record-page (BuildRootDisplayList / compositor RecordFrame) —
@@ -183,13 +194,17 @@ public sealed class PageRig
             float width = Math.Max(1f, Math.Max(RootBox.Width, _vw));
             float height = Math.Max(1f, Math.Max(RootBox.Height, _vh));
             _rootDisplayListSize = new SizeF(width, height);
+            int recordedBefore = (int)_compositor.ChunksRecorded;
             _compositor.RecordFrame(RootBox, Document, _fontCache, _imageCache,
                 width, height, null, true, null, zoom: _tileZoom);
 
-            // The merged picture of clean chunks replaces the monolithic
-            // page picture; changed areas invalidate only their tiles.
-            _rootDisplayList?.Dispose();
-            _rootDisplayList = _compositor.BuildMergedPicture(width, height);
+            // The merged picture is only rebuilt when chunks actually
+            // changed; an all-clean frame keeps the previous one.
+            if (_compositor.ChunksRecorded != recordedBefore || _rootDisplayList == null)
+            {
+                _rootDisplayList?.Dispose();
+                _rootDisplayList = _compositor.BuildMergedPicture(width, height);
+            }
 
             // Re-collect animation caches when the tree was rebuilt.
             if (rebuilt)
@@ -265,14 +280,13 @@ public sealed class PageRig
                 Renderer.PaintNativeControlBorders(cvs, RootBox);
             }
 
-            // compositor: rasterize changed layers, then blit them
+            // compositor: blit promoted layers (rasterization already ran
+            // in the record stage — RecordFrame rasterizes changed layers).
             if (_compositor != null && UseCompositor && RootBox != null)
             {
                 var layerStage = Stopwatch.StartNew();
-                _compositor.RasterizeChangedLayers(Document, _fontCache, _imageCache,
-                    null, true, null);
                 _compositor.PaintLayers(cvs);
-                t.LayerMs += layerStage.Elapsed.TotalMilliseconds;
+                t.LayerMs += stage.Elapsed.TotalMilliseconds - rasterStage.Elapsed.TotalMilliseconds;
             }
 
             // animated subtrees (marquee, blink, composited layers)
@@ -309,6 +323,12 @@ public sealed class PageRig
     }
 
     internal void RequestReflow() => ReflowRequested = true;
+
+    internal void NoteRestyled(DomElement element)
+    {
+        _compositor?.NoteRestyle(element);
+        RepaintRequested = true;
+    }
     internal void RequestRepaint() => RepaintRequested = true;
 
     /// <summary>RigCanvas move hook: record the element for promotion

@@ -124,6 +124,8 @@ public sealed class CompositedPageCache : IDisposable
     private readonly List<PaintChunk> _chunks = new();
     private readonly Dictionary<DomElement, RasterLayer> _layers = new();
     private readonly Dictionary<DomElement, (SKPoint Origin, int Moves)> _moveHistory = new();
+    private readonly Dictionary<DomElement, long> _lastActivity = new();
+    private readonly Dictionary<DomElement, int> _restyleCounts = new();
     private readonly List<(string Name, LayerReason Reason, string Detail)> _layerLog = new();
     private DomDocument? _document;
     private LayoutBox? _rootBox;
@@ -187,6 +189,7 @@ public sealed class CompositedPageCache : IDisposable
         if (!CompositorFlags.Enabled) return;
         var box = element.LayoutBox ?? element.Box;
         if (box == null) return;
+        _lastActivity[element] = Environment.TickCount64;
 
         var origin = new SKPoint(box.BorderRect.Left, box.BorderRect.Top);
         if (_moveHistory.TryGetValue(element, out var prev))
@@ -277,13 +280,13 @@ public sealed class CompositedPageCache : IDisposable
             return false;
         }
 
-        // Later-pass content elsewhere on the page that intersects us.
+        // Later-pass content elsewhere on the page that intersects us
+        // (list cached per frame — see RefreshLaterPassBoxes).
         var bounds = SubtreeBounds(box);
-        foreach (var other in _rootBox!.Descendants())
+        foreach (var (other, rect) in _laterPassBoxes)
         {
             if (other.Element == null || ReferenceEquals(other.Element, box.Element)) continue;
-            if (!IsLaterPassBox(other, _animatedImageBoxes)) continue;
-            if (Intersects(bounds, other.BorderRect))
+            if (Intersects(bounds, rect))
             {
                 reasonDetail = $"intersects later-pass {other.Element.TagName}";
                 return false;
@@ -449,10 +452,32 @@ public sealed class CompositedPageCache : IDisposable
             Math.Max(1f, page.Width), Math.Max(1f, page.Height));
     }
 
+    /// <summary>Records a paint-only restyle of an element (the
+    /// twinkling-star pattern). Frequently restyled elements get promoted
+    /// too — the raster re-renders the element's own pixels only, not the
+    /// whole page's tiles.</summary>
+    public void NoteRestyle(DomElement element)
+    {
+        if (!CompositorFlags.Enabled) return;
+        _lastActivity[element] = Environment.TickCount64;
+        int count = _restyleCounts.GetValueOrDefault(element) + 1;
+        _restyleCounts[element] = count;
+        if (count >= PromotionMoveThreshold &&
+            !_layers.ContainsKey(element) &&
+            element.LayoutBox is { } box &&
+            _layers.Count < MaxLayers)
+        {
+            TryPromote(element, box, LayerReason.FrequentMove);
+        }
+    }
+
     // ── per-frame record ──────────────────────────────────────────────
 
     private float _rasterZoom = 1f;
     private readonly HashSet<LayoutBox> _animatedImageBoxes = new();
+    // Later-pass boxes (fixed/marquee/blink/frame/embed/animated-image),
+    // computed once per frame and shared by every CanPromote check.
+    private readonly List<(LayoutBox Box, RectangleF Rect)> _laterPassBoxes = new();
 
     /// <summary>
     /// One frame's record pass: re-record dirty chunks, rasterize changed
@@ -485,6 +510,7 @@ public sealed class CompositedPageCache : IDisposable
         _rootBox = rootBox;
 
         RefreshAnimatedImageBoxes(rootBox, document, images);
+        RefreshLaterPassBoxes(rootBox);
         PruneAndDemoteLayers(rootBox);
 
         // Root stacking participants, in the renderer's exact order.
@@ -545,10 +571,47 @@ public sealed class CompositedPageCache : IDisposable
         if (MathF.Abs(_lastBaseExtent.Width - rootBox.Width) > 0.01f ||
             MathF.Abs(_lastBaseExtent.Height - rootBox.Height) > 0.01f)
             return true;
-        // Anything the incremental-layout engine still marks dirty (text
-        // writes, structural DOM changes) may touch the base flow.
-        return Engine.Layout.LayoutInvalidation.IsDocumentDirty(document);
+        // The move fast paths leave style-dirty flags set forever (the
+        // shell never runs layout to clear them), so IsDocumentDirty alone
+        // false-positives every frame. Instead: the base chunk depends on
+        // in-flow content only, so it re-records when a dirty element is
+        // NOT one of our participants (participants own their own chunks).
+        if (!Engine.Layout.LayoutInvalidation.IsDocumentDirty(document))
+            return false;
+        var participantElements = new HashSet<DomElement>(
+            _chunks.Where(c => c.Element != null).Select(c => c.Element!),
+            ReferenceEqualityComparer.Instance);
+        // A dirty flag on an element is base-relevant only when the element
+        // itself changed (Self) or a base-relevant descendant did. Style
+        // writes to participants propagate Descendants-dirty up to body —
+        // that alone must not re-record the base.
+        bool BaseRelevant(DomElement element)
+        {
+            switch (Engine.Layout.LayoutInvalidation.GetDirty(element))
+            {
+                case Engine.Layout.LayoutDirtyKind.Clean:
+                    return false;
+                case Engine.Layout.LayoutDirtyKind.Self:
+                    return !participantElements.Contains(element);
+                default:
+                    foreach (var child in element.Children.OfType<DomElement>())
+                        if (BaseRelevant(child))
+                            return true;
+                    return false;
+            }
+        }
+
+        var body = document.ElementDescendants().FirstOrDefault(e => e.TagName == "body");
+        if (body != null && BaseRelevant(body))
+        {
+            _baseDirtyReason = Describe(body);
+            return true;
+        }
+        _baseDirtyReason = null;
+        return false;
     }
+
+    private string? _baseDirtyReason;
 
     private void SyncChunkList(List<LayoutBox> ordered)
     {
@@ -654,6 +717,19 @@ public sealed class CompositedPageCache : IDisposable
         }
     }
 
+    /// <summary>One tree walk per frame collecting the boxes that paint in
+    /// passes after the page tiles — shared by every promotion check.</summary>
+    private void RefreshLaterPassBoxes(LayoutBox rootBox)
+    {
+        _laterPassBoxes.Clear();
+        foreach (var box in rootBox.Descendants())
+        {
+            if (box.Element == null) continue;
+            if (IsLaterPassBox(box, _animatedImageBoxes))
+                _laterPassBoxes.Add((box, box.BorderRect));
+        }
+    }
+
     private void PruneAndDemoteLayers(LayoutBox rootBox)
     {
         long now = Environment.TickCount64;
@@ -668,8 +744,8 @@ public sealed class CompositedPageCache : IDisposable
             layer.Box = box;
 
             bool idle = now - layer.LastMoveTick > DemoteAfterIdleMs;
-            if (idle || !CanPromote(box, out _))
-                Demote(element, idle ? "idle" : "promotion revoked");
+            if (idle)
+                Demote(element, "idle");
         }
     }
 
@@ -889,6 +965,9 @@ public sealed class CompositedPageCache : IDisposable
 
     private static SKRect Inflate(SKRect r, float by) =>
         new(r.Left - by, r.Top - by, r.Right + by, r.Bottom + by);
+
+    /// <summary>Last element that forced a base re-record (diagnostics).</summary>
+    public string? BaseDirtyReason => _baseDirtyReason;
 
     public string Describe() =>
         $"chunks={_chunks.Count} layers={_layers.Count} reused={_chunksReused} " +
