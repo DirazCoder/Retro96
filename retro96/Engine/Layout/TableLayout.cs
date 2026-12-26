@@ -1491,7 +1491,8 @@ public static class TableLayout
         float Resolve(bool? ownsStyle, BorderStyleValue? borderStyle, float layoutWidth) =>
             ownsStyle == true && borderStyle is BorderStyleValue.None or BorderStyleValue.Hidden
                 ? 0f
-                : layoutWidth > 0f ? layoutWidth : tableBorderWidth;
+                // border="N" sizes the outer frame only; cells get at most 1px.
+                : layoutWidth > 0f ? layoutWidth : Math.Min(tableBorderWidth, 1f);
     }
 
     private static (float Top, float Right, float Bottom, float Left) ResolveCellPadding(
