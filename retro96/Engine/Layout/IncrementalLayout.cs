@@ -101,13 +101,16 @@ internal static class IncrementalLayout
         //     descendants, because inheritance flows downward).
         RestyleDirty(document, body);
 
-        // 2 ─ incremental boxes.
+        // 2 ─ incremental boxes: same code path as a full build, adoption
+        //     inside GenerateBoxes, then translation of moved frozen boxes.
         LayoutInvalidation.IncrementalPasses++;
         LayoutEngine.RelayoutBodyIncrementally(document, bodyBox,
             viewportWidth, viewportHeight);
 
-        // 3 ─ root extent from the live (half-reused) tree.
+        // 3 ─ root extent from the live (half-reused) tree, then the new
+        //     reusable state is what this pass produced.
         LayoutEngine.ExpandRootPublic(previousRoot, viewportWidth, viewportHeight);
+        LayoutInvalidation.RecordLaidBoxes(document);
 
         LayoutInvalidation.NoteLayoutViewport(document, viewportWidth, viewportHeight);
         LayoutInvalidation.ClearAllDirty(document);

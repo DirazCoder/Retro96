@@ -105,7 +105,15 @@ public static class LayoutInvalidation
         public CellMetrics Metrics;
     }
 
-    private static readonly ConditionalWeakTable<DomElement, StrongBox<ElementState>>
+    /// <summary>CWT-friendly holder whose value exists from the first
+    /// GetOrCreateValue call (a raw StrongBox starts with a null Value, and
+    /// readers like NoteLaidOut dereference it).</summary>
+    private sealed class ElementStateBox
+    {
+        public ElementState Value { get; } = new();
+    }
+
+    private static readonly ConditionalWeakTable<DomElement, ElementStateBox>
         ElementStates = new();
 
     private sealed class DocumentState
@@ -164,7 +172,7 @@ public static class LayoutInvalidation
     private static DocumentState StateOf(DomDocument document) =>
         Documents.GetOrCreateValue(document);
 
-    private static StrongBox<ElementState> StateBoxOf(DomElement element) =>
+    private static ElementStateBox StateBoxOf(DomElement element) =>
         ElementStates.GetOrCreateValue(element);
 
     // ── dirty bits ─────────────────────────────────────────────────────
@@ -185,8 +193,7 @@ public static class LayoutInvalidation
         if (node is DomElement element)
         {
             // Stale box/metric caches must never survive a content change.
-            var state = StateBoxOf(element);
-            state.Value = new ElementState();
+            ForgetInputs(element);
         }
         PropagateToAncestors(node);
     }
@@ -199,8 +206,7 @@ public static class LayoutInvalidation
         if (node is DomElement element)
         {
             Dirty.GetOrCreateValue(element).Value = LayoutDirtyKind.Self;
-            var state = StateBoxOf(element);
-            state.Value = new ElementState();
+            ForgetInputs(element);
         }
         PropagateToAncestors(node);
     }
@@ -213,7 +219,7 @@ public static class LayoutInvalidation
         {
             Dirty.GetOrCreateValue(node).Value = LayoutDirtyKind.Self;
             if (node is DomElement descendant)
-                StateBoxOf(descendant).Value = new ElementState();
+                ForgetInputs(descendant);
         }
         PropagateToAncestors(element);
     }
@@ -273,40 +279,46 @@ public static class LayoutInvalidation
 
     // ── layout inputs (the reuse cache key) ────────────────────────────
 
-    /// <summary>The box a clean element can reuse: only the exact box object
-    /// recorded when its inputs were stored is valid (a regenerated box has
-    /// no geometry).</summary>
-    public static LayoutBox? ReuseBoxFor(DomElement element, ChildLayoutInputs inputs)
+    /// <summary>The box a clean element can reuse: the exact box object
+    /// recorded by the last completed layout pass.  Parent-box identity at
+    /// the call site completes the key (same parent box ⇒ same content
+    /// width ⇒ identical internal layout); the caller checks that.</summary>
+    public static LayoutBox? ReuseBoxFor(DomElement element)
     {
         if (!ReuseActive || IsSubtreeDirty(element))
             return null;
-        var state = StateBoxOf(element).Value;
-        if (state.LaidBox == null || state.Inputs == null ||
-            !state.Inputs.Value.Matches(inputs))
-            return null;
-        return state.LaidBox;
+        return StateBoxOf(element).Value.LaidBox;
     }
 
-    /// <summary>Reuse test that also accepts a position move: returns the
-    /// box when its inputs match, translation-safe or not is the caller's
-    /// separate check.</summary>
-    public static bool TryGetReuseInputs(DomElement element, ChildLayoutInputs inputs,
-        out LayoutBox? box)
+    /// <summary>Record the finished box of a completed layout pass so a
+    /// later incremental pass can adopt it.  Called once per element from
+    /// the pass-wide record walk (dirty elements included: their fresh
+    /// boxes are the new reusable state).</summary>
+    public static void NoteLaidOut(DomElement element, LayoutBox box)
     {
-        box = ReuseBoxFor(element, inputs);
-        return box != null;
+        StateBoxOf(element).Value.LaidBox = box;
     }
 
-    public static void NoteLaidOut(DomElement element, LayoutBox box,
-        ChildLayoutInputs inputs)
+    /// <summary>Record the finished box of every element in the document —
+    /// the reusable state the next incremental pass adopts from.  One walk
+    /// after layout completes (full or incremental).</summary>
+    public static void RecordLaidBoxes(DomDocument document)
+    {
+        foreach (var element in document.ElementDescendants())
+        {
+            var box = element.LayoutBox;
+            if (box != null)
+                NoteLaidOut(element, box);
+        }
+    }
+
+    public static void ForgetInputs(DomElement element)
     {
         var state = StateBoxOf(element).Value;
-        state.Inputs = inputs;
-        state.LaidBox = box;
+        state.Inputs = null;
+        state.LaidBox = null;
+        state.Metrics = default;
     }
-
-    public static void ForgetInputs(DomElement element) =>
-        StateBoxOf(element).Value = new ElementState();
 
     // ── cell metric cache (auto table columns + row heights) ───────────
 

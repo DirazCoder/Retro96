@@ -96,6 +96,11 @@ public static class LayoutEngine
         LayoutBlock(bodyBox, viewportWidth, viewportHeight);
         ExpandRoot(rootBox, viewportWidth, viewportHeight);
 
+        // Record every element's finished box: the reusable state a later
+        // incremental pass adopts (dirty elements included — their fresh
+        // boxes become the new clean state).
+        LayoutInvalidation.RecordLaidBoxes(document);
+
         if (Retro96.DebugLog.Enabled)
             Retro96.DebugLog.Write(
                 $"BuildLayoutTree: bodyBox children={bodyBox.Children.Count} " +
@@ -210,10 +215,12 @@ public static class LayoutEngine
         LayoutBox root, float viewportWidth, float viewportHeight) =>
         ExpandRoot(root, viewportWidth, viewportHeight);
 
-    /// <summary>Relay the body's children incrementally: clean children
-    /// whose inputs match are adopted in place (translated when they move);
-    /// dirty ones are re-generated and re-laid-out; siblings after a height
-    /// change are shifted, never re-laid.</summary>
+    /// <summary>Relay the body's children incrementally.  The pass IS the
+    /// full body path — GenerateBoxes (with adoption), NormaliseAndAttach,
+    /// LayoutBlock — so a regenerated element goes through byte-identical
+    /// code; only the reuse decision differs: a clean element whose previous
+    /// box's parent is this same body box returns the previous box object,
+    /// frozen (translated, never re-laid).</summary>
     internal static void RelayoutBodyIncrementally(
         DomDocument document, LayoutBox bodyBox,
         float viewportWidth, float viewportHeight)
@@ -221,27 +228,39 @@ public static class LayoutEngine
         LayoutInvalidation.ReuseActive = true;
         try
         {
+            var body = BodyOwnerElement(document);
             var previousChildren = bodyBox.Children.ToList();
+            var previousByElement = new Dictionary<DomElement, LayoutBox>();
+            foreach (var child in previousChildren)
+                if (child.Element != null)
+                    previousByElement.TryAdd(child.Element, child);
 
-            // Regenerate the body's raw children like a normal build, but
-            // re-adopting clean element boxes where their inputs match.
+            // Same shape as the full path: regenerate, normalise, lay out.
             bodyBox.Children.Clear();
-            float contentX = bodyBox.X + bodyBox.BorderLeft + bodyBox.PaddingLeft;
-            float contentY = bodyBox.Y + bodyBox.BorderTop + bodyBox.PaddingTop;
-            float currentY = contentY;
+            var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width, adopting: true);
+            NormaliseAndAttach(rawChildren, bodyBox);
+            LayoutBlock(bodyBox, viewportWidth, viewportHeight);
 
-            var generated = GenerateBoxesAdopting(
-                BodyOwnerElement(document), bodyBox, bodyBox.Width);
-            NormaliseAndAttach(generated, bodyBox);
-
-            // Re-lay the body's block children (the normal pass, but the
-            // dirty flags now drive per-child adoption inside).
-            LayoutBlockChildren(bodyBox, bodyBox.Width, viewportHeight, null);
-
-            // Shifted-sibling pass: any previously-clean child that kept its
-            // box but moved gets translated; dirt-driven deltas are recorded
-            // as paint rects.
-            LayoutEngine.RecordAdoptionDeltas(previousChildren, bodyBox);
+            // Translation pass: an adopted (frozen) child that placement
+            // moved needs its whole subtree shifted — descendants keep
+            // document-absolute coordinates from the previous pass.
+            foreach (var child in bodyBox.Children)
+            {
+                if (child.Element == null ||
+                    !previousByElement.TryGetValue(child.Element, out var old))
+                    continue;
+                float dx = child.X - old.X;
+                float dy = child.Y - old.Y;
+                if (Math.Abs(dx) <= 0.01f && Math.Abs(dy) <= 0.01f)
+                    continue;
+                if (child.IsReusedSubtree)
+                {
+                    child.X = old.X;
+                    child.Y = old.Y;
+                    OffsetBoxTree(child, dx, dy);
+                }
+                LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
+            }
         }
         finally
         {
@@ -252,79 +271,21 @@ public static class LayoutEngine
     private static DomElement BodyOwnerElement(DomDocument document) =>
         document.ElementDescendants().First(e => e.TagName == "body");
 
-    /// <summary>GenerateBoxes variant that adopts a clean element's previous
-    /// box instead of creating a new one (when its layout inputs match).
-    /// Text nodes always regenerate — they are cheap and their boxes get
-    /// mutated by inline layout.</summary>
-    private static List<LayoutBox> GenerateBoxesAdopting(
-        DomElement element, LayoutBox parentBox, float containingWidth)
+    /// <summary>Adoption decision, in one place.  A clean element whose
+    /// recorded box's parent IS the parent box being generated against can
+    /// return its previous box: the parent box object is unchanged, hence
+    /// its content width (the whole layout-input key) is unchanged, hence
+    /// the previous internal layout is still exact.  Callers must publish
+    /// the box (element↔box link) and set IsReusedSubtree.</summary>
+    internal static LayoutBox? AdoptableBox(DomElement element, LayoutBox parentBox)
     {
-        var result = new List<LayoutBox>();
-        foreach (var node in element.Children)
-        {
-            switch (node)
-            {
-                case DomElement elem:
-                {
-                    if (IsNonVisualTag(elem.TagName) || elem.Style?.Display == DisplayValue.None)
-                        break;
-                    // The reuse test in one place: clean subtree + same
-                    // containing width ⇒ previous box is a valid result.
-                    var inputs = new ChildLayoutInputs(containingWidth, 0f);
-                    if (LayoutInvalidation.TryGetReuseInputs(elem, inputs, out var reused) &&
-                        reused != null)
-                    {
-                        reused.Parent = parentBox;
-                        reused.IsReusedSubtree = true;
-                        LayoutInvalidation.ReusedBoxes++;
-                        PublishBox(elem, reused);
-                        result.Add(reused);
-                        break;
-                    }
-                    // Fall through to the normal generator for this subtree.
-                    LayoutInvalidation.LaidOutBoxes++;
-                    var fresh = GenerateBoxes(elem, parentBox, containingWidth);
-                    result.AddRange(fresh);
-                    break;
-                }
-                default:
-                {
-                    var fresh = GenerateBoxes(element, parentBox, containingWidth);
-                    result.AddRange(fresh);
-                    break;
-                }
-            }
-        }
-        return result;
-    }
-
-    internal static void RecordAdoptionDeltas(
-        List<LayoutBox> previousChildren, LayoutBox bodyBox)
-    {
-        var previousByElement = new Dictionary<DomElement, LayoutBox>();
-        foreach (var child in previousChildren)
-            if (child.Element != null && !previousByElement.ContainsKey(child.Element))
-                previousByElement[child.Element] = child;
-
-        foreach (var child in bodyBox.Children)
-        {
-            if (child.Element == null ||
-                !previousByElement.TryGetValue(child.Element, out var old))
-                continue;
-            float dx = child.X - old.X;
-            float dy = child.Y - old.Y;
-            if (Math.Abs(dx) <= 0.01f && Math.Abs(dy) <= 0.01f)
-                continue;
-            if (child.IsReusedSubtree)
-            {
-                // Placement overwrote this box's X/Y; put it back and move
-                // the WHOLE subtree (descendants keep stale absolute coords).
-                child.X = old.X;
-                child.Y = old.Y;
-                OffsetBoxTree(child, dx, dy);
-            }
-            LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
-        }
+        if (!LayoutInvalidation.ReuseActive ||
+            LayoutInvalidation.IsSubtreeDirty(element))
+            return null;
+        var cached = LayoutInvalidation.ReuseBoxFor(element);
+        if (cached == null || cached.Parent != parentBox)
+            return null;
+        return cached;
     }
 
     private static float ResolveStyleLength(float? absolute, float? percent, float fallback,
@@ -342,7 +303,7 @@ public static class LayoutEngine
 
     private static List<LayoutBox> GenerateBoxes(
         DomElement element, LayoutBox parentBox, float containingWidth,
-        bool inheritedPre = false)
+        bool inheritedPre = false, bool adopting = false)
     {
         var result = new List<LayoutBox>();
 
@@ -387,7 +348,7 @@ public static class LayoutEngine
                             };
                             PublishBox(elem, runInBox);
                             var runInChildren = GenerateBoxes(elem, runInBox,
-                                containingWidth, parentIsPre);
+                                containingWidth, parentIsPre, adopting);
                             NormaliseAndAttach(runInChildren, runInBox);
                             result.Add(runInBox);
                             break;
@@ -416,7 +377,7 @@ public static class LayoutEngine
                             && elem.TagName != "wbr")
                         {
                             var inlineChildren = GenerateBoxes(elem, parentBox,
-                                containingWidth, parentIsPre);
+                                containingWidth, parentIsPre, adopting);
                             if (inlineChildren.Count > 0)
                             {
                                 if (inlineChildren[0].Element != elem)
@@ -436,8 +397,23 @@ public static class LayoutEngine
                             break;
                         }
 
+                        // Incremental adoption: clean element + previous box
+                        // parented to this same parentBox ⇒ previous layout
+                        // inputs (content width) are unchanged ⇒ return the
+                        // existing box frozen.  Placement will translate it;
+                        // nothing below it re-runs.
+                        if (adopting && AdoptableBox(elem, parentBox) is { } adopted)
+                        {
+                            adopted.IsReusedSubtree = true;
+                            LayoutInvalidation.ReusedBoxes++;
+                            PublishBox(elem, adopted);
+                            result.Add(adopted);
+                            break;
+                        }
+
                         var box = new LayoutBox(elem, boxType) { Parent = parentBox };
                         PublishBox(elem, box);
+                        LayoutInvalidation.LaidOutBoxes++;
 
                         ApplyStylesToBox(box, style);
                         ApplyHtmlPresentationalAttrs(box, elem, containingWidth);
@@ -472,7 +448,8 @@ public static class LayoutEngine
                         if (boxType != BoxType.Replaced && boxType != BoxType.Frame)
                         {
                             float childContaining = box.Width > 0f ? box.Width : containingWidth;
-                            var childRaw = GenerateBoxes(elem, box, childContaining);
+                            var childRaw = GenerateBoxes(elem, box, childContaining,
+                                inheritedPre: parentIsPre, adopting: adopting);
                             NormaliseAndAttach(childRaw, box);
                         }
 
