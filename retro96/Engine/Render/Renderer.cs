@@ -4108,7 +4108,8 @@ public class Renderer : IDisposable
             if (!float.IsFinite(deviceScale) || deviceScale < 0.01f)
                 deviceScale = 1f;
             float overlap = 1f / deviceScale;
-            float lineLeft = contentRect.X - overlap;
+            // One side is enough to close the seam between fragments.
+            float lineLeft = contentRect.X;
             lineRight += overlap;
 
             foreach (var (deco, decorationColor) in decorations)
