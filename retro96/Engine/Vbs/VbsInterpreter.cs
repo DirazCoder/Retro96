@@ -561,7 +561,7 @@ public sealed class VbsInterpreter
                     $"Object doesn't support this property or method: '{wm2.Member}'");
             }
 
-            case VbsInvokeExpr inv when !isSet && inv.Target is VbsNameExpr n2:
+            case VbsInvokeExpr inv when inv.Target is VbsNameExpr n2:
             {
                 if (TryFindCell(n2.Name, f, out var cell))
                 {
