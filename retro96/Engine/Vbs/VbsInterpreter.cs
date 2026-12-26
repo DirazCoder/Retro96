@@ -861,6 +861,10 @@ public sealed class VbsInterpreter
         if (TryFindCell(e.Name, f, out var cell))
             return cell.Value;
 
+        // Class code may read its own properties and no-arg functions without Me.
+        if (f.Me != null && f.Me.TryGetMember(e.Name, out var member))
+            return member;
+
         if (VbsBuiltins.Table.TryGetValue(e.Name, out var builtin))
         {
             _ctx.CallerFrame = f;   // Eval/Execute/GetRef need the caller scope
