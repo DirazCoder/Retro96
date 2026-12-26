@@ -898,6 +898,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// <summary>Fires unload for the current page and every frame in it.</summary>
     public void FireUnload() => RunUnload(() =>
     {
+        // VBS window_onbeforeunload/window_onunload run before the JS
+        // unload handlers (era order: script engines in page order) and
+        // before the session teardown in SetPage.
+        if (_document != null)
+        {
+            try { FireVbsWindowUnload(_document); }
+            catch { /* an unload handler must never block navigation */ }
+        }
         if (_document != null)
             _jsInterpreter?.FireUnload(_document);
         foreach (var view in _frames.Values.ToArray())
@@ -1694,6 +1702,44 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return page.FireVbsHandler(session, "window_onload");
     }
 
+    /// <summary>Fires window_onbeforeunload then window_onunload for the
+    /// document's VBScript session at real unload time (navigation away or
+    /// page close). Returns true when any handler ran. Runs BEFORE the
+    /// session teardown so handlers still see a live session.</summary>
+    public bool FireVbsWindowUnload(DomDocument document)
+    {
+        if (!BrowserRuntime.VbScriptEnabled || document == null) return false;
+        if (!_vbsSessions.TryGetValue(document, out var page) ||
+            page.Session is not { } session)
+            return false;
+        bool ran = page.FireVbsHandler(session, "window_onbeforeunload");
+        ran |= page.FireVbsHandler(session, "window_onunload");
+        return ran;
+    }
+
+    /// <summary>Fires window_onerror for the document's VBScript session
+    /// when a VBS runtime error surfaces. Returns true when a handler ran
+    /// (era pages logged their own errors this way).</summary>
+    public bool FireVbsWindowOnError(DomDocument document)
+    {
+        if (!BrowserRuntime.VbScriptEnabled || document == null) return false;
+        if (!_vbsSessions.TryGetValue(document, out var page) ||
+            page.Session is not { } session)
+            return false;
+        return page.FireVbsHandler(session, "window_onerror");
+    }
+
+    /// <summary>Fires window_onresize / window_onscroll for the page's VBS
+    /// session from the shell's resize and scroll paths.</summary>
+    public bool FireVbsWindowEvent(DomDocument document, string eventName)
+    {
+        if (!BrowserRuntime.VbScriptEnabled || document == null) return false;
+        if (!_vbsSessions.TryGetValue(document, out var page) ||
+            page.Session is not { } session)
+            return false;
+        return page.FireVbsHandler(session, "window_" + eventName.ToLowerInvariant());
+    }
+
     private void RegisterVbsProcedures(JsInterpreter interpreter, VbsPageState page)
     {
         foreach (string procedure in page.Session!.ProcedureNames)
@@ -1743,6 +1789,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void ReportVbsError(VbsErrorInfo error)
     {
         string message = error.ToString();
+        // window_onerror sees the error first (era pages logged their own);
+        // its return value does not suppress reporting in this shell.
+        if (_document != null)
+        {
+            try { FireVbsWindowOnError(_document); }
+            catch { /* the error reporter must never throw */ }
+        }
         PageInspector.PublishConsole("error", $"VBScript error: {message}", DateTime.Now);
         SetStatus($"VBScript error: {message}");
     }
@@ -7019,6 +7072,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         if (_rootBox == null) return;
         CloseMenusOnScroll();
+        if (_document != null)
+        {
+            try { FireVbsWindowEvent(_document, "onscroll"); }
+            catch { /* a scroll handler must never break scrolling */ }
+        }
         var vp = GetViewportSize();
         float zoom = Math.Max(0.25f, EffectiveZoom);
         var content = GetDocumentContentSize();
@@ -7044,6 +7102,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     public void ScrollBy(float dx, float dy)
     {
+        if (_document != null)
+        {
+            try { FireVbsWindowEvent(_document, "onscroll"); }
+            catch { /* a scroll handler must never break scrolling */ }
+        }
         float x = float.IsFinite(_scrollOffset.X) ? _scrollOffset.X + dx : dx;
         float y = float.IsFinite(_scrollOffset.Y) ? _scrollOffset.Y + dy : dy;
         var viewport = GetViewportSize();
@@ -7492,6 +7555,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_rootBox == null || _document == null ||
             _fontCache == null || _imageCache == null || _resourceLoader == null)
             return;
+
+        // window_onresize: the page saw a viewport resize (checklist §8).
+        try { FireVbsWindowEvent(_document, "onresize"); }
+        catch { /* a resize handler must never break the reflow */ }
 
         ReflowDocumentToStableViewport();
     }

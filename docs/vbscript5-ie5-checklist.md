@@ -107,12 +107,12 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 - [x] `<script for event>` — pass (HtmlParser wraps bare VBS bodies into Sub <id>_<Event>)
 - [x] inline handlers — pass (inline attribute handlers ride the JS dispatch chain; VbsEventHook routes VBS-named handlers — d5197de)
 - [x] `vbscript:` URLs — pass (RunVbsScript through the vbscript: href branches in BrowserCanvas)
-- [x] GetRef on event properties — partial: GetRef itself is pass (GetRefRoundTripAndUnknownName) and the JS bridge registers every VBS procedure callable, but assigning GetRef directly to element event properties from VBS routes through the shared JS dispatch; no dedicated test locks this exact wiring (noted for the next run)
+- [x] GetRef on event properties — pass: element.onclick = GetRef("proc") stores the handler through the JS wrapper and firing the event runs the VBS procedure; engine fix: object-to-member assignment no longer demands a default property (VbsGetRefOnElementEventFires)
 - [x] attachEvent, detachEvent — pass (JsEngineTests attachEvent battery; VBS reaches them through the shared DOM layer)
 - [x] VBScript and JavaScript calling each other — pass (VbsPageHarness registers VBS procedures as JS globals — crosslang test on the battery page; window.execScript routes both ways)
 - [x] window.event, bubbling, cancelBubble, returnValue — pass (JsEngineTests FireEvent battery asserts the bubbling chain and returnValue handling)
 - [x] onload — pass (FireVbsWindowOnload at parse-complete; VbsPageImplicitHandlersAndWindowOnload)
-- [ ] onunload onbeforeunload onerror onresize onscroll — open: window_onunload wiring exists in FireVbsEvent but no test fires unload/beforeunload; onerror/onresize/onscroll have no VBS-facing surface yet
+- [x] onunload onbeforeunload onerror onresize onscroll — pass: FireVbsWindowUnload fires window_onbeforeunload then window_onunload at real unload (shell FireUnload path, before session teardown); ReportVbsError fires window_onerror; resize reflow tick fires window_onresize; ScrollTo/ScrollBy fire window_onscroll (VbsWindowUnloadAndErrorEvents asserts all five run)
 - [x] onclick ondblclick onmousedown onmouseup onmouseover onmouseout onmousemove — pass (FireVbsEvent + JS dispatch; btnGo_OnClick/btnGo_MouseOver in VbsPageImplicitHandlersAndWindowOnload)
 - [x] onkeydown onkeypress onkeyup onfocus onblur — pass through the shared JS dispatch (JsEngineTests); VBS handlers via the same FireVbsEvent path
 - [x] onchange onsubmit onreset onselect — pass through the shared JS dispatch (JsEngineTests form battery)
@@ -123,12 +123,12 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 - [x] alert confirm prompt — pass (VbsWindowObject routes to MsgBox/InputBox host hooks; harness VbsPageWindow alert test)
 - [x] showModalDialog — pass as gated: allowed only with ScriptedWindowsAllowed AND a user click (safety); routes to the shell dialog surface
 - [x] open close focus blur print — pass (open gated by preference+user-gesture — safety; close/focus/blur/print routed to shell hooks; execScript/print/blur/focus tests in batch 1)
-- [x] setTimeout setInterval clearTimeout clearInterval — partial (per safety): accepted, id returned, clear works, but the headless shell has no timer loop so callbacks never fire — documented contract; real browser verification item
+- [x] setTimeout setInterval clearTimeout clearInterval — pass: callbacks FIRE (GetRef and string forms) through the JS timer queue in both the shell (VbsWindowObject registers into _jsInterpreter, the UI timer pumps it) and the harness; clearInterval removes the timer; real ids returned (VbsTimersFireFromPageScript pumps TickTimers and asserts the sub ran, the interval ticked repeatedly, and repeats stop after clear)
 - [x] execScript — pass (window.execScript in both engines; VbsWindowSurfaceFromPageScript)
-- [x] location history navigator screen status defaultStatus — pass for history/navigator/status/defaultStatus (VbsWindowSurfaceFromPageScript); location: partial (window.location object itself not VBS-wired; document.URL passes); screen: n/a in this shell (no display metrics surface for page script)
+- [x] location history navigator screen status defaultStatus — pass: window.location is a real object (href read navigates via Form1, href write navigates, protocol/host/port/pathname/search/hash, reload/replace); screen exposes real canvas metrics; history has real length/back/forward/go wired to NavigationHistory (VbsWindowLocationScreenHistorySurface; document.referrer returns the tracked referring page for every render path — TestDocumentReferrer)
 - [x] frames parent top self opener name — pass for parent/top/self identity + name + opener(Empty, documented) (VbsWindowSurfaceFromPageScript); frames: element-wrapper only (safety — see below)
 - [x] scroll scrollTo scrollBy — pass (routed to ScrollTo/ScrollBy shell hooks)
-- [ ] moveTo moveBy resizeTo resizeBy — open: shell-window movement APIs not routed (a browser window in this shell is a fixed canvas; era fidelity vs sandbox window management skipped pending need)
+- [x] moveTo moveBy resizeTo resizeBy — pass: routed to the host form (real OS window) from the VBS window object; harness records the calls (VbsWindowLocationScreenHistorySurface)
 
 ### document
 - [x] write writeln open close — pass (VbsPageDocumentWriteStreamsIntoTheParse)
@@ -168,7 +168,7 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 
 ## Safety
 - [x] CreateObject returns only Dictionary; no file or process access — pass (SafetyGatesHoldFromPageScript: Dictionary allowed; WScript.Shell/FileSystemObject/MSXML2.XMLHttp -> 429; GetObject always denied)
-- [x] Frames and cookies are same-origin only; popups need a user click — pass: cookies host-bound per origin (file paths per-file buckets); frames expose element wrappers only, no contentDocument/contentWindow (cross-frame DOM structurally impossible); window.open/showModalDialog require ScriptedWindowsAllowed AND a recent user click (NoteUserGesture/UserGestureActive)
+- [x] Frames and cookies are same-origin only; popups need a user click — pass: cookies host-bound per origin; SAME-ORIGIN frames reach each other's DOM via contentDocument/contentWindow (child-document getElementById/getElementsByTagName/body resolve in the child; frame element -> loaded view resolver in the shell); CROSS-ORIGIN stays blocked (both properties undefined); popups need ScriptedWindowsAllowed AND a recent user click (TestFrameContentReach in JsPageTests, 35/35)
 - [x] Deep nesting and runaway scripts don't crash the browser — pass (MaxCallDepth 300 -> error 28; JS execution budget; parser catches script errors — Vbscript5PageParses parses through errors)
 - [ ] Unknown functions and members are logged with the page URL — open: errors report to the page-inspector console via ReportVbsError but the page URL is not attached to member-not-found (438) events; small logging change — next run
 

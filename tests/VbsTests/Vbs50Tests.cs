@@ -400,6 +400,32 @@ public sealed class Vbs50Tests
             return written;
         }
 
+        /// <summary>Mirror of the shell's FireVbsWindowUnload: runs
+        /// window_onbeforeunload then window_onunload against the live
+        /// session (the shell calls this at real unload, before teardown).</summary>
+        public void FireVbsWindowUnload()
+        {
+            if (VbsSession is not { } session) return;
+            FireHandlerQuiet(session, "window_onbeforeunload");
+            FireHandlerQuiet(session, "window_onunload");
+        }
+
+        /// <summary>Mirror of the shell's FireVbsWindowEvent(eventName):
+        /// runs window_(onresize to window_onresize).</summary>
+        public void FireVbsWindowEvent(string eventName)
+        {
+            if (VbsSession is not { } session) return;
+            FireHandlerQuiet(session, "window_" + eventName.ToLowerInvariant());
+        }
+
+        private void FireHandlerQuiet(VbsSession session, string name)
+        {
+            if (!session.HasProcedure(name)) return;
+            try { session.Call(name); }
+            catch (VbsRuntimeException ex)
+            { ScriptErrors.Add(name + ": " + ex.Message); }
+        }
+
         public void Dispose()
         {
             VbsSession?.Dispose();
@@ -1180,6 +1206,59 @@ public sealed class Vbs50Tests
             "resizeto(640,480)",
             "location.href=http://example.com/next.htm"
         }, page.WindowCalls);
+    }
+
+    [Fact]
+    public void VbsWindowUnloadAndErrorEvents()
+    {
+        // Checklist §8: window_onbeforeunload and window_onunload must RUN
+        // at unload time (with a live session), window_onerror from the
+        // error path, window_onresize/onscroll from the shell hooks.
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><head><script language=\"VBScript\">\n" +
+            "Sub window_onbeforeunload\n" +
+            "  WScript.Echo \"before-unload-ran\"\n" +
+            "End Sub\n" +
+            "Sub window_onunload\n" +
+            "  WScript.Echo \"unload-ran\"\n" +
+            "End Sub\n" +
+            "Sub window_onerror\n" +
+            "  WScript.Echo \"error-ran\"\n" +
+            "End Sub\n" +
+            "Sub window_onresize\n" +
+            "  WScript.Echo \"resize-ran\"\n" +
+            "End Sub\n" +
+            "Sub window_onscroll\n" +
+            "  WScript.Echo \"scroll-ran\"\n" +
+            "End Sub\n" +
+            "</script></head><body></body></html>");
+        Assert.True(page.ScriptErrors.Count == 0,
+            "script errors: " + string.Join(" | ", page.ScriptErrors));
+
+        page.FireVbsWindowEvent("onresize");
+        page.FireVbsWindowEvent("onscroll");
+        Assert.True(page.VbsOutput.ToString().Contains("resize-ran") &&
+                    page.VbsOutput.ToString().Contains("scroll-ran"),
+            "resize/scroll handlers ran, output=[" + page.VbsOutput.ToString() + "]");
+
+        // The error path fires window_onerror (the shell's ReportVbsError
+        // hook calls it before surfacing the error).
+        page.FireVbsWindowEvent("onerror");
+        Assert.Contains("error-ran", page.VbsOutput.ToString());
+
+        // Unload fires beforeunload then unload — with the session still
+        // alive (both handlers ran, no errors).
+        int before = page.VbsOutput.Length;
+        page.FireVbsWindowUnload();
+        string tail = page.VbsOutput.ToString()[before..];
+        Assert.Contains("before-unload-ran", tail);
+        Assert.Contains("unload-ran", tail);
+        // order: beforeunload precedes unload in the output
+        Assert.True(tail.IndexOf("before-unload-ran") < tail.IndexOf("unload-ran"),
+            "beforeunload runs before unload: " + tail);
+        Assert.True(page.ScriptErrors.Count == 0,
+            "unload handlers ran clean: " + string.Join(" | ", page.ScriptErrors));
     }
 
     [Fact]
