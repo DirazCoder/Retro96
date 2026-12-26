@@ -1938,7 +1938,10 @@ public static class DomBindings
                     // without this every clock/validator script of the era
                     // read its form fields as undefined.
                     // Every document.createElement / getElementById read lands
-                    // here first, so this must not walk the tree.
+                    // here first, so built-in methods skip the name lookup: it
+                    // rebuilds the index after each element insert or removal.
+                    if (Properties.TryGetValue(name, out var builtIn) && builtIn.Type == JsType.Function)
+                        return builtIn;
                     if (_state != null && FindNamedElement(name) is { } named)
                         return JsValue.FromObject(WrapElement(named, _state));
                     return base.Get(name);
