@@ -1678,7 +1678,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             string? id = ((DomElement)n).GetAttr("id");
             if (!string.IsNullOrEmpty(id) &&
-                page.FireVbsHandler(session, id + "_" + normalized))
+                (page.FireVbsHandler(session, id + "_On" + normalized) ||
+                 page.FireVbsHandler(session, id + "_" + normalized)))
                 return true;
         }
 
