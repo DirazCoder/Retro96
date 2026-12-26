@@ -10,9 +10,9 @@ namespace Retro96.Engine.Vbs;
 /// Global; methods Test(s), Replace(s, replacement) and Execute(s) →
 /// Matches collection of Match objects (Value / FirstIndex / Length).
 ///
-/// Era notes: the replacement string is LITERAL text — $1..$9 substitution
-/// and SubMatches arrived with VBScript 5.5 (2000) and are deliberately
-/// absent. FirstIndex is 0-based, as in the real engine.
+/// Era notes: Replace expands $1-style groups and also $&amp; and friends.
+/// Microsoft documents the latter as 5.5; accepting them is deliberate.
+/// SubMatches (5.5) is absent. FirstIndex is 0-based, as in the real engine.
 ///
 /// Pages get an instance in two ways:
 ///   - `Set re = New RegExp` — the intrinsic construction this engine adds,
@@ -193,9 +193,10 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
             string s = ArgString(args, 0);
             string repl = args.Length > 1 ? ArgString(args, 1) : "";
             var re = Compile();
-            // Literal replacement (MatchEvaluator bypasses $ substitution);
-            // count 1 unless Global, per the 5.0 docs.
-            result = VbsVariant.Of(RunRegex(() => re.Replace(s, _ => repl, Global ? -1 : 1)));
+            // Count 1 unless Global, per the 5.0 docs.
+            result = VbsVariant.Of(RunRegex(() => re.Replace(s,
+                m => Js.JsRegex.Substitute(repl, s, Js.JsRegex.FromNet(m, s)),
+                Global ? -1 : 1)));
             return true;
         }
 

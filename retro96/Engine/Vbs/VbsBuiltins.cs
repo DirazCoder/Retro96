@@ -76,6 +76,17 @@ public static class VbsBuiltins
     /// conversion paths (FormatNumber, month/day names).</summary>
     public static System.Globalization.CultureInfo Locale => _locale;
 
+    /// <summary>Adopts the user's Windows locale, as IE did. The engine alone
+    /// stays invariant so its results don't depend on the machine.</summary>
+    public static void UseSystemLocale()
+    {
+        var system = System.Globalization.CultureInfo.CurrentCulture;
+        // Custom cultures have no real LCID (same range SetLocale rejects).
+        _localeField = system.LCID is >= 0x1000 and <= 0x2FFF
+            ? System.Globalization.CultureInfo.GetCultureInfo("en-US")
+            : system;
+    }
+
     public static readonly Dictionary<string, VbsBuiltinFunction> Table =
         new(StringComparer.OrdinalIgnoreCase);
 

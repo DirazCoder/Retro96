@@ -1622,6 +1622,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             try
             {
+                VbsBuiltins.UseSystemLocale();
                 page.Session = VbsSession.Create(source, this,
                     new Dictionary<string, IVbsDispatchObject>
                     {
