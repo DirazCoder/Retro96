@@ -70,6 +70,8 @@ static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
+        WarmUpJit();
+
         try
         {
             var browser = new Form1(startupSettings);
@@ -85,6 +87,47 @@ static class Program
                 "Startup Error",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
+        }
+    }
+
+    // The first compile in a process also pays for .NET compiling our compiler. Pay it
+    // here, not on the first page's click. Must run before any page has an engine: the
+    // JS runtime has process-wide state, so never move this to a background thread.
+    private static void WarmUpJit()
+    {
+        if (!Engine.Js.JsEngineOptions.JitEnabled) return;
+
+        // Enough iterations to cross the hot threshold, with a global write and a
+        // break so the loop-specializing emitter gets exercised too.
+        const string hotLoop = @"
+            var total = 0;
+            function retro96JitWarmUp() {
+                var i, j, x, y;
+                for (i = 0; i < 4; i++) {
+                    x = 0;
+                    j = 0;
+                    while (j < 50) {
+                        y = x * x;
+                        if (y > 4) break;
+                        x = x * 0.5 + 0.5;
+                        total = total + 1;
+                        j = j + 1;
+                    }
+                }
+                return total | 0;
+            }
+            retro96JitWarmUp();";
+
+        try
+        {
+            var interpreter = new Engine.Js.JsInterpreter(
+                new Engine.Js.JsScope(), null, _ => { }, _ => { });
+            interpreter.ExecuteString(hotLoop);
+        }
+        catch (Exception ex)
+        {
+            // Only a speed-up: the browser must still start if it fails.
+            DebugLog.WriteException("JIT warm-up", ex);
         }
     }
 }
