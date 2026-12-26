@@ -639,6 +639,7 @@ public static class DomBindings
         RegisterDocument(globalScope, document, canvas, state);
         RegisterHistory(globalScope, history);
         RegisterImageConstructor(globalScope, canvas, state);
+        RegisterOptionConstructor(globalScope);
 
         var windowObj = globalScope.Get("window").GetObjectOrFunction();
         windowObj.Set("document", globalScope.Get("document"));
@@ -1728,6 +1729,65 @@ public static class DomBindings
     }
 
     // ─────────────────────────────────────────────────────────────────────
+    // Option constructor (select.options.add era idiom)
+    // ─────────────────────────────────────────────────────────────────────
+
+    private static void RegisterOptionConstructor(JsScope scope)
+    {
+        var optionCtor = new JsFunction((self, args) =>
+        {
+            // new Option(text, value, defaultSelected, selected) — a plain
+            // holder object; options.add() reads text/value from it and
+            // builds the <option> element.
+            var opt = new JsObject { Class = "Option" };
+            opt.Set("text", args.Length >= 1 ? JsValue.From(args[0].ToJsString()) : JsValue.From(""));
+            opt.Set("value", args.Length >= 2 ? JsValue.From(args[1].ToJsString()) : JsValue.From(""));
+            opt.Set("defaultSelected", args.Length >= 3 && args[2].ToBoolean()
+                ? JsValue.From(true) : JsValue.From(false));
+            opt.Set("selected", args.Length >= 4 && args[3].ToBoolean()
+                ? JsValue.From(true) : JsValue.From(false));
+            return JsValue.FromObject(opt);
+        }, scope, "Option");
+        scope.Define("Option", JsValue.FromFunction(optionCtor));
+    }
+
+    /// <summary>Live element collection: index/length reads re-walk the
+    /// document on every access (table.rows, tr.cells).</summary>
+    private sealed class LiveElementCollectionObject : JsObject
+    {
+        private readonly Func<IEnumerable<DomElement>> _source;
+        private readonly BrowserCanvas? _canvas;
+        private readonly JsScope _scope;
+        private readonly DocumentBindingsState? _state;
+
+        public LiveElementCollectionObject(Func<IEnumerable<DomElement>> source,
+            BrowserCanvas? canvas, JsScope scope, DocumentBindingsState? state)
+        {
+            _source = source;
+            _canvas = canvas;
+            _scope = scope;
+            _state = state;
+            Class = "Array";
+        }
+
+        public override JsValue Get(string name)
+        {
+            var list = _source().ToList();
+            if (name == "length")
+                return JsValue.From(list.Count);
+            if (int.TryParse(name, out int i))
+            {
+                if (i >= 0 && i < list.Count)
+                    return _state != null
+                        ? JsValue.FromObject(WrapElement(list[i], _state))
+                        : JsValue.FromObject(new ElementWrapper(list[i], _canvas, _scope));
+                return JsValue.Undefined;
+            }
+            return base.Get(name);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
     // Image constructor (rollover preloading)
     // ─────────────────────────────────────────────────────────────────────
 
@@ -2185,6 +2245,114 @@ public static class DomBindings
                 return JsValue.From(selected.Length > 0 ? "Text" : "None");
             }
             return base.Get(name);
+        }
+    }
+
+    /// <summary>Live select.options collection: index/length reads walk the
+    /// select's CURRENT option children (era pages mutate then read back);
+    /// add/remove are the IE5 option mutation pair; length = n truncates.</summary>
+    private sealed class SelectOptionsObject : JsObject
+    {
+        private readonly DomElement _select;
+        private readonly BrowserCanvas? _canvas;
+        private readonly JsScope _scope;
+        private readonly DocumentBindingsState? _state;
+
+        public SelectOptionsObject(DomElement select, BrowserCanvas? canvas,
+                                   JsScope scope, DocumentBindingsState? state)
+        {
+            _select = select;
+            _canvas = canvas;
+            _scope = scope;
+            _state = state;
+            Class = "Array";
+        }
+
+        private List<DomElement> Options() => _select.ElementChildren()
+            .Where(c => c.TagName == "option")
+            .ToList();
+
+        public override JsValue Get(string name)
+        {
+            if (name == "length")
+                return JsValue.From(Options().Count);
+
+            if (name == "add")
+                return JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    if (args.Length == 0) return JsValue.Undefined;
+                    var opt = BuildOptionFrom(args[0]);
+                    if (opt == null) return JsValue.Undefined;
+                    if (args.Length > 1 && args[1].Type == JsType.Number)
+                    {
+                        int idx = (int)args[1].ToNumber();
+                        var list = Options();
+                        if (idx >= 0 && idx < list.Count)
+                            _select.InsertBefore(opt, list[idx]);
+                        else
+                            _select.AppendChild(opt);
+                    }
+                    else
+                        _select.AppendChild(opt);
+                    _canvas?.RequestRerender();
+                    return JsValue.Undefined;
+                }, _scope, "add"));
+
+            if (name == "remove")
+                return JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    int idx = args.Length > 0 ? (int)args[0].ToNumber() : -1;
+                    var list = Options();
+                    if (idx == -1 && list.Count > 0) idx = list.Count - 1;
+                    if (idx < 0 || idx >= list.Count) return JsValue.Undefined;
+                    _select.RemoveChild(list[idx]);
+                    _canvas?.RequestRerender();
+                    return JsValue.Undefined;
+                }, _scope, "remove"));
+
+            if (int.TryParse(name, out int i))
+            {
+                var list = Options();
+                if (i >= 0 && i < list.Count)
+                    return _state != null
+                        ? JsValue.FromObject(WrapElement(list[i], _state))
+                        : JsValue.FromObject(new ElementWrapper(list[i], _canvas, _scope));
+                return JsValue.Undefined;
+            }
+
+            return base.Get(name);
+        }
+
+        public override void Set(string name, JsValue value)
+        {
+            if (name == "length" && value.Type == JsType.Number)
+            {
+                int target = Math.Max(0, (int)value.ToNumber());
+                var list = Options();
+                while (list.Count > target)
+                {
+                    _select.RemoveChild(list[^1]);
+                    list.RemoveAt(list.Count - 1);
+                }
+                _canvas?.RequestRerender();
+                return;
+            }
+            base.Set(name, value);
+        }
+
+        private DomElement? BuildOptionFrom(JsValue value)
+        {
+            if (value.Type != JsType.Object && value.Type != JsType.Function)
+                return null;
+            var obj = value.GetObjectOrFunction();
+            if (obj is ElementWrapper wrapper)
+                return wrapper.Element;
+            var opt = new DomElement("option");
+            var text = obj.Get("text");
+            var val = obj.Get("value");
+            if (text.Type == JsType.String) opt.AppendChild(new DomText(text.GetString()));
+            if (val.Type == JsType.String) opt.SetAttr("value", val.GetString());
+            return opt;
         }
     }
 
@@ -3214,6 +3382,18 @@ public static class DomBindings
             if (name == "className")
                 return JsValue.From(_element.GetAttr("class") ?? "");
 
+            // table.rows / tr.cells — live era collections (BEFORE routed
+            // attrs: "rows" is also a textarea attribute name).
+            if (name == "rows" && _element.TagName == "table")
+                return JsValue.FromObject(new LiveElementCollectionObject(
+                    () => TableRows(_element), _canvas, _scope, _state));
+            if (name == "cells" && _element.TagName == "tr")
+                return JsValue.FromObject(new LiveElementCollectionObject(
+                    () => _element.ElementChildren()
+                        .Where(c => c.TagName == "td" || c.TagName == "th"),
+                    _canvas, _scope, _state));
+
+
             // ── Frame reach (checklist §5): same-origin frames reach each
             // other's DOM. contentDocument exposes the child document ONLY
             // when parent and child share an origin (scheme/host/port; the
@@ -3640,18 +3820,9 @@ public static class DomBindings
                         }
                     case "options":
                         {
-                            var arr = new JsObject { Class = "Array", Prototype = JsInterpreter.ArrayPrototype };
-                            int i = 0;
-                            foreach (var o in OptionsOf(_element))
-                            {
-                                // Cached wrappers (with state!) so option
-                                // identity is stable and handlers survive.
-                                arr.Set(i.ToString(), JsValue.FromObject(
-                                    _state != null ? WrapElement(o, _state)
-                                                   : new ElementWrapper(o, _canvas, _scope)));
-                                i++;
-                            }
-                            arr.Set("length", JsValue.From(i));
+                            // LIVE collection: numeric reads walk the select's
+                            // current <option> children on every access.
+                            var arr = new SelectOptionsObject(_element, _canvas, _scope, _state);
                             return JsValue.FromObject(arr);
                         }
                     case "length":
@@ -3661,6 +3832,21 @@ public static class DomBindings
 
             if (name == "value" && _element.TagName == "textarea")
                 return JsValue.From(_element.InnerText);
+
+            // readOnly: attribute-backed Boolean (input/textarea).
+            if (name.Equals("readOnly", StringComparison.OrdinalIgnoreCase) &&
+                _element.TagName is "input" or "textarea")
+                return JsValue.From(_element.GetAttr("readonly") != null);
+
+            // defaultValue: the HTML-at-parse value (attribute for inputs,
+            // initial inner text for textarea).
+            if (name.Equals("defaultValue", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_element.TagName == "textarea")
+                    return JsValue.From(_element.GetAttr("data-default-value") ?? _element.InnerText);
+                if (_element.TagName == "input")
+                    return JsValue.From(_element.GetAttr("value") ?? "");
+            }
 
             if (RoutedAttrs.Contains(name))
             {
@@ -3751,6 +3937,65 @@ public static class DomBindings
                     RequestReflow();
                     return WrapChildValue(row);
                 }, _scope, "insertRow"));
+            // table.deleteRow(i) — DOM Level 1: -1 removes the last row.
+            if (name == "deleteRow" && _element.TagName == "table")
+                return JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    if (args.Length == 0) return JsValue.Null;
+                    double requested = JsValue.StringToNumber(args[0].ToJsString());
+                    if (!double.IsFinite(requested)) return JsValue.Null;
+                    int index = (int)Math.Truncate(requested);
+                    var rows = TableRows(_element).ToList();
+                    if (index == -1 && rows.Count > 0)
+                        index = rows.Count - 1;
+                    if (index < 0 || index >= rows.Count) return JsValue.Null;
+                    rows[index].Parent?.RemoveChild(rows[index]);
+                    RequestReflow();
+                    return JsValue.Undefined;
+                }, _scope, "deleteRow"));
+
+            // tr.insertCell(i) — DOM Level 1; -1 appends at the end.
+            if (name == "insertCell" && _element.TagName == "tr")
+                return JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    int index = -1;
+                    if (args.Length > 0)
+                    {
+                        double requested = JsValue.StringToNumber(args[0].ToJsString());
+                        if (!double.IsFinite(requested)) return JsValue.Null;
+                        index = (int)Math.Truncate(requested);
+                    }
+                    var cells = _element.ElementChildren()
+                        .Where(c => c.TagName == "td" || c.TagName == "th").ToList();
+                    if (index == -1) index = cells.Count;
+                    if (index < 0 || index > cells.Count) return JsValue.Null;
+                    var cell = new DomElement("td");
+                    if (index < cells.Count)
+                        cells[index].Parent?.InsertBefore(cell, cells[index]);
+                    else
+                        _element.AppendChild(cell);
+                    RequestReflow();
+                    return WrapChildValue(cell);
+                }, _scope, "insertCell"));
+
+            // tr.deleteCell(i) — DOM Level 1; -1 removes the last cell.
+            if (name == "deleteCell" && _element.TagName == "tr")
+                return JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    if (args.Length == 0) return JsValue.Null;
+                    double requested = JsValue.StringToNumber(args[0].ToJsString());
+                    if (!double.IsFinite(requested)) return JsValue.Null;
+                    int index = (int)Math.Truncate(requested);
+                    var cells = _element.ElementChildren()
+                        .Where(c => c.TagName == "td" || c.TagName == "th").ToList();
+                    if (index == -1 && cells.Count > 0)
+                        index = cells.Count - 1;
+                    if (index < 0 || index >= cells.Count) return JsValue.Null;
+                    cells[index].Parent?.RemoveChild(cells[index]);
+                    RequestReflow();
+                    return JsValue.Undefined;
+                }, _scope, "deleteCell"));
+
 
             // appendChild / insertBefore / removeChild / replaceChild — the
             // old DOM mutation surface for pages that build small bits of UI
@@ -3832,6 +4077,16 @@ public static class DomBindings
 
         public override void Set(string name, JsValue value)
         {
+            // readOnly write: attribute-backed Boolean (input/textarea).
+            if (name.Equals("readOnly", StringComparison.OrdinalIgnoreCase) &&
+                _element.TagName is "input" or "textarea")
+            {
+                bool ro = value.ToBoolean();
+                if (ro) _element.SetAttr("readonly", "readonly");
+                else _element.SetAttr("readonly", null);
+                RequestReflow();
+                return;
+            }
 
             // Keep IE3's DOM intentionally old in both reads and writes.
             if (BrowserRuntime.IsInternetExplorer3 &&
