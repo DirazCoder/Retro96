@@ -1178,6 +1178,37 @@ public class Renderer : IDisposable
         if (skipFixedPositioned && fixedPosition)
             return;
 
+        // blendTrans/revealTrans in flight: fade the subtree by progress.
+        // Completed transitions paint normally (progress >= 1 -> skipped).
+        if (style != null && style.TransitionDuration > 0f &&
+            box.Element != null && box.Element.OwnerDocument() is { } trDoc)
+        {
+            float trProgress = ComputeTransitionProgress(trDoc, box.Element,
+                style.TransitionDuration);
+            if (trProgress >= 0f && trProgress < 1f)
+            {
+                int trState = g.Save();
+                var trBounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
+                    box.BorderRect.Width, box.BorderRect.Height);
+                using var trPaint = new SKPaint
+                {
+                    Color = new SKColor(0, 0, 0, (byte)(255 * EaseInOut(trProgress))),
+                };
+                g.Canvas.SaveLayer(trBounds, trPaint);
+                try
+                {
+                    PaintBoxWithClipAndFixedInner(g, box, fonts, images, hoveredElement,
+                        blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                        skipFixedPositioned, negativeParticipants);
+                }
+                finally
+                {
+                    g.Canvas.RestoreToCount(trState);
+                }
+                return;
+            }
+        }
+
         // IE5 CSS filters: paint the whole subtree into a layer with the
         // composed Skia filter, then composite. Era filters were a
         // DXTransform surface exactly like this.
@@ -1839,6 +1870,36 @@ public class Renderer : IDisposable
         PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement,
             skipAnimatedContent: false);
     }
+
+    // ─────────────────────────────────────────────────────────────────
+    // blendTrans / revealTrans (IE4/5)
+    // ─────────────────────────────────────────────────────────────────
+
+    /// <summary>Progress 0..1 of the element's running transition; starts the
+    /// clock on first sight of a visible element with a transition, advances
+    /// with the document's TransitionClockMs, and reports 1 once done.</summary>
+    private static float ComputeTransitionProgress(DomDocument doc, DomElement el,
+                                                   float durationSec)
+    {
+        double durationMs = MathF.Max(0.1f, durationSec) * 1000.0;
+        if (!doc.ActiveTransitions.TryGetValue(el, out var slot))
+        {
+            // Start the clock now; a single-frame render lands at t=0
+            // (alpha 0) — the shell's NEXT repaint advances it.
+            slot = (doc.TransitionClockMs, durationMs);
+            doc.ActiveTransitions[el] = slot;
+        }
+        if (slot.DurationMs <= 0)
+            return 1f;   // done marker: paint normally
+        double elapsed = doc.TransitionClockMs - slot.StartMs;
+        if (elapsed >= slot.DurationMs)
+            return 1f;
+        return (float)(elapsed / slot.DurationMs);
+    }
+
+    /// <summary>smoothstep: the era's fades eased at both ends.</summary>
+    private static float EaseInOut(float t) =>
+        t * t * (3f - 2f * t);
 
     // ─────────────────────────────────────────────────────────────────
     // IE5 CSS filters (Skia composition)

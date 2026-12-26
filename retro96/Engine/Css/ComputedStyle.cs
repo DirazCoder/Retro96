@@ -25,6 +25,13 @@ public class ComputedStyle
     public bool OwnFontVariant { get; set; }
     public bool OwnTextTransform { get; set; }
 
+    // === IE4/5 TRANSITIONS (blendTrans/revealTrans) ===
+    /// <summary>Parsed 'transition' property: duration in seconds (0 =
+    /// none) and whether it came from revealTrans (the DirectX wipe family,
+    /// approximated as the same alpha fade — Skia has no wipe geometry).</summary>
+    public float TransitionDuration { get; set; }
+    public bool TransitionIsReveal { get; set; }
+
     // === IE5 FILTERS ===
     /// <summary>The parsed 'filter' chain (IE5: alpha(opacity=50) blur(dx=3)
     /// ...). Filters apply in authored order at paint time.</summary>
@@ -550,6 +557,21 @@ public class ComputedStyle
                 Filters.Clear();
                 foreach (var f in CssFilter.ParseChain(value))
                     Filters.Add(f);
+                break;
+            case "transition":
+                TransitionDuration = 0f;
+                TransitionIsReveal = false;
+                foreach (var tr in CssFilter.ParseChain(value))
+                {
+                    if (tr.Name.Equals("blendtrans", StringComparison.OrdinalIgnoreCase) ||
+                        tr.Name.Equals("revealtrans", StringComparison.OrdinalIgnoreCase))
+                    {
+                        TransitionIsReveal = tr.Name.Equals("revealtrans",
+                            StringComparison.OrdinalIgnoreCase);
+                        TransitionDuration = MathF.Max(0f,
+                            tr.GetFloat("duration", 1f));
+                    }
+                }
                 break;
             case "clip": Clip = ParseClipRect(value, lengthFontSize, viewportWidth); break;
             case "position": Position = ParsePosition(value); break;

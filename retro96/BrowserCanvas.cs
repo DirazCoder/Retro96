@@ -14122,6 +14122,17 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
         _blinkVisible = !_blinkVisible;
+
+        // blendTrans/revealTrans fade frames ride the same clock: advance
+        // the document's transition state and repaint while any are live.
+        if (_document != null && _document.ActiveTransitions.Count > 0)
+        {
+            _document.TickTransitions(500);
+            Invalidate();
+            if (_document.ActiveTransitions.Count == 0)
+                RequestRerender();   // final frame paints normally
+        }
+
         // The cached page picture intentionally excludes blink subtrees.
         // Only the next GPU composition needs to run.
         Invalidate();
