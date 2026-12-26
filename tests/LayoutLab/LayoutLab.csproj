@@ -19,6 +19,7 @@
     <Compile Include="Program.cs" />
     <Compile Include="BrowserCanvasStub.cs" />
     <Compile Include="PageProbe.cs" />
+    <Compile Include="LayoutBench.cs" />
 
     <!-- engine sources (mirrors the RetroTests compile set) -->
     <Compile Include="../../retro96/Engine/Drawing/*.cs" />

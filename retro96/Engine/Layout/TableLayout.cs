@@ -174,8 +174,8 @@ public static class TableLayout
                 float horizontalPadding = padding.Left + padding.Right;
                 var cellBorders = ResolveCellBorderWidths(cell.Box, borderWidth);
                 float horizontalBorders = cellBorders.Left + cellBorders.Right;
-                float minC = MeasureCellMin(cell.Box, horizontalPadding, horizontalBorders);
-                float prefC = MeasureCellPref(cell.Box, horizontalPadding, horizontalBorders);
+                float minC = CachedCellMin(cell.Box, horizontalPadding, horizontalBorders);
+                float prefC = CachedCellPref(cell.Box, horizontalPadding, horizontalBorders);
 
                 float? expl = ResolveCellWidth(cell.Box.Element, percentBase,
                     horizontalPadding, horizontalBorders);
@@ -206,8 +206,8 @@ public static class TableLayout
                 float horizontalPadding = padding.Left + padding.Right;
                 var cellBorders = ResolveCellBorderWidths(cell.Box, borderWidth);
                 float horizontalBorders = cellBorders.Left + cellBorders.Right;
-                float minC = MeasureCellMin(cell.Box, horizontalPadding, horizontalBorders);
-                float prefC = MeasureCellPref(cell.Box, horizontalPadding, horizontalBorders);
+                float minC = CachedCellMin(cell.Box, horizontalPadding, horizontalBorders);
+                float prefC = CachedCellPref(cell.Box, horizontalPadding, horizontalBorders);
 
                 float? expl = ResolveCellWidth(cell.Box.Element, percentBase,
                     horizontalPadding, horizontalBorders);
@@ -1436,6 +1436,44 @@ public static class TableLayout
         Math.Max(1f, MeasurePref(cell, includeOwnWidth: IsCaption(cell)))
         + PrefWidthSlack + cellPadding + horizontalBorderWidth;
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // Cached cell measurement (incremental layout)
+    //
+    // MeasureCellMin/Pref are pure functions of a cell's box subtree.  When
+    // the engine is re-laying a table incrementally, clean cells (nothing
+    // dirty beneath them) produce identical measures to the previous pass,
+    // so the values are cached per element and reused instead of walking
+    // every text run and nested table again.  The cache is invalidated the
+    // same way box adoption is: any mutation marks the element's state
+    // cleared (LayoutInvalidation.ForgetInputs), and GetCellMetrics refuses
+    // dirty subtrees, so a stale value can never be served.
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private static float CachedCellMin(LayoutBox cell, float cellPadding, float horizontalBorderWidth)
+    {
+        if (cell.Element != null &&
+            LayoutInvalidation.GetCellMetrics(cell.Element) is { } m)
+            return m.MinWidth;
+        float v = MeasureCellMin(cell, cellPadding, horizontalBorderWidth);
+        if (cell.Element != null)
+            LayoutInvalidation.SetCellMetrics(cell.Element, new CellMetrics(
+                v, 0f, 0f, 0f, 0f));
+        return v;
+    }
+
+    private static float CachedCellPref(LayoutBox cell, float cellPadding, float horizontalBorderWidth)
+    {
+        if (cell.Element != null &&
+            LayoutInvalidation.GetCellMetrics(cell.Element) is { } m &&
+            m.PrefWidth > 0f)
+            return m.PrefWidth;
+        float v = MeasureCellPref(cell, cellPadding, horizontalBorderWidth);
+        if (cell.Element != null)
+            LayoutInvalidation.SetCellMetrics(cell.Element, new CellMetrics(
+                0f, v, 0f, 0f, 0f));
+        return v;
+    }
+
     // A cell's authored width is applied by ResolveCellWidth; measuring it here
     // too counts padding and border twice. Captions have no such second step.
     private static bool IsCaption(LayoutBox box) => box.Element?.TagName == "caption";
@@ -1814,8 +1852,8 @@ public static class TableLayout
                 var brd = ResolveCellBorderWidths(entry.Box, borderWidth);
                 float hChrome = pad.Left + pad.Right + brd.Left + brd.Right;
                 float cellW = min
-                    ? MeasureCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
-                    : MeasureCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
+                    ? CachedCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
+                    : CachedCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
                 float? expl = ResolveCellWidth(entry.Box.Element, 0f, pad.Left + pad.Right, brd.Left + brd.Right);
                 if (expl.HasValue) cellW = Math.Max(cellW, expl.Value);
                 colW[entry.Col] = Math.Max(colW[entry.Col], cellW);
@@ -1835,8 +1873,8 @@ public static class TableLayout
                 var pad = ResolveCellPadding(entry.Box, cellPadding);
                 var brd = ResolveCellBorderWidths(entry.Box, borderWidth);
                 float cellW = min
-                    ? MeasureCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
-                    : MeasureCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
+                    ? CachedCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
+                    : CachedCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
                 float? expl = ResolveCellWidth(entry.Box.Element, 0f, pad.Left + pad.Right, brd.Left + brd.Right);
                 if (expl.HasValue) cellW = Math.Max(cellW, expl.Value);
 

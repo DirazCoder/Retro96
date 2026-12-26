@@ -14,6 +14,11 @@ if (args.Length > 0)
     // Real font measurement — the probe is meaningless without the shared
     // font cache (natural control sizes, table min/pref widths, everything).
     InlineLayout.SetFontCache(new FontCache());
+    if (args[0] == "layout-bench")
+    {
+        LayoutBench.Run(args);
+        return;
+    }
     PageProbe.Run(args);
     return;
 }

@@ -326,12 +326,26 @@ public static class LayoutInvalidation
     {
         if (!ReuseActive || IsSubtreeDirty(cell))
             return null;
-        var state = StateBoxOf(cell).Value;
-        return state.Metrics.OuterWidth > 0f ? state.Metrics : null;
+        var metrics = StateBoxOf(cell).Value.Metrics;
+        return metrics.MinWidth > 0f || metrics.PrefWidth > 0f
+            ? metrics
+            : null;
     }
 
-    public static void SetCellMetrics(DomElement cell, in CellMetrics metrics) =>
-        StateBoxOf(cell).Value.Metrics = metrics;
+    /// <summary>Merge metric fields into the cache (each measurement writes
+    /// only its own field; the others keep their previously cached
+    /// values).</summary>
+    public static void SetCellMetrics(DomElement cell, in CellMetrics metrics)
+    {
+        var state = StateBoxOf(cell).Value;
+        var old = state.Metrics;
+        state.Metrics = new CellMetrics(
+            metrics.MinWidth > 0f ? metrics.MinWidth : old.MinWidth,
+            metrics.PrefWidth > 0f ? metrics.PrefWidth : old.PrefWidth,
+            metrics.OuterWidth > 0f ? metrics.OuterWidth : old.OuterWidth,
+            metrics.RowHeight > 0f ? metrics.RowHeight : old.RowHeight,
+            metrics.ValignShift);
+    }
 
     // ── document-level state ───────────────────────────────────────────
 
