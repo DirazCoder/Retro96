@@ -342,6 +342,12 @@ public sealed class DocumentBindingsState
             element.Style?.Visibility == VisibilityValue.Collapse)
             return Reject("visibility collapse changes layout");
 
+        // A positioned element only dirties its own area: keep the other tiles.
+        if (property == "visibility" &&
+            element.Style?.Position is PositionValue.Absolute &&
+            Canvas?.TryMoveWithoutReflow(element, box, 0f, 0f) == true)
+            return true;
+
         Canvas?.RequestRerender();
         return true;
     }
