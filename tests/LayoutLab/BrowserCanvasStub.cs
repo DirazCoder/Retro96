@@ -77,6 +77,7 @@ public class BrowserCanvas
         public bool CompletedSynchronously => true;
     }
     public void RequestRerender() { Log.Rerenders++; }
+    public virtual void NotePaintOnlyStyleUpdate(DomElement element) { }
     public void ReflowDocument() { Log.Reflows++; }
     public bool TryApplyCompositedLayerUpdates(
         DomDocument document,

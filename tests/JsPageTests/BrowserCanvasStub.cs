@@ -66,6 +66,7 @@ public class BrowserCanvas
     public void SubmitForm(DomElement? form, object? clickCoords, bool dispatchSubmitEvent = true) { }
     public void UpdateDocumentTitle(string title) { }
     public void RequestRerender() { Log.Rerenders++; }
+    public virtual void NotePaintOnlyStyleUpdate(DomElement element) { }
     public void ReflowDocument() { Log.Reflows++; }
     public bool TryApplyCompositedLayerUpdates(
         DomDocument document,

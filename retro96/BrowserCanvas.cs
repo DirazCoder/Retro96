@@ -148,6 +148,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _documentContentExtentDirty = true;
     private IntPtr _displayListGpuContextHandle;
     private Renderer? _animationRenderer;
+
+    // ── compositor (RETRO96_COMPOSITE_LAYERS, default off) ────────────
+    // One persistent cache per canvas: chunks survive across frames and
+    // navigations reset them wholesale.
+    private CompositedPageCache? _rootCompositor;
+    private Renderer? _compositorRenderer;
+    private long _paintFrameCount;
+    private bool CompositorEnabled => CompositorFlags.Enabled;
     private SizeF _documentContentExtent = SizeF.Empty;
     private PointF _scrollOffset = PointF.Empty;
 
@@ -705,6 +713,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
         _rootRasterizedDisplayList = null;
+        _rootCompositor?.Dispose();
+        _rootCompositor = null;
+        _compositorRenderer = null;
         foreach (var picture in _frameDisplayLists.Values)
             picture.Dispose();
         _frameDisplayLists.Clear();
@@ -742,6 +753,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
         _rootRasterizedDisplayList = null;
+        // Navigation/wholesale relayout: every chunk and layer from the old
+        // page is invalid.
+        _rootCompositor?.Reset();
         foreach (var picture in _frameDisplayLists.Values)
             picture.Dispose();
         _frameDisplayLists.Clear();
@@ -3649,6 +3663,22 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         };
     }
 
+    /// <summary>The page compositor (flag-gated). Created once per canvas;
+    /// Reset on navigation by InvalidateDisplayLists.</summary>
+    private CompositedPageCache? GetRootCompositor()
+    {
+        if (!CompositorEnabled) return null;
+        if (_fontCache == null || _imageCache == null || _resourceLoader == null)
+            return null;
+        if (_rootCompositor == null || _compositorRenderer == null)
+        {
+            _compositorRenderer = CreateRenderer();
+            if (_compositorRenderer == null) return null;
+            _rootCompositor = new CompositedPageCache(_compositorRenderer);
+        }
+        return _rootCompositor;
+    }
+
     private SKPicture? BuildRootDisplayList(GRContext? gpuContext)
     {
         using var timing = Retro96.DebugLog.Time("build-display-list");
@@ -3676,9 +3706,26 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float width = Math.Max(1f, Math.Max(_rootBox.Width, logicalViewport.Width));
         float height = Math.Max(1f, Math.Max(_rootBox.Height, logicalViewport.Height));
         _rootDisplayListSize = new SizeF(width, height);
+
+        // Compositor path: re-record only dirty chunks and merge; the
+        // merged picture replaces the monolithic page picture. Everything
+        // downstream (tiles, overlays, animated passes) is unchanged.
+        var compositor = GetRootCompositor();
+        if (compositor != null)
+        {
+            using var recordTiming = Retro96.DebugLog.Time("record-page");
+            compositor.RecordFrame(_rootBox, _document,
+                _fontCache, _imageCache, width, height,
+                _lastHoveredElement, _blinkVisible,
+                _keyboardFocusOutlineVisible && _keyboardFocusFrame == null
+                    ? _document.FocusedElement : null,
+                zoom: Math.Max(0.25f, EffectiveZoom));
+            return compositor.BuildMergedPicture(width, height);
+        }
+
         using var recorder = new SKPictureRecorder();
         var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f, width, height));
-        using var recordTiming = Retro96.DebugLog.Time("record-page");
+        using var recordTiming2 = Retro96.DebugLog.Time("record-page");
         renderer.RenderToCanvas(canvas, _rootBox, _document,
             _fontCache, _imageCache, width, height, 0f, 0f,
             _lastHoveredElement, _blinkVisible, _showBoxOutlines, _document.FocusedElement,
@@ -4018,6 +4065,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             int level = StackLevel(box);
             bool boxInLayer = layers.Any(layer => Contains(layer, box));
             var area = box.BorderRect;
+            var compositor = GetRootCompositor();
             foreach (var layer in layers)
             {
                 if (Contains(layer, box) || Contains(box, layer)) continue;
@@ -4036,8 +4084,17 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 {
                     canvas.ClipRect(SKRect.Create(area.Left, area.Top,
                         area.Right - area.Left, area.Bottom - area.Top));
-                    renderer.RenderAnimatedBoxToCanvas(canvas, layer, document, _fontCache!,
-                        _imageCache!, hoveredElement, blinkVisible, focusedElement, gpuContext);
+                    // Promoted participants blit their raster; everything
+                    // else re-renders through the animated-box path.
+                    if (compositor != null &&
+                        compositor.TryBlitLayer(canvas, layer))
+                    {
+                    }
+                    else
+                    {
+                        renderer.RenderAnimatedBoxToCanvas(canvas, layer, document, _fontCache!,
+                            _imageCache!, hoveredElement, blinkVisible, focusedElement, gpuContext);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -4118,6 +4175,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         var canvas = e.Surface.Canvas;
+        _paintFrameCount++;
         var currentGpuContext = GRContext;
         IntPtr currentGpuHandle = currentGpuContext?.Handle ?? IntPtr.Zero;
         if (_displayListGpuContextHandle != currentGpuHandle)
@@ -4175,6 +4233,29 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                         focusedElement: _focusedInputFrame == null ? _focusedInput : null,
                         overlayBoxes: overlays);
                 }
+
+                // Composited layers blit over the page tiles in participant
+                // order, before animated content (same slot the shell's
+                // animated pass already holds relative to the page).
+                var rootCompositor = GetRootCompositor();
+                if (_rootBox != null && rootCompositor != null && !_displayListsDirty)
+                {
+                    rootCompositor.RasterizeChangedLayers(_document!, _fontCache!,
+                        _imageCache!, _lastHoveredElement, _blinkVisible,
+                        _focusedInputFrame == null ? _focusedInput : null);
+                    rootCompositor.PaintLayers(canvas);
+
+                    if (CompositorFlags.Verify && (_paintFrameCount % 30) == 29)
+                    {
+                        // One dual-render comparison every 30 frames; a
+                        // mismatch saves composited/reference/diff PNGs.
+                        rootCompositor.VerifyFrame(canvas, _rootBox, _document!,
+                            _fontCache!, _imageCache!, logicalVw, logicalVh,
+                            _lastHoveredElement, _blinkVisible,
+                            _focusedInputFrame == null ? _focusedInput : null);
+                    }
+                }
+
                 var rootContentViewport = new RectangleF(
                     scrollX, scrollY, logicalVw, logicalVh);
                 if (_rootBox != null)
@@ -14448,6 +14529,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Control/menu zoom owns only the committed layout scale. Gesture zoom
         // was cleared above and is never folded into this value.
         _layoutZoom = next;
+        // Layers are rasterized at a specific zoom; a committed zoom change
+        // re-rasters everything (chunks too: crisp text rules differ).
+        _rootCompositor?.Reset();
         _gestureZoom = 1f;
         _gesturePanX = 0f;
         _gesturePanY = 0f;
@@ -15298,6 +15382,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return false;
 
         LayoutEngineApi.OffsetBoxTree(box, dx, dy);
+        GetRootCompositor()?.NoteMove(element);
 
         // Glyphs and outlines can paint slightly outside their box.
         before.Inflate(8f, 8f);
@@ -15305,7 +15390,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _overlayBoxes.Clear();
-        _rootRasterizedDisplayList?.Discard(new[] { before, after });
+        // A promoted element blits its layer per frame — the move itself
+        // does not discard any tiles (only a demotion/re-record will).
+        var movedCompositor = GetRootCompositor();
+        if (movedCompositor == null ||
+            movedCompositor.ChangedAreas.Count == 0 && movedCompositor.LayerAreas.Count == 0)
+            _rootRasterizedDisplayList?.Discard(new[] { before, after });
         Invalidate();
         return true;
     }
@@ -15316,7 +15406,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// </summary>
     /// <summary>Paint-only style updates land here (the twinkling-star
     /// fast path) so the compositor can account for restyle frequency.</summary>
-    public virtual void NotePaintOnlyStyleUpdate(DomElement element) { }
+    public virtual void NotePaintOnlyStyleUpdate(DomElement element)
+    {
+        GetRootCompositor()?.NoteRestyle(element);
+    }
 
     public void RequestRerender()
     {

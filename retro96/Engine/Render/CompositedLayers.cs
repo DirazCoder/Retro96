@@ -140,6 +140,22 @@ public sealed class CompositedPageCache : IDisposable
     private readonly List<SKRect> _lastFrameLayerAreas = new();
     public IReadOnlyList<SKRect> LayerAreas => _lastFrameLayerAreas;
 
+    /// <summary>Blits a promoted layer's raster (used by the shell's
+    /// repaint-layers-above pass). True when the layer was promoted and
+    /// blitted; false when the caller should re-render normally.</summary>
+    public bool TryBlitLayer(SKCanvas canvas, LayoutBox box)
+    {
+        var element = box.Element;
+        if (element == null) return false;
+        if (!_layers.TryGetValue(element, out var layer)) return false;
+        if (layer.Raster == null || !ReferenceEquals(layer.Box, box)) return false;
+        var br = box.BorderRect;
+        var local = layer.LocalBounds;
+        canvas.DrawBitmap(layer.Raster, br.X + local.Left, br.Y + local.Top,
+            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+        return true;
+    }
+
     public int ChunkCount => _chunks.Count;
     public int LayerCount => _layers.Count;
     public long Frames => _frameCount;
@@ -161,6 +177,95 @@ public sealed class CompositedPageCache : IDisposable
         _chunks.Clear();
         foreach (var layer in _layers.Values) layer.Dispose();
         _layers.Clear();
+    }
+
+    // ── verify mode (RETRO96_LAYER_VERIFY=1) ──────────────────────────
+
+    private int _verifyFrame;
+    private int _verifyMismatches;
+
+    /// <summary>Verify-mode frames that mismatched (0 = all identical).</summary>
+    public int VerifyMismatches => _verifyMismatches;
+
+    /// <summary>Renders the CURRENT page both ways — chunked (chunks +
+    /// layer blits) and monolithic — compares them, and on mismatch saves
+    /// composited/reference/diff PNGs into CompositorFlags.VerifyDir.
+    /// Returns true when identical.</summary>
+    public bool VerifyFrame(
+        SKCanvas unusedCanvas,
+        LayoutBox rootBox, DomDocument document,
+        FontCache fonts, ImageCache images,
+        float viewportWidth, float viewportHeight,
+        DomElement? hoveredElement, bool blinkVisible,
+        DomElement? focusedElement)
+    {
+        ArgumentNullException.ThrowIfNull(rootBox);
+        int w = Math.Max(1, (int)MathF.Min(viewportWidth, 2048));
+        int h = Math.Max(1, (int)MathF.Min(viewportHeight, 2048));
+
+        // 1) composited: merged chunks + layer blits
+        var composited = new SKBitmap(new SKImageInfo(w, h,
+            SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var surface = SKSurface.Create(composited.Info, composited.GetPixels(), composited.RowBytes))
+        {
+            var cvs = surface.Canvas;
+            cvs.Clear(SKColors.White);
+            float width = Math.Max(1f, Math.Max(rootBox.Width, viewportWidth));
+            float height = Math.Max(1f, Math.Max(rootBox.Height, viewportHeight));
+            RecordFrame(rootBox, document, fonts, images, width, height,
+                hoveredElement, blinkVisible, focusedElement, zoom: _rasterZoom);
+            using var merged = BuildMergedPicture(width, height);
+            cvs.DrawPicture(merged);
+            PaintLayers(cvs);
+        }
+
+        // 2) monolithic reference
+        var reference = new SKBitmap(new SKImageInfo(w, h,
+            SKColorType.Bgra8888, SKAlphaType.Premul));
+        using (var surface = SKSurface.Create(reference.Info, reference.GetPixels(), reference.RowBytes))
+        {
+            var cvs = surface.Canvas;
+            cvs.Clear(SKColors.White);
+            _renderer.RenderToCanvas(cvs, rootBox, document, fonts, images,
+                w, h, 0f, 0f, hoveredElement, blinkVisible);
+        }
+
+        // 3) compare + save on mismatch
+        bool identical = true;
+        Span<uint> pc = composited.PeekPixels().GetPixelSpan<uint>();
+        Span<uint> pr = reference.PeekPixels().GetPixelSpan<uint>();
+        for (int i = 0; i < pc.Length; i++)
+            if (pc[i] != pr[i]) { identical = false; break; }
+
+        if (!identical)
+        {
+            _verifyMismatches++;
+            try
+            {
+                System.IO.Directory.CreateDirectory(CompositorFlags.VerifyDir);
+                string prefix = System.IO.Path.Combine(CompositorFlags.VerifyDir,
+                    $"verify-{_verifyFrame}");
+                SavePng(composited, prefix + "-composited.png");
+                SavePng(reference, prefix + "-reference.png");
+                using var diff = new SKBitmap(new SKImageInfo(w, h,
+                    SKColorType.Bgra8888, SKAlphaType.Premul));
+                Span<uint> pd = diff.PeekPixels().GetPixelSpan<uint>();
+                for (int i = 0; i < pd.Length; i++)
+                    pd[i] = pc[i] == pr[i] ? 0xFF000000u : 0xFFFFFF00u;
+                SavePng(diff, prefix + "-diff.png");
+            }
+            catch { /* verification IO must never crash rendering */ }
+        }
+        _verifyFrame++;
+        return identical;
+    }
+
+    private static void SavePng(SKBitmap bmp, string path)
+    {
+        using var image = SKImage.FromPixels(bmp.Info, bmp.GetPixels(), bmp.RowBytes);
+        using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+        using var fs = System.IO.File.OpenWrite(path);
+        data.SaveTo(fs);
     }
 
     /// <summary>Drops every cache. Call on navigation, wholesale relayouts
