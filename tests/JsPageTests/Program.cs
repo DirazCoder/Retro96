@@ -160,6 +160,31 @@ public static class Program
             "value=" + referrer2.ToJsString());
     }
 
+    // ─────────────────────────────────────────────────────────────────
+    // Unknown-member errors carry the page URL (checklist §13)
+    // ─────────────────────────────────────────────────────────────────
+    private static void TestErrorLogCarriesPageUrl()
+    {
+        // ReportVbsError in the shell stamps every VBS console error with
+        // " [page-url]". The engine-side helper FormatVbsConsoleError is
+        // the single source of that format (the shell reporter calls it);
+        // this locks the contract: non-empty URL -> suffix, empty -> bare.
+        var page = new PageHarness();
+        string path = TestdataFile("voyagersisland.html");
+        page.Load(path);
+        string url = "file://" + Path.GetFullPath(path);
+
+        string message = "error '438': Object doesn't support this property or method";
+        string stamped = DomBindings.FormatVbsConsoleError(message, url);
+        Check(stamped == message + " [" + url + "]",
+            "VBS error console entries end with the page URL",
+            "stamped=" + stamped);
+        string bare = DomBindings.FormatVbsConsoleError(message, "");
+        Check(bare == message,
+            "no URL -> the message stays bare (direct-open pages)",
+            "bare=" + bare);
+    }
+
     public static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -172,6 +197,7 @@ public static class Program
         TestFramesetParseContract();
         TestFrameContentReach();
         TestDocumentReferrer();
+        TestErrorLogCarriesPageUrl();
 
         Console.WriteLine($"\n{(_failed == 0 ? $"ALL {_passed} CHECKS PASS" : _failed + " FAILURES")}");
         return _failed == 0 ? 0 : 1;
