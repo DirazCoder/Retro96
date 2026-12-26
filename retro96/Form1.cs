@@ -1607,7 +1607,11 @@ public partial class Form1 : Form
             LastModified = DocumentBindingsState.ResolveLastModified(url, responseLastModified),
             Referrer = "",
             EmbeddedScriptInfoResolver = _canvas.EmbeddedScriptInfoResolver,
-            EmbeddedScriptCall = _canvas.EmbeddedScriptCall
+            EmbeddedScriptCall = _canvas.EmbeddedScriptCall,
+            // Same-origin frames reach each other's DOM: resolve a frame
+            // element to the document loaded inside it (the wrapper's
+            // origin check decides whether to expose it).
+            FrameContentResolver = ResolveFrameContent
         };
         _jsInterpreter.ElementWrapperHook =
             e => DomBindings.WrapElement(e, _jsState);
@@ -1689,6 +1693,30 @@ public partial class Form1 : Form
             return result is HttpSuccess ok ? DecodeBody(ok) : null;
         }
         catch { return null; }
+    }
+
+    /// <summary>Frame element -> loaded child document, for the same-origin
+    /// contentDocument reach. The frame box for the element holds the loaded
+    /// view; the element wrapper's origin check decides whether to expose it.
+    /// </summary>
+    private DomDocument? ResolveFrameContent(DomElement frameEl)
+    {
+        var box = _canvas.FindFrameBox(frameEl);
+        if (box == null)
+        {
+            // Frame not laid out yet (or a detached frame element): nothing.
+            return null;
+        }
+        foreach (var (_, view) in _canvas.Frames)
+        {
+            if (ReferenceEquals(view.RootBox?.Element, frameEl))
+                return view.Document;
+            // The view's root box is INSIDE the frame; match the shell's box.
+            if (ReferenceEquals(view, _canvas.Frames.FirstOrDefault(t =>
+                    ReferenceEquals(t.Box, box)).View))
+                return view.Document;
+        }
+        return null;
     }
 
     private string RunInlineScript(DomDocument document, string scriptSource, bool isVbScript,

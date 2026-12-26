@@ -31,6 +31,19 @@ public sealed class DocumentBindingsState
 
     public JsInterpreter? Interpreter;
 
+    /// <summary>
+    /// Frame-content resolver installed by the shell: maps a frame/iframe
+    /// element to the DOCUMENT loaded inside it, or null when the frame is
+    /// not loaded. Same-origin enforcement happens in the element wrapper
+    /// that calls it (frames reach each other's DOM only when the parent
+    /// and child share an origin).
+    /// </summary>
+    public Func<DomElement, DomDocument?>? FrameContentResolver;
+
+    /// <summary>Per-frame document objects (contentDocument), cached per
+    /// page so identity is stable across reads.</summary>
+    public readonly Dictionary<DomDocument, JsObject> FrameDocumentObjects = new();
+
     /// <summary>Browser shell hooks — set by BrowserCanvas.</summary>
     public BrowserCanvas? Canvas;
 
@@ -2460,6 +2473,82 @@ public static class DomBindings
 
         public DomElement Element => _element;
 
+        /// <summary>True when this wrapper's owner document and the frame's
+        /// document share an origin. file:// pages share one origin when
+        /// they share a directory (the era local model this shell's cookie
+        /// store already uses); http(s) compares scheme/host/port.</summary>
+        private bool SameOriginWith(DomDocument frameDoc)
+        {
+            var parentUrl = _element.OwnerDocument()?.BaseUrl;
+            var childUrl = frameDoc.BaseUrl;
+            if (parentUrl == null || childUrl == null)
+                return false;   // unknown origin -> blocked
+            if (parentUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))
+                return childUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase) &&
+                       SameDirectory(parentUrl, childUrl);
+            return parentUrl.Scheme.Equals(childUrl.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(parentUrl.Host, childUrl.Host, StringComparison.OrdinalIgnoreCase) &&
+                   parentUrl.Port == childUrl.Port;
+        }
+
+        private static bool SameDirectory(
+            Retro96.Engine.Network.ParsedUrl a, Retro96.Engine.Network.ParsedUrl b)
+        {
+            string da = System.IO.Path.GetDirectoryName(a.Path ?? "") ?? "";
+            string db = System.IO.Path.GetDirectoryName(b.Path ?? "") ?? "";
+            return string.Equals(da, db, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>The frame document's JS object, created lazily in the
+        /// parent's realm (the era cross-frame scripting model: the parent's
+        /// script reaches the child's DOM through its own realm).</summary>
+        private static JsObject WrapDocument(DomDocument frameDoc,
+            DocumentBindingsState? state)
+        {
+            if (state == null)
+                return new JsObject();
+            if (state.FrameDocumentObjects.TryGetValue(frameDoc, out var cached))
+                return cached;
+            var d = new DocumentObject(frameDoc, null, state);
+            d.Set("URL", JsValue.From(frameDoc.BaseUrl?.ToAbsolute() ?? "about:blank"));
+            d.Set("referrer", JsValue.From(state.Referrer));
+
+            // Real DOM reach into the frame: the child-document lookups era
+            // pages actually used. body/all give tree access; getElementById
+            // resolves in the child document.
+            if (state.Interpreter is { } interp)
+            {
+                var scope = interp.GlobalScope;
+                d.Set("getElementById", JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    string id = args.Length > 0 ? args[0].ToJsString().Trim() : "";
+                    if (id.Length == 0) return JsValue.Null;
+                    var el = frameDoc.GetElementByIdFast(id);
+                    return el != null
+                        ? JsValue.FromObject(WrapElement(el, state))
+                        : JsValue.Null;
+                }, scope, "getElementById")));
+                d.Set("getElementsByTagName", JsValue.FromFunction(new JsFunction((self, args) =>
+                {
+                    string tag = args.Length > 0 ? args[0].ToJsString().Trim().ToLowerInvariant() : "";
+                    var arr = new JsObject();
+                    int n = 0;
+                    foreach (var el in frameDoc.ElementDescendants()
+                                 .Where(e => e.TagName == tag).ToList())
+                        arr.Set(n++.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                            JsValue.FromObject(WrapElement(el, state)));
+                    arr.Set("length", JsValue.From(n));
+                    return JsValue.FromObject(arr);
+                }, scope, "getElementsByTagName")));
+                var body = frameDoc.ElementDescendants()
+                    .FirstOrDefault(e => e.TagName == "body");
+                if (body != null)
+                    d.Set("body", JsValue.FromObject(WrapElement(body, state)));
+            }
+            state.FrameDocumentObjects[frameDoc] = d;
+            return d;
+        }
+
         // Properties stored on the element itself (attribute name → storage key)
         private static readonly HashSet<string> RoutedAttrs = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -2863,6 +2952,35 @@ public static class DomBindings
 
             if (name == "className")
                 return JsValue.From(_element.GetAttr("class") ?? "");
+
+            // ── Frame reach (checklist §5): same-origin frames reach each
+            // other's DOM. contentDocument exposes the child document ONLY
+            // when parent and child share an origin (scheme/host/port; the
+            // era local model treats file:// pages as one origin, matching
+            // the cookie store's per-file buckets staying per-directory).
+            // contentWindow returns undefined here: this shell keeps one
+            // JS realm per document and the child's window object belongs
+            // to the child's interpreter — era pages used contentDocument
+            // (and frames[n] element wrappers) to script same-origin frames.
+            if ((name == "contentDocument" || name == "contentWindow") &&
+                _element.TagName is "iframe" or "frame")
+            {
+                var frameDoc = _state?.FrameContentResolver?.Invoke(_element);
+                if (frameDoc == null)
+                    return name == "contentDocument" ? JsValue.Null : JsValue.Undefined;
+                if (!SameOriginWith(frameDoc))
+                {
+                    // Cross-origin stays blocked: no document object at all.
+                    return name == "contentDocument" ? JsValue.Undefined : JsValue.Undefined;
+                }
+                if (name == "contentDocument")
+                    return JsValue.FromObject(WrapDocument(frameDoc, _state));
+                // Same-origin contentWindow: the child document's window is
+                // reachable through its own realm; expose the child's document
+                // object wrapped as the era pages consumed it (script reach,
+                // not shell identity).
+                return JsValue.FromObject(WrapDocument(frameDoc, _state));
+            }
 
             if (_element.TagName.Equals("embed", StringComparison.OrdinalIgnoreCase) &&
                 _state?.EmbeddedScriptInfoResolver?.Invoke(_element) is { } scriptInfo &&
