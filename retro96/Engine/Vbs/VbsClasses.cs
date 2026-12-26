@@ -209,8 +209,10 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsInvokeWithCells,
             _interpreter.InvokeMethod(_class.Initialize, Array.Empty<VbsVariant>(), this);
     }
 
-    /// <summary>Runs Class_Terminate once (session teardown); errors inside
-    /// the destructor are swallowed — teardown must not derail the host.</summary>
+    /// <summary>Runs Class_Terminate once; errors inside
+    /// the destructor are swallowed so it cannot derail the caller.</summary>
+    internal bool HasPendingTerminate => !_terminated && _class.Terminate != null;
+
     internal void Terminate()
     {
         if (_terminated) return;

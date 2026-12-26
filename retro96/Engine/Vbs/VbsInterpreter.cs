@@ -107,6 +107,8 @@ public sealed class VbsInterpreter
     private readonly Dictionary<string, VbsProcedure> _procedures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, VbsClass> _classes = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<VbsClassInstance> _liveInstances = new();
+    private readonly List<VbsFrame> _activeFrames = new();
+    private readonly List<VbsVariant> _activeWithObjects = new();
     private readonly IVbsScriptHost _host;
     private readonly VbsErrObject _err = new();
     private readonly Random _random = new();
@@ -137,14 +139,13 @@ public sealed class VbsInterpreter
     /// <summary>Class names defined in this interpreter (incl. later blocks).</summary>
     public IReadOnlyCollection<string> ClassNames => _classes.Keys;
 
-    /// <summary>Deterministic teardown: runs Class_Terminate for every live
-    /// instance, newest first. Called by VbsSession.Terminate/Dispose — real
-    /// VBScript uses COM refcounting; this engine documents session-end
-    /// teardown as its lifetime model.</summary>
+    /// <summary>Runs Class_Terminate for every instance still live, newest
+    /// first. Called by VbsSession.Terminate/Dispose.</summary>
     public void TerminateClasses()
     {
-        for (int i = _liveInstances.Count - 1; i >= 0; i--)
-            _liveInstances[i].Terminate();
+        var remaining = _liveInstances.ToArray();
+        for (int i = remaining.Length - 1; i >= 0; i--)
+            remaining[i].Terminate();
         _liveInstances.Clear();
     }
 
@@ -226,8 +227,10 @@ public sealed class VbsInterpreter
                 frame.ReturnCell = ret;
             }
 
+            _activeFrames.Add(frame);
             try { ExecuteStatementList(proc.Body, frame); }
             catch (VbsExitProcedureException) { }
+            finally { _activeFrames.RemoveAt(_activeFrames.Count - 1); }
 
             return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
         }
@@ -311,6 +314,7 @@ public sealed class VbsInterpreter
                 "Object variable not set", stmt.Line);
         _ = obj;
         (f.WithStack ??= new List<VbsVariant>()).Add(objVal);
+        _activeWithObjects.Add(objVal);
         try
         {
             ExecuteStatementList(stmt.Body, f);
@@ -318,6 +322,7 @@ public sealed class VbsInterpreter
         finally
         {
             f.WithStack.RemoveAt(f.WithStack.Count - 1);
+            _activeWithObjects.RemoveAt(_activeWithObjects.Count - 1);
         }
     }
 
@@ -435,6 +440,72 @@ public sealed class VbsInterpreter
         }
     }
 
+    /// <summary>Real VBScript refcounts. This compares what was reachable before
+    /// and after a Set, so it never touches temporaries that were not rooted.
+    /// Unlike refcounting it also releases cycles. Locals that simply go out of
+    /// scope still wait for session teardown.</summary>
+    private void AssignReference(VbsExpr target, VbsVariant value, VbsFrame f)
+    {
+        if (!_liveInstances.Exists(i => i.HasPendingTerminate))
+        {
+            AssignTarget(target, value, isSet: true, f);
+            return;
+        }
+
+        var before = ReachableInstances(f);
+        AssignTarget(target, value, isSet: true, f);
+        var after = ReachableInstances(f);
+
+        foreach (var instance in _liveInstances.ToArray())
+        {
+            if (!before.Contains(instance) || after.Contains(instance)) continue;
+            // a destructor that ran just before may have stored this one again
+            if (ReachableInstances(f).Contains(instance)) continue;
+            _liveInstances.Remove(instance);
+            instance.Terminate();
+        }
+    }
+
+    private HashSet<VbsClassInstance> ReachableInstances(VbsFrame current)
+    {
+        var instances = new HashSet<VbsClassInstance>();
+        var dictionaries = new HashSet<VbsDictionaryObject>();
+        var pending = new Stack<VbsVariant>();
+
+        void AddFrame(VbsFrame frame)
+        {
+            foreach (var cell in frame.Locals.Values) pending.Push(cell.Value);
+            if (frame.Me != null) pending.Push(VbsVariant.Of(frame.Me));
+        }
+
+        foreach (var cell in _globals.Values) pending.Push(cell.Value);
+        foreach (var frame in _activeFrames) AddFrame(frame);
+        AddFrame(current);
+        foreach (var withObject in _activeWithObjects) pending.Push(withObject);
+
+        while (pending.Count > 0)
+        {
+            var value = pending.Pop();
+            if (value.Type == VbVarType.Array)
+            {
+                foreach (var element in value.AsArray().Elements()) pending.Push(element);
+                continue;
+            }
+            if (value.Type != VbVarType.Object) continue;
+
+            switch (value.AsObject())
+            {
+                case VbsClassInstance instance when instances.Add(instance):
+                    foreach (var field in instance.Fields.Values) pending.Push(field.Value);
+                    break;
+                case VbsDictionaryObject dictionary when dictionaries.Add(dictionary):
+                    foreach (var item in dictionary.Values) pending.Push(item);
+                    break;
+            }
+        }
+        return instances;
+    }
+
     private void ExecAssignment(VbsAssignmentStatement stmt, VbsFrame f)
     {
         if (stmt.IsSet)
@@ -443,7 +514,7 @@ public sealed class VbsInterpreter
             if (rhs.Type != VbVarType.Object)
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
                     "Object required", stmt.Line);
-            AssignTarget(stmt.Target, rhs, isSet: true, f);
+            AssignReference(stmt.Target, rhs, f);
             return;
         }
 
@@ -1171,8 +1242,10 @@ public sealed class VbsInterpreter
                 frame.ReturnCell = ret;
             }
 
+            _activeFrames.Add(frame);
             try { ExecuteStatementList(proc.Body, frame); }
             catch (VbsExitProcedureException) { }
+            finally { _activeFrames.RemoveAt(_activeFrames.Count - 1); }
 
             return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
         }
@@ -1225,9 +1298,14 @@ public sealed class VbsInterpreter
             }
 
             me.MethodDepth++;
+            _activeFrames.Add(frame);
             try { ExecuteStatementList(proc.Body, frame); }
             catch (VbsExitProcedureException) { }
-            finally { me.MethodDepth--; }
+            finally
+            {
+                _activeFrames.RemoveAt(_activeFrames.Count - 1);
+                me.MethodDepth--;
+            }
 
             return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
         }

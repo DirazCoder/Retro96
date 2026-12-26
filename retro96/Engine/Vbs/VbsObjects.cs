@@ -296,6 +296,8 @@ public sealed class VbsDictionaryObject : IVbsDispatchObject, IVbsIndexedPropert
 
     private string ApplyCompare(string key) => key;
 
+    internal IEnumerable<VbsVariant> Values => _items.Values;
+
     public string VbsTypeName => "Dictionary";
 
     public bool TryGetMember(string name, out VbsVariant value)
