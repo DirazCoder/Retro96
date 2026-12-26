@@ -1371,6 +1371,8 @@ public static class StyleResolver
             case "select":
                 style.FontFamily = ["Arial", "Helvetica", "sans-serif"];
                 style.Display = DisplayValue.InlineBlock;
+                // Controls don't inherit the page's font size (10pt).
+                style.FontSize = 40f / 3f;
                 if (elem.TagName == "input")
                 {
                     string type = elem.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant();
@@ -1384,6 +1386,7 @@ public static class StyleResolver
             case "textarea":
                 style.FontFamily = ["Courier New", "monospace"];
                 style.Display = DisplayValue.InlineBlock;
+                style.FontSize = 40f / 3f;
                 break;
 
             // Replaced inline

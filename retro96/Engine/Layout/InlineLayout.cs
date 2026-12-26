@@ -441,7 +441,7 @@ public static class InlineLayout
             return false;
 
         var font = ResolveRunFont(style);
-        height = Math.Max(22f, font.GetHeight(_measureG) + 10f);
+        height = Math.Max(21f, font.GetHeight(_measureG) + 6f);
 
         switch (el.TagName)
         {
