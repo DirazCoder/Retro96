@@ -2399,6 +2399,7 @@ public static class LayoutEngine
         var verticalBars = new Dictionary<LayoutBox, bool>();
         foreach (var b in root.Descendants())
         {
+            if (b.IsInFixedSubtree) continue;
             var mr = b.MarginRect;
             float scrollableRight = b.ScrollableMarginRightUsing(verticalBars);
             if (scrollableRight > maxRight) maxRight = scrollableRight;

@@ -3463,7 +3463,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var verticalBars = new Dictionary<LayoutBox, bool>();
         foreach (var box in rootBox.Descendants())
         {
-            if (ReferenceEquals(box, rootBox)) continue;
+            if (ReferenceEquals(box, rootBox) || box.IsInFixedSubtree) continue;
             width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
             height = Math.Max(height, box.ClipBottomToAncestors(box.Y + Math.Max(0f, box.Height)));
         }
@@ -6737,7 +6737,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             var verticalBars = new Dictionary<LayoutBox, bool>();
             foreach (var box in _rootBox.Descendants())
             {
-                if (ReferenceEquals(box, _rootBox)) continue;
+                if (ReferenceEquals(box, _rootBox) || box.IsInFixedSubtree) continue;
                 width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
                 height = Math.Max(height, box.ClipBottomToAncestors(box.Y + Math.Max(0f, box.Height)));
             }
@@ -12076,7 +12076,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var verticalBars = new Dictionary<LayoutBox, bool>();
         foreach (var box in rootBox.Descendants())
         {
-            if (ReferenceEquals(box, rootBox)) continue;
+            if (ReferenceEquals(box, rootBox) || box.IsInFixedSubtree) continue;
             width = Math.Max(width, box.ScrollableRightUsing(verticalBars));
             height = Math.Max(height, box.ClipBottomToAncestors(box.Y + Math.Max(0f, box.Height)));
         }

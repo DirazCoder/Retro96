@@ -98,6 +98,19 @@ public class LayoutBox
     public bool IsFixedPositioned =>
         EffectiveStyle?.Position == PositionValue.Fixed;
 
+    // Fixed boxes and everything inside them stay with the viewport, so they
+    // can't be scrolled to and mustn't lengthen the page (CSS2 §9.6.1).
+    public bool IsInFixedSubtree
+    {
+        get
+        {
+            for (var box = this; box != null; box = box.Parent)
+                if (box.IsFixedPositioned)
+                    return true;
+            return false;
+        }
+    }
+
     public bool IsPositioned =>
         IsAbsolutelyPositioned ||
         (EffectiveStyle?.Position is PositionValue.Relative or PositionValue.Absolute or PositionValue.Fixed);
