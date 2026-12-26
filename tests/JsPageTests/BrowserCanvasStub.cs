@@ -51,6 +51,7 @@ public class BrowserCanvas
     }
     public void ClearPageSelection() { }
     public string? GetDomSelectionText() => null;
+        public void SelectTextRange(Engine.Dom.DomElement root, int start, int end) { }
     public bool IsHandleCreated { get; } = true;
     public bool IsDisposed { get; private set; }
     public void Dispose() => IsDisposed = true;
