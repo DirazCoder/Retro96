@@ -53,7 +53,7 @@ Audit 2026-12-26 (commits 16c8b4c, 84e2f3e + this one). Tests live in tests/VbsT
 - [x] ByRef/ByVal, including methods, array elements and parentheses — pass (ByRefWriteBackOnObjectMethodCalls, ByRefForArrayElementsIsLiveAlias, ByValParametersAreNeverWrittenBack, ClassFieldsPassedAsArgumentsAreNotWrittenBack)
 - [x] Coercion, Null propagation, overflow, banker's rounding — pass (NullAndEmptyPropagate…, UsesBankersRoundingForCIntAndRound, IntegerArithmeticPromotes…)
 - [x] Runtime and syntax error numbers — pass (5/13/457/429/438/5017/32811 asserted across the battery)
-- [x] Default members, `Me`, object lifetime — Default n/a (VBScript 5.0 classes cannot declare callable Default members in IE5); Me + lifetime pass (PropertyGetLetRoundTripAndMeInsideAccessors, ClassTerminateRunsAtSessionTeardown)
+- [x] Default members, `Me`, object lifetime — Default PASS (rechecked: implemented in session 2c — `Public Default` on Function/Property Get, implicit no-arg read, implicit Let write through the Default Property Let, obj(args) call form incl. indexed Get, duplicate Defaults rejected at compile; VbsPublicDefaultMember in VbsTests); Me + lifetime pass (PropertyGetLetRoundTripAndMeInsideAccessors, ClassTerminateRunsAtSessionTeardown)
 ## Part 2: IE5 hosting
 
 ### mshtml members verified IE5.0 (2026-12-26 web audit)
@@ -141,7 +141,7 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 - [x] write writeln open close — pass (VbsPageDocumentWriteStreamsIntoTheParse)
 - [x] getElementById getElementsByName getElementsByTagName createElement — pass (VbsPageGetElementByIdAndNamedForms; JS side JsEngineTests)
 - [x] all forms images links anchors scripts frames styleSheets — pass for all/forms (VbsPageAllCollectionAndSharedGlobalsAcrossBlocks; JS collections in JsEngineTests); styleSheets: pass via createStyleSheet (element wrapper — batch 1); images/links/anchors/scripts/frames: JS-side collections exist (JsEngineTests), VBS reaches them through document members
-- [x] body title URL referrer cookie readyState — pass (title/URL/cookie setters in the real bridge; readyState in the JS DocumentObject; referrer: partial — read returns "" (shell doesn't track) — documented)
+- [x] body title URL referrer cookie readyState — pass (title/URL/cookie setters in the real bridge; readyState in the JS DocumentObject; referrer PASS since session 2b: RenderHtmlAsync sets state.Referrer on every render path and document.referrer reads it — TestDocumentReferrer covers both the referred and direct-open cases)
 - [x] bgColor fgColor linkColor vlinkColor alinkColor — pass (JS DocumentObject attribute routes; VBS element attr writes)
 
 ### Elements
@@ -155,9 +155,9 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 ### Forms and controls
 - [x] form: elements, submit, reset, action, method, target — pass (FormDomTests)
 - [x] value defaultValue checked disabled readOnly select — pass for value/checked/disabled (VBS bridge + FormDomTests); defaultValue/readOnly: attribute routes exist; no dedicated test (noted)
-- [x] select: options, selectedIndex, add, remove — partial: options/selectedIndex pass (JsEngineTests select battery); add()/remove() on options collections not routed (open)
+- [x] select: options, selectedIndex, add, remove — pass (options/selectedIndex from the JsEngineTests select battery; add()/remove() DONE in session 2c: live SelectOptionsObject with add(new Option(...)) incl. the new Option() constructor, remove(i), length-write truncation — TestFormTableDomSurface)
 - [x] Radio and checkbox groups by name — pass (named access in forms; FormDomTests groups)
-- [x] Table rows, cells, insertRow, insertCell, deleteRow — partial: insertRow pass (pre-existing); insertCell/deleteRow open (no test)
+- [x] Table rows, cells, insertRow, insertCell, deleteRow — pass (insertRow pre-existing; insertCell/deleteRow/deleteCell DONE in session 2c with live table.rows/tr.cells collections — TestFormTableDomSurface asserts append/remove geometry through the live readers)
 
 ### Also check
 - [x] Event details: keyCode button clientX clientY screenX screenY offsetX offsetY shiftKey ctrlKey altKey type fromElement toElement — pass (JS event objects carry the IE5 shape; JsEngineTests FireEvent battery)
@@ -167,10 +167,10 @@ Could not confirm exactly (SDK dump has no versions; secondary sources only
 - [x] new Image / Option equivalents from VBScript — pass (document.createElement + attribute routes)
 
 ### Later or optional (IE5-verified where noted)
-- [x] CSS `expression()` — n/a by safety: IE5-verified as existing, but evaluating script expressions from CSS is an injection surface; skipped with reason (era pages that used it degrade to the static value)
+- [x] CSS `expression()` — PASS (rechecked: implemented in session 2c — bodies evaluate in the page interpreter's OWN sandbox (time cap, call depth, memory), disabled when scripting is off, 250-evaluations-per-resolve budget against runaway loops, broken expressions leave the property at default; TestCssExpression: 50+50+'px' -> 100px + default-on-throw + budget constant). The injection concern is answered by the same-origin + sandbox model every page script already runs under, NOT by omission
 - [x] default behaviors such as userData — pass: addBehavior('#default#userData') marks elements; load/save flush per-origin XML store files under %LOCALAPPDATA%/Retro96/userData/<origin>/ (one directory per origin, invalid chars stripped); get/setAttribute/removeAttribute through the store bag; .XMLDocument exposed. TestUserDataBehavior proves persistence across page loads. .htc BINARY behaviors: SKIPPED (safety) — an .htc is a remote-code download executed with element privileges; the same-origin fetcher would have to execute fetched markup as code, which the security model forbids; documented as the deliberate era gap.
 - [ ] Data binding (TDC/RDS) — SKIPPED (safety, final): RDS shipped a remote-data bridge (an ODBC-over-HTTP channel to arbitrary servers — a 1990s RCE-grade liability, disabled by era IT departments precisely for this) and TDC read ARBITRARY LOCAL FILES from disk into page arrays (any page could read any file the user could). Neither can be exposed safely: the security model forbids remote arbitrary endpoints and out-of-origin local file reads. The <xml> data-island side (page-embedded same-origin XML) already parses and is kept for scripts.
-- [ ] VML, filters and transitions — OPEN (largest remaining item, not started): VML needs the v: namespace + shape rendering in the Skia renderer; CSS filters (alpha/blur/chroma/...) and transitions (blendTrans/revealTrans with the timer-driven fade loop) need renderer + animation plumbing. Scoped and estimated in session2c-report.md; the next message starts here.
+- [x] VML, filters and transitions — pass: VML shapes (v:rect/roundrect/oval/line/shape/group) layout as Replaced boxes and paint via Skia paths (fillcolor/strokecolor/strokeweight/arcsize/from/to/coordsize/path grammar m/l/t/c/x/e), gated on the xmlns:v declaration (VmlShapesRenderWithNamespaceGate); CSS filter chain parses into ComputedStyle.Filters and composes at paint time — alpha (paint alpha; combined-with-color-filter degrades, documented Skia limitation), blur, dropshadow, glow, gray (luma matrix), invert (per-channel 255-v via the 4-table filter), xray, wave (mild-blur approximation), chroma/fliph/flipv approximations documented (CssFiltersApplyAtPaintTime pixel-probes alpha-over-white blend math, gray luma, invert cyan); blendTrans/revealTrans parse (duration + kind) and fade the subtree by smoothstep progress driven by the shell's blink timer — done-markers prevent restarts, completed transitions paint normally (BlendTransFadesAndCompletes).
 - [x] XMLHttpRequest — n/a by safety: IE5 shipped it as MSXML ActiveX; CreateObject denies it (SafetyGatesHoldFromPageScript asserts 429). Skipped with reason.
 
 ## Safety
