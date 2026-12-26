@@ -149,7 +149,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private IntPtr _displayListGpuContextHandle;
     private Renderer? _animationRenderer;
 
-    // ── compositor (RETRO96_COMPOSITE_LAYERS, default off) ────────────
+    // ── compositor (RETRO96_COMPOSITE_LAYERS, default on) ────────────
     // One persistent cache per canvas: chunks survive across frames and
     // navigations reset them wholesale.
     private CompositedPageCache? _rootCompositor;

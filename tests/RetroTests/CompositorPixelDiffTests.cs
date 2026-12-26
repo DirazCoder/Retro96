@@ -37,7 +37,7 @@ public class CompositorPixelDiffTests
         {
             try
             {
-            CompositorFlags.Override = null;
+            CompositorFlags.Override = () => false;
             var rigOff = new CompositorDiffRig(vw, vh);
             rigOff.Load(html, url);
             before?.Invoke(rigOff);
@@ -405,7 +405,7 @@ public class CompositorPixelDiffTests
         {
             try
             {
-            CompositorFlags.Override = null;
+            CompositorFlags.Override = () => false;
             var rigOff = new CompositorDiffRig(800, 600);
             rigOff.Load(html);
             for (int i = 0; i < frame; i++) using (rigOff.RunFrame(false)) { }

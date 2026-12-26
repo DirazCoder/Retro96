@@ -90,7 +90,7 @@ static int Diff(string page, string html, int frames, int vw, int vh, string out
                 bool noTiles = false, bool chunksOnly = false)
 {
     Directory.CreateDirectory(outDir);
-    bool compositorOn = Environment.GetEnvironmentVariable("RETRO96_COMPOSITE_LAYERS") == "1";
+    bool compositorOn = Retro96.Engine.Render.CompositorFlags.Enabled;
     Console.WriteLine($"[diag] diff running with compositor={(compositorOn ? "ON" : "OFF")}" +
                       (noTiles ? " [NO TILES]" : "") + (chunksOnly ? " [CHUNKS ONLY]" : ""));
     var rig = new PageRig(vw, vh);

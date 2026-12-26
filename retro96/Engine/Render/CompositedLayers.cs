@@ -12,7 +12,7 @@ namespace Retro96.Engine.Render;
 
 /// <summary>
 /// Opt-in RenderingNG-style compositor for the Retro96 renderer
-/// (RETRO96_COMPOSITE_LAYERS=1, default OFF).
+/// (on by default; RETRO96_COMPOSITE_LAYERS=0 turns it off).
 ///
 /// Paint chunks — the root stacking context's paint output is split into a
 /// base chunk (canvas + body background, the root context's own paint,
@@ -38,11 +38,11 @@ namespace Retro96.Engine.Render;
 public static class CompositorFlags
 {
     /// <summary>Test/shell override hook. When null, the environment
-    /// variable decides (RETRO96_COMPOSITE_LAYERS=1, default off).</summary>
+    /// variable decides (on unless RETRO96_COMPOSITE_LAYERS=0).</summary>
     public static Func<bool>? Override;
 
     public static bool Enabled =>
-        Override?.Invoke() ?? Environment.GetEnvironmentVariable("RETRO96_COMPOSITE_LAYERS") == "1";
+        Override?.Invoke() ?? Environment.GetEnvironmentVariable("RETRO96_COMPOSITE_LAYERS") != "0";
 
     /// <summary>RETRO96_LAYER_DEBUG=1 (implies Enabled): outline every
     /// chunk/layer and log why each layer was created.</summary>
@@ -982,7 +982,7 @@ public sealed class CompositedPageCache : IDisposable
             : Inflate(SubtreeBounds(chunk.Owner), 128f);
 
         using var recorder = new SKPictureRecorder();
-        var canvas = recorder.BeginRecording(recordBounds);
+        var canvas = recorder.BeginRecording(recordBounds, useRTree: true);
         if (chunk.Owner == null)
         {
             // EXACTLY the shell's page-picture flags: animated content,
