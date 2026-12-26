@@ -985,6 +985,11 @@ public class Renderer : IDisposable
             var zero = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
             var positive = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
             CollectStackingContextParticipants(rootBox, negative, zero, positive);
+            // ALL participants are held back from the in-flow walk: negative
+            // ones paint through the negativeParticipants slot inside
+            // PaintBoxCore, zero/positive ones through their own chunks —
+            // exactly the deferral PaintStackingContext performs.
+            foreach (var item in negative) _deferredStackedBoxes.Add(item.Box);
             foreach (var item in zero) _deferredStackedBoxes.Add(item.Box);
             foreach (var item in positive) _deferredStackedBoxes.Add(item.Box);
 

@@ -61,6 +61,8 @@
     <Compile Include="../../retro96/Engine/Plugins/PluginSandboxProtocol.cs" />
     <!-- test sources -->
     <Compile Include="TestHelpers.cs" />
+    <Compile Include="CompositorDiffRig.cs" />
+    <Compile Include="CompositorPixelDiffTests.cs" />
     <Compile Include="EngineRegressionTests.cs" />
     <Compile Include="IncrementalLayoutTests.cs" />
     <Compile Include="HtmlParserTests.cs" />
@@ -81,6 +83,7 @@
     <Compile Include="../../retro96/Engine/Render/ImageDecoder.cs" />
     <Compile Include="../../retro96/Engine/Render/DataUriDecoder.cs" />
     <Compile Include="../../retro96/Engine/Render/Renderer.cs" />
+    <Compile Include="../../retro96/Engine/Render/CompositedLayers.cs" />
     <Compile Include="../../retro96/Engine/Render/TextareaOverlay.cs" />
     <Compile Include="../../retro96/Engine/Render/SelectionOverlay.cs" />
     <Compile Include="../../retro96/Engine/Render/PasswordMaskLayout.cs" />
