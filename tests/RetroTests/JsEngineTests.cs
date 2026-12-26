@@ -881,15 +881,15 @@ public class JsEngineTests
         try
         {
             BrowserRuntime.Apply(new UserSettings { EngineMode = RetroEngineMode.InternetExplorer5 });
-            Check.That(!Engine.Js.JsInterpreter.IsMouseEventName("onmouseenter"),
+            Check.That(!JsInterpreter.IsMouseEventName("onmouseenter"),
                 "IE5 persona: onmouseenter is not a mouse event name");
-            Check.That(!Engine.Js.JsInterpreter.IsMouseEventName("onmouseleave"),
+            Check.That(!JsInterpreter.IsMouseEventName("onmouseleave"),
                 "IE5 persona: onmouseleave is not a mouse event name");
-            Check.That(Engine.Js.JsInterpreter.IsMouseEventName("onclick"),
+            Check.That(JsInterpreter.IsMouseEventName("onclick"),
                 "IE5 persona: the IE4/IE5 mouse events stay");
 
             BrowserRuntime.Apply(new UserSettings { EngineMode = RetroEngineMode.Retro96 });
-            Check.That(Engine.Js.JsInterpreter.IsMouseEventName("onmouseenter"),
+            Check.That(JsInterpreter.IsMouseEventName("onmouseenter"),
                 "Retro96 superset persona keeps onmouseenter");
         }
         finally

@@ -15,6 +15,55 @@ namespace RetroTests;
 public class EngineRegressionTests
 {
     [Fact]
+    public void VmlShapesRenderWithNamespaceGate()
+    {
+        // VML (IE5): with xmlns:v declared, v:rect/v:oval/v:roundrect paint
+        // their shapes; without it, nothing renders (era required the
+        // namespace declaration for the behavior to activate).
+        var images = new ImageCache();
+        var loader = new ResourceLoader(new CookieStore());
+        string withNs =
+            "<html xmlns:v='urn:schemas-microsoft-com:vml'><body>" +
+            "<v:rect id='r' style='position:absolute;left:10px;top:10px;width:80px;height:40px' fillcolor='#ff0000' />" +
+            "<v:oval id='o' style='position:absolute;left:10px;top:60px;width:80px;height:40px' fillcolor='#0000ff' />" +
+            "<v:roundrect id='q' style='position:absolute;left:10px;top:110px;width:80px;height:40px' arcsize='.5' fillcolor='#00ff00' />" +
+            "</body></html>";
+        var (doc, root) = LayoutHarness.Parse(withNs);
+        var bmp = LayoutHarness.Render(doc, root, images, loader);
+
+        var rbox = LayoutHarness.BoxOf(root, doc.ElementDescendants().First(e => e.GetAttr("id") == "r"))!;
+        var rectPixel = bmp.GetPixel((int)(rbox.ContentRect.Left + 40), (int)(rbox.ContentRect.Top + 20));
+        Check.That(rectPixel.R > 200 && rectPixel.G < 80 && rectPixel.B < 80,
+            "v:rect fills red", rectPixel.ToString());
+
+        var obox = LayoutHarness.BoxOf(root, doc.ElementDescendants().First(e => e.GetAttr("id") == "o"))!;
+        var ovalPixel = bmp.GetPixel((int)(obox.ContentRect.Left + 40), (int)(obox.ContentRect.Top + 20));
+        Check.That(ovalPixel.B > 200 && ovalPixel.R < 80,
+            "v:oval fills blue", ovalPixel.ToString());
+
+        var qbox = LayoutHarness.BoxOf(root, doc.ElementDescendants().First(e => e.GetAttr("id") == "q"))!;
+        var rrPixel = bmp.GetPixel((int)(qbox.ContentRect.Left + 40), (int)(qbox.ContentRect.Top + 20));
+        Check.That(rrPixel.G > 200 && rrPixel.R < 80,
+            "v:roundrect fills green", rrPixel.ToString());
+
+        // No namespace -> the shapes render nothing (gate works).
+        string withoutNs =
+            "<html><body>" +
+            "<v:rect id='r' style='position:absolute;left:10px;top:10px;width:80px;height:40px' fillcolor='#ff0000' />" +
+            "</body></html>";
+        var (doc2, root2) = LayoutHarness.Parse(withoutNs);
+        var bmp2 = LayoutHarness.Render(doc2, root2, images, loader);
+        var rbox2 = LayoutHarness.BoxOf(root2, doc2.ElementDescendants().First(e => e.GetAttr("id") == "r"))!;
+        var noPixel = bmp2.GetPixel((int)(rbox2.ContentRect.Left + 40), (int)(rbox2.ContentRect.Top + 20));
+        // White (255,255,255) = nothing painted: the era required the
+        // namespace declaration for the behavior to activate at all.
+        Check.That(noPixel.R > 200 && noPixel.G > 200 && noPixel.B > 200,
+            "no xmlns:v -> no VML rendering (pixel stays white)", noPixel.ToString());
+
+        Check.Done();
+    }
+
+    [Fact]
     public void InlineFloatsKeepTheirBoxAndOverflowContainerIncludesTheirHeight()
     {
         var (doc, root) = LayoutHarness.Parse(
