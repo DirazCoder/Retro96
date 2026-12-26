@@ -41,6 +41,17 @@ public class PageInspector : Form
     }
 
     private static readonly List<ConsoleLine> ConsoleLines = new();
+
+    /// <summary>Recent console entries (level, message) for tests and
+    /// diagnostics — the same sink ReportVbsError publishes to.</summary>
+    public static IReadOnlyList<(string Level, string Message)> RecentConsole
+    {
+        get
+        {
+            lock (ConsoleLock)
+                return ConsoleLines.Select(l => (l.Level, l.Message)).ToList();
+        }
+    }
     private static readonly object ConsoleLock = new();
     private static event Action? ConsoleUpdated;
     private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)

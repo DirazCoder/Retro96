@@ -1796,7 +1796,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             try { FireVbsWindowOnError(_document); }
             catch { /* the error reporter must never throw */ }
         }
-        PageInspector.PublishConsole("error", $"VBScript error: {message}", DateTime.Now);
+        // Attach the page URL so unknown-member/438 events identify their
+        // page (checklist §13: era console entries carried the document).
+        string pageUrl = _document?.BaseUrl?.ToAbsolute() ?? "";
+        PageInspector.PublishConsole("error",
+            $"VBScript error: {Engine.Js.DomBindings.FormatVbsConsoleError(message, pageUrl)}",
+            DateTime.Now);
         SetStatus($"VBScript error: {message}");
     }
 

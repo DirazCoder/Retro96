@@ -605,6 +605,13 @@ public sealed class DocumentBindingsState
 /// </summary>
 public static class DomBindings
 {
+    /// <summary>The console format for VBScript errors from page scripts:
+    /// the message with " [page-url]" appended when a URL is known (era
+    /// console entries identified their page). Single source — the shell's
+    /// ReportVbsError calls this.</summary>
+    public static string FormatVbsConsoleError(string message, string pageUrl) =>
+        string.IsNullOrEmpty(pageUrl) ? message : message + " [" + pageUrl + "]";
+
     // HTML void elements that never receive an explicit closing tag.
     // Keep this aligned with HtmlParser.IsVoidElement for DOM serialization.
     private static readonly HashSet<string> VoidElements = new(StringComparer.OrdinalIgnoreCase)
