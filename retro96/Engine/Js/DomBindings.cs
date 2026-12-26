@@ -1209,7 +1209,31 @@ public static class DomBindings
                 JsValue.From(modern ? 6325 : 0)));
         }
 
+        ExposeBuiltinsOnWindow(scope, w);
         scope.Define("window", JsValue.FromObject(w));
+    }
+
+    // The window is the global object, so window.Math must be Math. Google's
+    // Closure startup code throws "Cannot find global object" otherwise.
+    private static void ExposeBuiltinsOnWindow(JsScope scope, JsObject window)
+    {
+        foreach (string name in new[]
+        {
+            "Object", "Function", "Array", "String", "Number", "Boolean",
+            "Date", "RegExp", "Math", "Error", "TypeError", "RangeError",
+            "EvalError", "ReferenceError", "SyntaxError", "URIError",
+            "parseInt", "parseFloat", "isNaN", "isFinite", "escape", "unescape",
+            "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent"
+        })
+        {
+            // A second registration must not undo a script's override.
+            if (window.Properties.ContainsKey(name)) continue;
+            var value = scope.Get(name);
+            if (value.Type is not (JsType.Object or JsType.Function)) continue;
+            window.Set(name, value);
+            window.Attrs ??= new Dictionary<string, JsObject.PropAttr>();
+            window.Attrs[name] = JsObject.PropAttr.DontEnum;
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────
