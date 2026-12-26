@@ -126,8 +126,10 @@ public class LayoutBox
     {
         const float epsilon = 0.5f;
         var viewport = PaddingRect;
-        float contentRight = viewport.Right;
-        float contentBottom = viewport.Bottom;
+        // Start at the near edges. Starting at the far ones made one scrollbar
+        // force the other, since the bar shrinks the viewport below that value.
+        float contentRight = viewport.Left;
+        float contentBottom = viewport.Top;
 
         if (Children.Count > 0)
         {
@@ -198,7 +200,9 @@ public class LayoutBox
 
         return new OverflowScrollMetrics(
             hasVerticalScrollbar, hasHorizontalScrollbar,
-            viewportWidth, viewportHeight, contentRight, contentBottom,
+            viewportWidth, viewportHeight,
+            Math.Max(contentRight, viewport.Left + viewportWidth),
+            Math.Max(contentBottom, viewport.Top + viewportHeight),
             maxScrollX, maxScrollY);
     }
 
