@@ -309,6 +309,43 @@ public static class StyleResolver
         ResolveDocument(doc, cached.Index, viewportWidth);
     }
 
+    /// <summary>Restyles only the subtrees whose :hover state differs between
+    /// the two elements.  Returns false when the change can reach further and
+    /// the whole document has to be resolved.</summary>
+    internal static bool TryResolveHoverChange(
+        DomDocument doc, DomElement? previous, DomElement? current, float viewportWidth)
+    {
+        if (!AuthorRuleCache.TryGetValue(doc, out var cached) ||
+            !IsAuthorRuleCacheCurrent(doc, cached) ||
+            !cached.ViewportWidth.Equals(viewportWidth) ||
+            cached.Index.HasSiblingSelectors ||
+            doc.TextSizeScale != 1f)
+            return false;
+
+        var before = previous == null ? new List<DomElement>() : HoveredElementAndAncestors(previous).ToList();
+        var after = current == null ? new List<DomElement>() : HoveredElementAndAncestors(current).ToList();
+
+        // Shared ancestors stay hovered. The outermost element on each side
+        // that isn't shared contains everything whose state flipped.
+        var roots = new[]
+        {
+            before.LastOrDefault(element => !after.Contains(element)),
+            after.LastOrDefault(element => !before.Contains(element))
+        };
+
+        foreach (var root in roots)
+        {
+            if (root == null) continue;
+            if (!TryResolveElement(root, doc, viewportWidth)) return false;
+            // Generated content is only filled in by a document resolve.
+            if (root.ElementDescendants().Prepend(root).Any(element =>
+                    element.Style is { } style &&
+                    (style.GeneratedBefore != null || style.GeneratedAfter != null)))
+                return false;
+        }
+        return true;
+    }
+
     private static void ResolveDocument(
         DomDocument doc, AuthorRuleIndex ruleIndex, float viewportWidth)
     {
@@ -702,6 +739,8 @@ public static class StyleResolver
                 entry => entry.Value.ToArray(),
                 StringComparer.OrdinalIgnoreCase);
         }
+
+        public bool HasSiblingSelectors => _siblingSelectors.Any();
 
         public bool HasSiblingDependentSelector(DomElement element, string newClass)
         {

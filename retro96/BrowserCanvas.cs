@@ -9249,6 +9249,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool previousHoverLayoutAffecting = hoveredChanged &&
             doc.HoveredElement != null &&
             StyleResolver.HasLayoutAffectingHoverRule(doc);
+        var previousHovered = doc.HoveredElement;
         doc.HoveredElement = hovered;
         doc.ActiveElement = active;
         doc.FocusedElement = focused;
@@ -9299,7 +9300,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     // just the legacy BODY ALINK paint color. Re-resolve styles
                     // without rebuilding layout when the changes only affect
                     // painting.
-                    StyleResolver.ResolveInteractionStyles(doc, styleViewportWidth);
+                    using (Retro96.DebugLog.Time("hover-style"))
+                    {
+                        if (activeChanged || focusedChanged ||
+                            !StyleResolver.TryResolveHoverChange(
+                                doc, previousHovered, hovered, styleViewportWidth))
+                            StyleResolver.ResolveInteractionStyles(doc, styleViewportWidth);
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -9315,8 +9322,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // unstyled link must not invalidate and re-record the entire page.
             if (hoverStyleChanged || activeChanged || focusedChanged)
             {
-                if (stylesBefore == null || !TryRepaintChangedAreas(doc, stylesBefore))
-                    InvalidateDisplayLists();
+                using (Retro96.DebugLog.Time("hover-repaint"))
+                {
+                    if (stylesBefore == null || !TryRepaintChangedAreas(doc, stylesBefore))
+                        InvalidateDisplayLists();
+                }
                 Invalidate();
             }
             return;
