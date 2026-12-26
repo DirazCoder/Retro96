@@ -254,30 +254,62 @@ public class JsInterpreter
         return Array.Empty<JsValue>();
     }
 
-    // window is not a DomElement, so its attachEvent handlers live apart.
-    private readonly List<(string Event, JsValue Handler)> _windowHandlers = new();
-
-    internal void AttachWindowHandler(string eventName, JsValue handler) =>
-        _windowHandlers.Add((NormalizeEventKey(eventName), handler));
-
-    internal bool DetachWindowHandler(string eventName, JsValue handler)
+    // window and document are not DomElements, so their attachEvent handlers live apart.
+    internal sealed class HostHandlers
     {
-        string key = NormalizeEventKey(eventName);
-        int i = _windowHandlers.FindIndex(h => h.Event == key && h.Handler.StrictEquals(handler));
-        if (i < 0) return false;
-        _windowHandlers.RemoveAt(i);
-        return true;
+        private readonly List<(string Event, JsValue Handler)> _list = new();
+
+        public void Attach(string eventName, JsValue handler) =>
+            _list.Add((NormalizeEventKey(eventName), handler));
+
+        public bool Detach(string eventName, JsValue handler)
+        {
+            string key = NormalizeEventKey(eventName);
+            int i = _list.FindIndex(h => h.Event == key && h.Handler.StrictEquals(handler));
+            if (i < 0) return false;
+            _list.RemoveAt(i);
+            return true;
+        }
+
+        // A copy, so a handler may detach itself mid-dispatch.
+        public JsValue[] For(string key) =>
+            _list.Where(h => h.Event == key).Select(h => h.Handler).ToArray();
     }
+
+    internal HostHandlers WindowHandlers { get; } = new();
+    internal HostHandlers DocumentHandlers { get; } = new();
 
     /// <summary>Runs window.on&lt;event&gt;, then the window.attachEvent registrations.</summary>
     public void FireWindowEvent(JsObject window, string eventName)
     {
         string key = NormalizeEventKey(eventName);
         var thisValue = JsValue.FromObject(window);
-        var attached = _windowHandlers.Where(h => h.Event == key).Select(h => h.Handler).ToArray();
+        var attached = WindowHandlers.For(key);
         CallHandler(window.Get(key), thisValue);
         foreach (var handler in attached)
             CallHandler(handler, thisValue);
+    }
+
+    private bool _unloaded;
+
+    /// <summary>Fires window and body unload, at most once per page.</summary>
+    internal void FireUnload(DomDocument document)
+    {
+        if (_unloaded || !BrowserRuntime.JavaScriptEnabled) return;
+        _unloaded = true;
+        try
+        {
+            if (WindowObject is { } window)
+                FireWindowEvent(window, "onunload");
+            var body = document.ElementDescendants().FirstOrDefault(e => e.TagName == "body");
+            if (body != null)
+                FireEvent(body, "onunload");
+        }
+        catch (Exception ex)
+        {
+            // A broken unload handler must not block navigation or window close.
+            Retro96.DebugLog.WriteException("onunload", ex);
+        }
     }
 
     // Timer registry — ids are handed to script and used by clearTimeout
@@ -1040,7 +1072,10 @@ public class JsInterpreter
             GlobalScope.Get("document") is { Type: JsType.Object } documentValue)
         {
             var documentObject = documentValue.GetObject();
-            if (documentObject.Get(normalizedEvent) is { Type: JsType.Function } documentHandler)
+            var documentHandlers = DocumentHandlers.For(normalizedEvent).ToList();
+            if (documentObject.Get(normalizedEvent) is { Type: JsType.Function } domZeroHandler)
+                documentHandlers.Insert(0, domZeroHandler);
+            foreach (var documentHandler in documentHandlers)
             {
                 last = CallHandler(documentHandler,
                     JsValue.FromObject(documentObject), eventObj, srcElementValue);

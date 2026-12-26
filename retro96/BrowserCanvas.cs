@@ -892,11 +892,45 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _animationRenderer = null;
     }
 
+    /// <summary>True while onunload handlers run; navigation is refused then.</summary>
+    public bool IsUnloading { get; private set; }
+
+    /// <summary>Fires unload for the current page and every frame in it.</summary>
+    public void FireUnload() => RunUnload(() =>
+    {
+        if (_document != null)
+            _jsInterpreter?.FireUnload(_document);
+        foreach (var view in _frames.Values.ToArray())
+            FireFrameTreeUnload(view);
+    });
+
+    /// <summary>Fires unload for one frame that is about to be replaced.</summary>
+    public void FireUnload(FrameView view) => RunUnload(() => FireFrameTreeUnload(view));
+
+    private void RunUnload(Action fire)
+    {
+        bool wasUnloading = IsUnloading;
+        IsUnloading = true;
+        try { fire(); }
+        finally { IsUnloading = wasUnloading; }
+    }
+
+    private static void FireFrameTreeUnload(FrameView view)
+    {
+        view.Interpreter?.FireUnload(view.Document);
+        foreach (var (_, child) in view.ChildFrames.ToArray())
+            FireFrameTreeUnload(child);
+    }
+
     public void SetPage(DomDocument doc, LayoutBox rootBox,
                         JsInterpreter js, FontCache fontCache, ImageCache images)
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(rootBox);
+
+        // Before the VBScript teardown, so window_onunload still has a session.
+        if (!ReferenceEquals(doc, _document))
+            FireUnload();
 
         // Deterministic VBScript session teardown: the outgoing page's
         // Class_Terminate procedures run at unload time (VBScript 5.0

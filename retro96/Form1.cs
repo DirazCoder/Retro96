@@ -424,6 +424,7 @@ public partial class Form1 : Form
         StartPosition = FormStartPosition.CenterScreen;
         FormClosing += (s, e) =>
         {
+            _canvas.FireUnload();
             if (IsWelcomeUrl(_currentPageUrl))
             {
                 _settings.WelcomeDismissed = true;
@@ -865,7 +866,7 @@ public partial class Form1 : Form
     public async Task NavigateAsync(string rawUrl, string? postData = null,
                                      bool replaceHistory = false)
     {
-        if (string.IsNullOrWhiteSpace(rawUrl)) return;
+        if (string.IsNullOrWhiteSpace(rawUrl) || _canvas.IsUnloading) return;
 
         string requestedUrl = rawUrl.Trim();
         if (FileUrls.TryResolveAddressBarInput(requestedUrl, _currentPageUrl, out string localUrl))
@@ -2293,6 +2294,7 @@ public partial class Form1 : Form
         // view that belonged to the old document. Dispose the old frame tree
         // before the new document is installed so no stale GPU composition
         // survives the navigation.
+        _canvas.FireUnload(view);
         _canvas.ClearChildFrames(view);
         view.Document = content.Document;
         view.RootBox = content.RootBox;
