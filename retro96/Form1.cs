@@ -98,7 +98,7 @@ public static class DebugLog
     {
         var notes = _notes ??= new(StringComparer.Ordinal);
         if (notes.TryGetValue(note, out int count)) notes[note] = count + 1;
-        else if (notes.Count < 8) notes[note] = 1;
+        else if (notes.Count < 32) notes[note] = 1;
     }
 
     /// <summary>Times the enclosing scope. A slow outermost scope is logged on

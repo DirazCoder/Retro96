@@ -105,6 +105,7 @@ internal static class IncrementalLayout
         // 2 ─ incremental boxes: same code path as a full build, adoption
         //     inside GenerateBoxes, then translation of moved frozen boxes.
         LayoutInvalidation.IncrementalPasses++;
+        Retro96.DebugLog.Note("incremental pass");
         LayoutEngine.RelayoutBodyIncrementally(document, bodyBox,
             viewportWidth, viewportHeight);
 

@@ -7861,10 +7861,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 stableIsLatest = true;
             }
 
-            // Timer-driven pages reflow many times a second. If the current
-            // scrollbar state still holds, don't lay out the other three.
-            if (stableIsLatest &&
-                state == (_showVerticalScrollbar, _showHorizontalScrollbar))
+            // The current state is probed first and the rest in rising score
+            // order, so the first state that holds is the one to keep.
+            if (stableIsLatest)
                 break;
         }
 
