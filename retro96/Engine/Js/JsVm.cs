@@ -1598,7 +1598,7 @@ internal sealed class JsVm
         if (key.Type != JsType.Number || target.Type is not (JsType.Object or JsType.Function))
             return false;
         var o = target.GetObjectOrFunction();
-        if (o is not JsObject pj || pj.Class != "Array")
+        if (o.GetType() != typeof(JsObject) || o.Class != "Array")
             return false;
         double d = key.GetNumber();
         if (d < 0 || d >= uint.MaxValue || d != (uint)d)
