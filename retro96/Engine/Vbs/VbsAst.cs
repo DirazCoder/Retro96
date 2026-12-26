@@ -97,7 +97,6 @@ public sealed record VbsExitStatement(int Line, VbsExitKind Kind) : VbsStmt(Line
 /// <summary>ResumeNext = true for `On Error Resume Next`; false for `On Error Goto 0`.</summary>
 public sealed record VbsOnErrorStatement(int Line, bool ResumeNext) : VbsStmt(Line);
 public sealed record VbsOptionExplicitStatement(int Line) : VbsStmt(Line);
-public sealed record VbsRandomizeStatement(int Line, VbsExpr? Seed) : VbsStmt(Line);
 public sealed record VbsNopStatement(int Line) : VbsStmt(Line);   // Stop
 
 // ── Expressions ─────────────────────────────────────────────────────────────

@@ -44,7 +44,7 @@ public static class VbsKeywords
         "ERROR", "EXIT", "EXPLICIT", "FALSE", "FOR", "FUNCTION", "GET", "GOTO",
         "IF", "IMP", "IN", "IS", "LET", "LOOP", "ME", "MOD", "NEW", "NEXT",
         "NOT", "NOTHING", "NULL", "ON", "OPTION", "OR", "PRESERVE", "PROPERTY",
-        "PUBLIC", "PRIVATE", "RANDOMIZE", "REDIM", "REM", "RESUME", "SELECT",
+        "PUBLIC", "PRIVATE", "REDIM", "REM", "RESUME", "SELECT",
         "SET", "STEP", "STOP", "SUB", "THEN", "TO", "TRUE", "UNTIL", "WEND",
         "WHILE", "WITH", "XOR"
     };
