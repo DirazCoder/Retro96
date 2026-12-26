@@ -26,6 +26,7 @@ public static class TableLayout
         FloatContext? inheritedFloats = null)
     {
         if (tableBox?.Element == null) return;
+        using var timing = Retro96.DebugLog.Time("table-layout");
 
         // Clone inherited floats so nested cell floats do not leak out into
         // the surrounding block formatting context.

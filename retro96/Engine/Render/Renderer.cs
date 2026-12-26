@@ -1080,16 +1080,19 @@ public class Renderer : IDisposable
         var previousDeferred = _deferredStackedBoxes;
         var previousPass = _paintingDeferredStackingEntry;
         var previousOverflowText = _deferredOverflowTextBoxes;
-        var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
-            skipAnimatedContent, skipFixedPositioned);
+        HashSet<LayoutBox> overflowText;
+        using (Retro96.DebugLog.Time("paint-collect-overflow"))
+            overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
+                skipAnimatedContent, skipFixedPositioned);
         try
         {
             _deferredStackedBoxes = new HashSet<LayoutBox>();
             _deferredOverflowTextBoxes = overflowText;
 
-            PaintStackingContext(g, rootBox, isRoot: true, fonts, images, hoveredElement,
-                blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
-                skipFixedPositioned);
+            using (Retro96.DebugLog.Time("paint-boxes"))
+                PaintStackingContext(g, rootBox, isRoot: true, fonts, images, hoveredElement,
+                    blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                    skipFixedPositioned);
 
             if (showFocusOutline)
                 PaintFocusedElementOutline(g, rootBox, focusedElement);
