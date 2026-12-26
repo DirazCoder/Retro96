@@ -1449,6 +1449,22 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         var viewport = GetLayoutViewportSize();
+        // Fast path: this document was already laid out at this viewport and
+        // nothing has mutated since — the existing boxes already answer any
+        // layout read.  (Script DOM reads after a no-op timer tick hit this
+        // on every counter page.)
+        if (document.ElementDescendants().Any(e => e.TagName == "body") &&
+            !Engine.Layout.LayoutInvalidation.IsDocumentDirty(document) &&
+            !Engine.Layout.LayoutInvalidation.IsViewportChanged(
+                document, viewport.Width, viewport.Height) &&
+            !Engine.Layout.LayoutInvalidation.IsStyleRulesChanged(document))
+        {
+            var bodyBox = document.ElementDescendants()
+                .First(e => e.TagName == "body").LayoutBox;
+            if (bodyBox != null)
+                return;
+        }
+
         Engine.Css.StyleResolver.Resolve(document, viewport.Width);
         _ = LayoutEngineApi.BuildLayoutTree(document, viewport.Width, viewport.Height);
     }
@@ -3506,7 +3522,27 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         if (_rootBox == null || _document == null) return;
 
-        InvalidateDisplayLists();
+        // Incremental layout produced focused paint rects (old+new bounds of
+        // moved/re-laid boxes): re-record the display list but keep every
+        // raster tile the rects don't touch — same shape as
+        // TryRepaintChangedAreas.  A full rebuild leaves the list empty and
+        // the pre-existing wholesale invalidate runs unchanged.
+        var incrementalRects = Engine.Layout.LayoutInvalidation.TakePaintRects();
+        if (incrementalRects.Count > 0 && !_displayListsDirty)
+        {
+            _rootDisplayList?.Dispose();
+            _rootDisplayList = null;
+            _rootRasterizedDisplayList?.Discard(incrementalRects);
+            _documentContentExtentDirty = true;
+            _rootDynamicEmbedsCached = false;
+            _rootAnimatedSubtreesCached = false;
+            _rootAnimatedImagesCached = false;
+            _rootFixedBoxesCached = false;
+        }
+        else
+        {
+            InvalidateDisplayLists();
+        }
         foreach (var (box, view) in _frames)
             UpdateFrameMetrics(box, view);
 

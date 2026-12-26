@@ -120,6 +120,10 @@ internal static class IncrementalLayout
 
         LayoutInvalidation.NoteLayoutViewport(document, viewportWidth, viewportHeight);
         LayoutInvalidation.ClearAllDirty(document);
+
+        if (LayoutInvalidation.VerificationEnabled)
+            VerifyAgainstFull(document, previousRoot, viewportWidth, viewportHeight);
+
         return previousRoot;
     }
 
@@ -130,6 +134,100 @@ internal static class IncrementalLayout
             root = root.Parent;
         return root;
     }
+
+    // ── verification (RETRO96_LAYOUT_VERIFY=1) ─────────────────────────
+    //
+    // Rebuilds the document fully (dirty state is clear, so the next
+    // BuildLayoutTree takes the full path) and compares every box.  The
+    // incremental result stays what the caller sees — verification only
+    // records the first difference so a bad adoption is diagnosable from
+    // the debug log without changing on-screen behaviour.
+
+    private static void VerifyAgainstFull(
+        DomDocument document, LayoutBox incrementalRoot,
+        float viewportWidth, float viewportHeight)
+    {
+        var result = new LayoutVerificationResult
+        {
+            Success = true,
+            ComparedElements = 0,
+            ComparedTextRuns = 0
+        };
+
+        try
+        {
+            // Force the full path: rules revision bump makes Run() bail.
+            document.MarkStyleRulesChanged();
+            var fullRoot = LayoutEngine.BuildLayoutTree(
+                document, viewportWidth, viewportHeight);
+
+            var differences = CompareTrees(incrementalRoot, fullRoot, "root", result);
+            result.Success = differences == 0;
+            if (!result.Success)
+                Retro96.DebugLog.WritePerformanceOnce("layout-verify",
+                    $"LAYOUT VERIFY: incremental tree differs from full rebuild " +
+                    $"({differences} box differences).");
+        }
+        catch (Exception ex)
+        {
+            result.Success = false;
+            result.FirstDifference = "verification threw: " + ex.Message;
+        }
+        finally
+        {
+            LayoutInvalidation.LastVerification = result;
+        }
+    }
+
+    private static int CompareTrees(
+        LayoutBox? incremental, LayoutBox? full, string path,
+        LayoutVerificationResult result)
+    {
+        if (incremental == null && full == null) return 0;
+        if (incremental == null || full == null)
+        {
+            if (result.FirstDifference == null)
+                result.FirstDifference =
+                    $"{path}: one tree is null (inc={incremental != null})";
+            return 1;
+        }
+
+        int diffs = 0;
+        bool geometryDiffers =
+            MathF.Abs(incremental.X - full.X) > 0.05f ||
+            MathF.Abs(incremental.Y - full.Y) > 0.05f ||
+            MathF.Abs(incremental.Width - full.Width) > 0.05f ||
+            MathF.Abs(incremental.Height - full.Height) > 0.05f;
+        bool textDiffers = incremental.TextRun != full.TextRun;
+        if (geometryDiffers || textDiffers)
+        {
+            diffs++;
+            if (result.FirstDifference == null)
+                result.FirstDifference =
+                    $"{path} ({incremental.Element?.TagName ?? "anon"}" +
+                    $"{(incremental.TextRun != null ? $"'{Trunc(incremental.TextRun)}'" : "")}): " +
+                    $"inc=({incremental.X:F1},{incremental.Y:F1},{incremental.Width:F1},{incremental.Height:F1}) " +
+                    $"full=({full.X:F1},{full.Y:F1},{full.Width:F1},{full.Height:F1})";
+        }
+        result.ComparedElements++;
+
+        int n = Math.Min(incremental.Children.Count, full.Children.Count);
+        for (int i = 0; i < n; i++)
+            diffs += CompareTrees(incremental.Children[i], full.Children[i],
+                path + "/" + i, result);
+        if (incremental.Children.Count != full.Children.Count)
+        {
+            diffs++;
+            if (result.FirstDifference == null)
+                result.FirstDifference =
+                    $"{path}: child count inc={incremental.Children.Count} " +
+                    $"full={full.Children.Count}";
+        }
+        return diffs;
+    }
+
+    private static string Trunc(string s) =>
+        s.Length <= 24 ? s : s[..24] + "\u2026";
 
     private static bool HasFloats(LayoutBox root) =>
         root.Descendants().Any(b => b.IsFloated);
