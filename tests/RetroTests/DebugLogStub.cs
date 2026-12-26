@@ -8,6 +8,7 @@ public static class DebugLog
     public static void Write(string message) => Console.WriteLine("[log] " + message);
     public static void WritePerformanceOnce(string key, string message) { }
     public static void Note(string note) { }
+    public static IDisposable? Time(string label) => null;
     public static void WriteException(string context, Exception ex) =>
         Console.WriteLine($"[log] {context} THREW: {ex.GetType().Name}: {ex.Message}");
     public static readonly bool JsEnabled = false;

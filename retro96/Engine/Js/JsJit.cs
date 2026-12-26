@@ -2038,7 +2038,9 @@ internal static class JsJit
         }
         code.JitTried = true;
         System.Threading.Interlocked.Increment(ref StatCompiles);
-        var entry = TryCompile(code);
+        JsJitEntry? entry;
+        using (Retro96.DebugLog.Time("jit-compile " + code.DebugName))
+            entry = TryCompile(code);
         if (entry is null)
         {
             System.Threading.Interlocked.Increment(ref StatRefused);
