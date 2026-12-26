@@ -9316,7 +9316,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     scopedDiff = StyleResolver.CanResolveSubtrees(doc, styleViewportWidth);
                     stylesBefore = PaintDiff.Snapshot(scopedDiff
                         ? StyleResolver.HoverChangeRoots(previousHovered, hovered)
-                            .SelectMany(root => root.ElementDescendants().Prepend(root))
+                            .SelectMany(root => root.ElementDescendants())
                         : doc.ElementDescendants());
                 }
 
