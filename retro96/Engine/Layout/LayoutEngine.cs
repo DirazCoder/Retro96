@@ -255,6 +255,9 @@ public static class LayoutEngine
                 }
             }
             bodyBox.Children.Clear();
+            // Layout reads a positive height as authored, so last pass's height
+            // would stick even after the content got shorter.
+            bodyBox.Height = 0f;
             var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width, adopting: true);
             NormaliseAndAttach(rawChildren, bodyBox);
             LayoutBlock(bodyBox, viewportWidth, viewportHeight);
