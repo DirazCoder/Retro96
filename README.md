@@ -10,7 +10,7 @@ The browser is about 102,000 lines of C#, roughly 72,000 of them in the engine (
 
 - HTML 4.01, CSS2 and DOM Level 1
 - Frames, iframes, table layouts, `<font>`, `<marquee>` and `<blink>`
-- JavaScript 1.3 / JScript 5.0 (ES3) and VBScript 5.0
+- JavaScript 1.3 / JScript 5.0 (ES3) with a JIT compiler, and VBScript 5.0
 - The IE5 DHTML object model and the Netscape 4.7 layer model
 - HTTP and HTTPS, with cookies and caching
 - Bookmarks, history, downloads, find, zoom and MIDI playback
