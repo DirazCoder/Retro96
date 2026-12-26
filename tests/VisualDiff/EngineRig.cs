@@ -130,8 +130,8 @@ public sealed class EngineRig
         interpreter.RegisterRuntimeBuiltins();
 
         var win = state.WindowObject;
-        if (win != null && win.Get("onload") is { Type: JsType.Function } onload)
-            interpreter.CallHandler(onload, JsValue.FromObject(win));
+        if (win != null)
+            interpreter.FireWindowEvent(win, "onload");
         foreach (var elem in doc.ElementDescendants()
                      .Where(e => e.EventHandlers.ContainsKey("onload")))
             interpreter.FireEvent(elem, "onload");
@@ -295,8 +295,8 @@ public sealed class EngineRig
                 frameCanvas, frameState);
             frameInterpreter.RegisterRuntimeBuiltins();
             var fwin = frameState.WindowObject;
-            if (fwin != null && fwin.Get("onload") is { Type: JsType.Function } fol)
-                frameInterpreter.CallHandler(fol, JsValue.FromObject(fwin));
+            if (fwin != null)
+                frameInterpreter.FireWindowEvent(fwin, "onload");
             foreach (var elem in frameDoc.ElementDescendants()
                          .Where(e => e.EventHandlers.ContainsKey("onload")))
                 frameInterpreter.FireEvent(elem, "onload");

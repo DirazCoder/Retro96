@@ -1471,8 +1471,8 @@ public partial class Form1 : Form
 
             DispatchImageLoadEvents(document, url, interpreter);
             var win = interpreter.WindowObject;
-            if (win != null && win.Get("onload") is { Type: JsType.Function } onload)
-                interpreter.CallHandler(onload, Retro96.Engine.Js.JsValue.FromObject(win));
+            if (win != null)
+                interpreter.FireWindowEvent(win, "onload");
 
             // VBScript window_onload fires at the same parse-complete moment
             // as the JS window.onload slot (IE5 dispatched both).
@@ -2314,8 +2314,8 @@ public partial class Form1 : Form
         try
         {
             var fwin = frameState.WindowObject;
-            if (fwin != null && fwin.Get("onload") is { Type: JsType.Function } fol)
-                frameInterpreter.CallHandler(fol, Retro96.Engine.Js.JsValue.FromObject(fwin));
+            if (fwin != null)
+                frameInterpreter.FireWindowEvent(fwin, "onload");
             if (BrowserRuntime.JavaScriptEnabled)
             {
                 foreach (var elem in content.Document.ElementDescendants()
@@ -3003,9 +3003,8 @@ public partial class Form1 : Form
                     // the HTTP success path, so they need the same post-load
                     // event dispatch explicitly.
                     var win = interpreter.WindowObject;
-                    if (BrowserRuntime.JavaScriptEnabled &&
-                        win != null && win.Get("onload") is { Type: JsType.Function } onload)
-                        interpreter.CallHandler(onload, Retro96.Engine.Js.JsValue.FromObject(win));
+                    if (BrowserRuntime.JavaScriptEnabled && win != null)
+                        interpreter.FireWindowEvent(win, "onload");
 
                     var body = document.ElementDescendants()
                         .FirstOrDefault(e => e.TagName == "body");

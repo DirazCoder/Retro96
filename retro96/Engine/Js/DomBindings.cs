@@ -853,6 +853,20 @@ public static class DomBindings
             return JsValue.Null;   // unknown language: ignored, as IE did
         }));
 
+        if (BrowserRuntime.SupportsInternetExplorerLegacy)
+        {
+            w.Set("attachEvent", Fn(scope, "attachEvent", (self, args) =>
+            {
+                if (args.Length < 2 || args[1].Type != JsType.Function || state?.Interpreter == null)
+                    return JsValue.From(false);
+                state.Interpreter.AttachWindowHandler(args[0].ToJsString(), args[1]);
+                return JsValue.From(true);
+            }));
+            w.Set("detachEvent", Fn(scope, "detachEvent", (self, args) =>
+                JsValue.From(args.Length > 1 &&
+                    state?.Interpreter?.DetachWindowHandler(args[0].ToJsString(), args[1]) == true)));
+        }
+
         // window.print() — routed to the shell; headless stubs no-op.
         w.Set("print", Fn(scope, "print", (self, args) =>
         {
