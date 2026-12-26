@@ -859,12 +859,12 @@ public static class DomBindings
             {
                 if (args.Length < 2 || args[1].Type != JsType.Function || state?.Interpreter == null)
                     return JsValue.From(false);
-                state.Interpreter.AttachWindowHandler(args[0].ToJsString(), args[1]);
+                state.Interpreter.WindowHandlers.Attach(args[0].ToJsString(), args[1]);
                 return JsValue.From(true);
             }));
             w.Set("detachEvent", Fn(scope, "detachEvent", (self, args) =>
                 JsValue.From(args.Length > 1 &&
-                    state?.Interpreter?.DetachWindowHandler(args[0].ToJsString(), args[1]) == true)));
+                    state?.Interpreter?.WindowHandlers.Detach(args[0].ToJsString(), args[1]) == true)));
         }
 
         // window.print() — routed to the shell; headless stubs no-op.
@@ -1863,6 +1863,19 @@ public static class DomBindings
             switch (name)
             {
                 case "title": return JsValue.From(_doc.Title);
+                case "attachEvent" when BrowserRuntime.SupportsInternetExplorerLegacy && _state?.Interpreter is { } attachTo:
+                    return JsValue.FromFunction(new JsFunction((self, args) =>
+                    {
+                        if (args.Length < 2 || args[1].Type != JsType.Function)
+                            return JsValue.From(false);
+                        attachTo.DocumentHandlers.Attach(args[0].ToJsString(), args[1]);
+                        return JsValue.From(true);
+                    }, attachTo.GlobalScope, "attachEvent"));
+                case "detachEvent" when BrowserRuntime.SupportsInternetExplorerLegacy && _state?.Interpreter is { } detachFrom:
+                    return JsValue.FromFunction(new JsFunction((self, args) =>
+                        JsValue.From(args.Length > 1 &&
+                            detachFrom.DocumentHandlers.Detach(args[0].ToJsString(), args[1])),
+                        detachFrom.GlobalScope, "detachEvent"));
                 case "body":
                     {
                         var target = Body;
