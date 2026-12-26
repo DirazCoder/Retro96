@@ -56,6 +56,55 @@ Audit 2026-12-26 (commits 16c8b4c, 84e2f3e + this one). Tests live in tests/VbsT
 - [x] Default members, `Me`, object lifetime — Default n/a (VBScript 5.0 classes cannot declare callable Default members in IE5); Me + lifetime pass (PropertyGetLetRoundTripAndMeInsideAccessors, ClassTerminateRunsAtSessionTeardown)
 ## Part 2: IE5 hosting
 
+### mshtml members verified IE5.0 (2026-12-26 web audit)
+Cross-checked against MSDN archives, the MSDN Magazine IE5.5 articles (which
+name what 5.5 ADDED, implying what 5.0 had), humanwhocodes' IE-innovations
+history, and DHTML references. The mshtml-members.txt dump is NOT committed
+(raw SDK 10 idl extraction; kept in the task inputs only).
+
+Verified present in IE5.0 (script-visible):
+- window: alert confirm prompt showModalDialog(IE4) open close focus blur print
+  setTimeout setInterval clearTimeout clearInterval execScript location history
+  navigator screen status defaultStatus frames parent top self opener name
+  scroll scrollTo scrollBy moveBy resizeTo window.event(cancelBubble returnValue
+  srcElement type keyCode button clientX clientY offsetX offsetY shiftKey
+  ctrlKey altKey fromElement toElement)
+- document: write writeln open close all(IE4) forms images links anchors
+  scripts frames styleSheets(IE4) body title URL referrer cookie readyState
+  bgColor fgColor linkColor vlinkColor alinkColor selection(IE4)
+  createTextRange(IE4) createTextNode createElement(IE5) getElementById(IE5
+  -DOM1- for HTML elements) getElementsByName getElementsByTagName
+  elementFromPoint createStyleSheet(IE5) CSS expression() (IE5)
+- elements: id name className tagName style currentStyle(IE5) runtimeStyle(IE5)
+  innerText innerHTML outerText outerHTML(IE4) insertAdjacentHTML/Text(IE4)
+  getAttribute setAttribute removeAttribute parentElement children parentNode
+  childNodes appendChild(IE5 core DOM) removeChild insertBefore replaceChild
+  cloneNode offset*/client*/scroll* measurements scrollIntoView click focus
+  blur contains setCapture(IE5) releaseCapture(IE5) filters
+- events: attachEvent/detachEvent(IE5) oncontextmenu(IE5) mouseenter/
+  mouseleave(IE5, non-bubbling) all IE4 events; drag-drop: dragDrop() element
+  method + dataTransfer(IE5); clipboardData(IE5-era, restricted)
+- forms/controls: elements submit reset action method target value
+  defaultValue checked disabled readOnly select() options selectedIndex
+  add remove radio/checkbox groups by name; table rows cells insertRow
+  insertCell deleteRow(IE4 table model)
+- behaviors: DHTML behaviors(IE5) + default behaviors userData/saveSnapshot/
+  saveFavorite/homepage/clientCaps/download(IE5); VML(IE5); CSS filters +
+  transitions blendTrans/revealTrans(IE4)
+- XMLHttpRequest shipped in IE5 as ActiveX (MSXML) — BLOCKED by our Safety
+  rules (CreateObject is COM access); recorded as skipped-by-safety.
+
+Verified NOT in IE5.0 (added later; must be absent here):
+- contentEditable, mousewheel, focusin/focusout, element behaviors in .htc
+  files (all IE 5.5), hasLayout-era IHTMLStyle3+ surfaces, everything in the
+  IHTMLCSSStyleDeclaration* families (modern), the IHTMLElement4+ interfaces.
+
+Could not confirm exactly (SDK dump has no versions; secondary sources only
+date the interface FAMILIES): the per-member split between IHTMLStyle2 (5.5)
+and IHTMLCurrentStyle2+; behavior(IE5 per docs, present), plusPos/pixelPos
+deltas. Recorded as "5.5-era" and excluded unless a page needs one.
+
+
 ### Script loading and events
 - [ ] `language="VBScript"`/`"VBS"`, `type="text/vbscript"`, `src`, document order
 - [ ] `Sub id_OnEvent`, `<script for event>`, inline handlers, `vbscript:` URLs
