@@ -731,8 +731,57 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootFixedBoxesCached = false;
         _frameFixedBoxes.Clear();
         _overlayBoxes.Clear();
+        _wheelTargets.Clear();
+        _stackedLayers.Clear();
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
+    }
+
+    // Wheel and mouse-move handlers need these on every event; walking the
+    // whole tree each time cost about 24 ms per notch on a 20k-cell page.
+    private readonly Dictionary<LayoutBox, (List<LayoutBox> Scrollers, bool HasSelect)> _wheelTargets = new();
+
+    private (List<LayoutBox> Scrollers, bool HasSelect) GetWheelTargets(LayoutBox root)
+    {
+        if (_wheelTargets.TryGetValue(root, out var targets))
+            return targets;
+
+        var scrollers = new List<LayoutBox>();
+        bool hasSelect = false;
+        foreach (var box in root.Descendants())
+        {
+            if (box.Element is not { } element) continue;
+            hasSelect |= element.TagName == "select";
+            if (element.Style?.Overflow is OverflowValue.Scroll or OverflowValue.Auto &&
+                ReferenceEquals(element.LayoutBox, box))
+                scrollers.Add(box);
+        }
+        // innermost and topmost first
+        scrollers.Reverse();
+        return _wheelTargets[root] = (scrollers, hasSelect);
+    }
+
+    // Read on every paint while anything is drawn live over the page tiles.
+    private readonly Dictionary<LayoutBox, List<LayoutBox>> _stackedLayers = new();
+
+    /// <summary>Moves a scrolled box out of the cached page picture so later
+    /// scrolls only repaint it. Nested clips aren't replayed by the live pass,
+    /// so nested scroll boxes still rebuild the page.</summary>
+    private void InvalidateScrolledBox(LayoutBox box)
+    {
+        var element = box.Element!;
+        if (element.IsCompositedLayer) return;
+
+        bool nested = false;
+        for (var ancestor = box.Parent; ancestor != null; ancestor = ancestor.Parent)
+            nested |= ancestor.Element is { TagName: not ("html" or "body"), Style.Overflow: not OverflowValue.Visible };
+        if (!nested)
+            element.IsCompositedLayer = true;
+
+        // Scrolling inside a box can't change the page's size.
+        bool extentDirty = _documentContentExtentDirty;
+        InvalidateDisplayLists();
+        _documentContentExtentDirty = extentDirty;
     }
 
     private List<LayoutBox> GetOverlayBoxes(LayoutBox root)
@@ -771,6 +820,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootFixedBoxesCached = false;
         _frameFixedBoxes.Clear();
         _overlayBoxes.Clear();
+        _wheelTargets.Clear();
+        _stackedLayers.Clear();
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
     }
@@ -4054,10 +4105,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 var root = box;
                 while (root.Parent != null) root = root.Parent;
-                layers = Renderer.OverlayLayers(root)
-                    .Where(layer => layer.Element?.Style?.Position != PositionValue.Fixed)
-                    .OrderBy(StackLevel)
-                    .ToList();
+                if (!_stackedLayers.TryGetValue(root, out layers))
+                    _stackedLayers[root] = layers = Renderer.OverlayLayers(root)
+                        .Where(layer => layer.Element?.Style?.Position != PositionValue.Fixed)
+                        .OrderBy(StackLevel)
+                        .ToList();
             }
 
             int level = StackLevel(box);
@@ -7425,7 +7477,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var pointer = PointToClient(Cursor.Position);
         float px = pointer.X / EffectiveZoom + PaintScrollX;
         float py = pointer.Y / EffectiveZoom + PaintScrollY;
-        if (TryGetEditableFieldAtPoint(px, py, out var focusedWheelField,
+        if (_focusedInput?.TagName == "textarea" &&
+            TryGetEditableFieldAtPoint(px, py, out var focusedWheelField,
                 out var focusedWheelFieldBox, out var focusedWheelFieldView, out _) &&
             ReferenceEquals(focusedWheelField, _focusedInput) &&
             focusedWheelField?.TagName == "textarea" && focusedWheelFieldBox != null)
@@ -7460,7 +7513,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float x = px;
         float y = py;
 
-        if (TryGetSelectAtPoint(x, y, out var wheelSelect, out _, out _, out _, out _))
+        if ((_frames.Count > 0 || _rootBox != null && GetWheelTargets(_rootBox).HasSelect) &&
+            TryGetSelectAtPoint(x, y, out var wheelSelect, out _, out _, out _, out _))
         {
             int visibleRows = GetSelectVisibleRows(wheelSelect);
             int optionCount = wheelSelect.Descendants().OfType<DomElement>()
@@ -7625,10 +7679,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (vertical) box.ScrollOffsetY = next;
         else box.ScrollOffsetX = next;
 
-        // Scrolling inside a box can't change the page's size.
-        bool extentDirty = _documentContentExtentDirty;
-        InvalidateDisplayLists();
-        _documentContentExtentDirty = extentDirty;
+        InvalidateScrolledBox(box);
         Invalidate();
     }
 
@@ -7636,12 +7687,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         LayoutBox root, float x, float y, int wheelDelta, bool horizontal)
     {
         using var timing = Retro96.DebugLog.Time("scroll-box");
-        foreach (var box in root.Descendants().Reverse())
+        foreach (var box in GetWheelTargets(root).Scrollers)
         {
-            if (box.Element is not { } element ||
-                element.Style?.Overflow is not (OverflowValue.Scroll or OverflowValue.Auto) ||
-                !ReferenceEquals(element.LayoutBox, box) ||
-                !box.HitTest(x, y))
+            if (!box.HitTest(x, y))
                 continue;
 
             var metrics = box.GetOverflowScrollMetrics();
@@ -7654,7 +7702,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetX - amount, 0f, metrics.MaxScrollX);
                 if (Math.Abs(next - box.ScrollOffsetX) < 0.01f) continue;
                 box.ScrollOffsetX = next;
-                InvalidateDisplayLists();
+                InvalidateScrolledBox(box);
                 return true;
             }
             if (!horizontal && metrics.HasVerticalScrollbar && metrics.MaxScrollY > 0f)
@@ -7662,10 +7710,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float next = Math.Clamp(box.ScrollOffsetY - amount, 0f, metrics.MaxScrollY);
                 if (Math.Abs(next - box.ScrollOffsetY) < 0.01f) continue;
                 box.ScrollOffsetY = next;
-                // Scrolling inside a box can't change the page's size.
-                bool extentDirty = _documentContentExtentDirty;
-                InvalidateDisplayLists();
-                _documentContentExtentDirty = extentDirty;
+                InvalidateScrolledBox(box);
                 return true;
             }
         }
@@ -7674,12 +7719,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private DomElement? FindOverflowScrollElementAtPoint(LayoutBox root, float x, float y)
     {
-        foreach (var box in root.Descendants().Reverse())
+        foreach (var box in GetWheelTargets(root).Scrollers)
         {
-            if (box.Element is not { } element ||
-                element.Style is not { } style ||
-                style.Overflow is not (OverflowValue.Scroll or OverflowValue.Auto) ||
-                !ReferenceEquals(element.LayoutBox, box) ||
+            if (box.Element is not { Style: { } style } element ||
                 !box.HitTest(x, y))
                 continue;
 
