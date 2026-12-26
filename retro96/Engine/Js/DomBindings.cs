@@ -3151,7 +3151,7 @@ public static class DomBindings
 
         /// <summary>The selected option — first option by default (matches
         /// the renderer's dropdown and form submission).</summary>
-        private static DomElement? SelectedOption(DomElement select)
+        internal static DomElement? SelectedOption(DomElement select)
         {
             DomElement? first = null;
             foreach (var o in OptionsOf(select))
@@ -3162,8 +3162,14 @@ public static class DomBindings
             return first;
         }
 
-        private static string OptionValue(DomElement opt) =>
+        internal static string OptionValue(DomElement opt) =>
             opt.GetAttr("value") ?? (opt.InnerText ?? "").Trim();
+
+        internal static void SelectByValue(DomElement select, string value)
+        {
+            foreach (var o in OptionsOf(select))
+                o.SetAttr("selected", OptionValue(o) == value ? "" : null);
+        }
 
         /// <summary>Wraps a DOM node: elements get the CACHED ElementWrapper
         /// (stable identity across accesses), text nodes get a live
@@ -4431,9 +4437,7 @@ public static class DomBindings
             {
                 if (name == "value")
                 {
-                    string v = value.ToJsString();
-                    foreach (var o in OptionsOf(_element))
-                        o.SetAttr("selected", OptionValue(o) == v ? "" : null);
+                    SelectByValue(_element, value.ToJsString());
                     _canvas?.RequestRerender();
                     return;
                 }

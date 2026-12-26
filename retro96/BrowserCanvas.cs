@@ -2397,9 +2397,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     value = VbsVariant.Of(OuterHtmlOf(_element));
                     return true;
                 case "value":
-                    value = VbsVariant.Of(_element.TagName == "textarea"
-                        ? _element.InnerText
-                        : _element.GetAttrOrDefault("value", ""));
+                    value = VbsVariant.Of(CurrentValue());
                     return true;
                 case "checked":
                     value = VbsVariant.Of(_element.HasAttr("checked"));
@@ -2448,6 +2446,25 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return false;
         }
 
+        // <select> and <option> keep their value outside the "value"
+        // attribute, so share the JS bridge's rules for them.
+        private string CurrentValue()
+        {
+            switch (_element.TagName)
+            {
+                case "textarea":
+                    return _element.InnerText;
+                case "select":
+                    var selected = Engine.Js.DomBindings.ElementWrapper.SelectedOption(_element);
+                    return selected == null
+                        ? "" : Engine.Js.DomBindings.ElementWrapper.OptionValue(selected);
+                case "option":
+                    return Engine.Js.DomBindings.ElementWrapper.OptionValue(_element);
+                default:
+                    return _element.GetAttrOrDefault("value", "");
+            }
+        }
+
         public bool TrySetMember(string name, VbsVariant value)
         {
             switch (name.ToLowerInvariant())
@@ -2470,6 +2487,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                         foreach (var child in _element.Children.ToList())
                             _element.RemoveChild(child);
                         _element.AppendChild(new DomText(text));
+                    }
+                    else if (_element.TagName == "select")
+                    {
+                        Engine.Js.DomBindings.ElementWrapper.SelectByValue(_element, text);
                     }
                     else
                     {
