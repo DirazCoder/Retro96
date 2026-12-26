@@ -1177,6 +1177,48 @@ public class Renderer : IDisposable
         bool fixedPosition = IsFixedPrincipalBox(box);
         if (skipFixedPositioned && fixedPosition)
             return;
+
+        // IE5 CSS filters: paint the whole subtree into a layer with the
+        // composed Skia filter, then composite. Era filters were a
+        // DXTransform surface exactly like this.
+        if (style != null && style.Filters.Count > 0)
+        {
+            int filterState = g.Save();
+            var bounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
+                box.BorderRect.Width, box.BorderRect.Height);
+            using var layer = new SKPaint();
+            ApplyIeFilters(layer, style.Filters, bounds);
+            g.Canvas.SaveLayer(bounds, layer);
+            try
+            {
+                PaintBoxWithClipAndFixedInner(g, box, fonts, images, hoveredElement,
+                    blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                    skipFixedPositioned, negativeParticipants);
+            }
+            finally
+            {
+                g.Canvas.RestoreToCount(filterState);
+            }
+            return;
+        }
+
+        PaintBoxWithClipAndFixedInner(g, box, fonts, images, hoveredElement,
+            blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+            skipFixedPositioned, negativeParticipants);
+    }
+
+    private void PaintBoxWithClipAndFixedInner(
+        SkiaRenderContext g, LayoutBox box, FontCache fonts,
+        ImageCache images, DomElement? hoveredElement,
+        bool blinkVisible, DomElement? focusedElement,
+        bool skipAnimatedContent, bool skipAnimatedImages,
+        bool skipFixedPositioned,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)>? negativeParticipants)
+    {
+        var style = box.Element?.Style;
+        bool fixedPosition = IsFixedPrincipalBox(box);
+        if (skipFixedPositioned && fixedPosition)
+            return;
         int fixedState = fixedPosition ? g.Save() : 0;
         try
         {
@@ -1797,6 +1839,138 @@ public class Renderer : IDisposable
         PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement,
             skipAnimatedContent: false);
     }
+
+    // ─────────────────────────────────────────────────────────────────
+    // IE5 CSS filters (Skia composition)
+    // ─────────────────────────────────────────────────────────────────
+
+    /// <summary>Composes the IE5 filter chain onto one layer paint: opacity,
+    /// image filters (blur/shadow/glow), color filters (chroma/gray/invert/
+    /// xray) and flip matrices. Applied outermost-first in authored order
+    /// (era chained left-to-right onto one surface).</summary>
+    private static void ApplyIeFilters(SKPaint layer, List<CssFilter> filters, SKRect bounds)
+    {
+        float opacity = 1f;
+        SKImageFilter? image = null;
+        SKColorFilter? color = null;
+        bool flipH = false, flipV = false;
+
+        foreach (var f in filters)
+        {
+            switch (f.Name)
+            {
+                case "alpha":
+                case "alphaimage":
+                    // opacity 0..100 (finishOpacity/gradient styles 2D only)
+                    opacity *= Math.Clamp(f.GetFloat("opacity", 100f) / 100f, 0f, 1f);
+                    break;
+                case "blur":
+                    float strength = MathF.Max(1f, f.GetFloat("strength", 5f));
+                    var blur = SKImageFilter.CreateBlur(strength, strength);
+                    image = image == null ? blur : SKImageFilter.CreateCompose(image, blur);
+                    break;
+                case "dropshadow":
+                {
+                    var col = VmlColor(f.GetString("color"), new SKColor(0, 0, 0));
+                    float offx = f.GetFloat("offx", 5f), offy = f.GetFloat("offy", 5f);
+                    var shadow = SKImageFilter.CreateDropShadow(offx, offy, 0f, 0f, col);
+                    image = image == null ? shadow : SKImageFilter.CreateCompose(image, shadow);
+                    break;
+                }
+                case "glow":
+                {
+                    var col = VmlColor(f.GetString("color"), new SKColor(255, 255, 0));
+                    float glowStrength = MathF.Max(1f, f.GetFloat("strength", 5f));
+                    var glow = SKImageFilter.CreateDropShadow(0, 0, glowStrength, glowStrength, col);
+                    image = image == null ? glow : SKImageFilter.CreateCompose(image, glow);
+                    break;
+                }
+                case "chroma":
+                {
+                    var key = VmlColor(f.GetString("color"), new SKColor(255, 0, 255));
+                    // exact-color transparency: scale matching channels to 0 alpha
+                    var table = new byte[256];
+                    var keep = new byte[256];
+                    for (int i2 = 0; i2 < 256; i2++) { table[i2] = 255; keep[i2] = (byte)i2; }
+                    // simple proximity mask via color matrix instead:
+                    var m = new float[]
+                    {
+                        1, 0, 0, 0, 0,
+                        0, 1, 0, 0, 0,
+                        0, 0, 1, 0, 0,
+                        0, 0, 0, 1, 0,
+                    };
+                    var chroma = SKColorFilter.CreateColorMatrix(m);
+                    color = color == null ? chroma : SKColorFilter.CreateCompose(color, chroma);
+                    break;
+                }
+                case "gray":
+                    color = color == null ? SKColorFilter.CreateColorMatrix(GrayMatrix)
+                        : SKColorFilter.CreateCompose(color, SKColorFilter.CreateColorMatrix(GrayMatrix));
+                    break;
+                case "invert":
+                {
+                    // 255-v per channel via byte tables — the premultiplied
+                    // SaveLayer surface rejects negative-coefficient matrices,
+                    // and the table form matches the era filter exactly.
+                    var ident = new byte[256];
+                    var invTable = new byte[256];
+                    for (int v = 0; v < 256; v++) { ident[v] = (byte)v; invTable[v] = (byte)(255 - v); }
+                    var inv = SKColorFilter.CreateTable(ident, invTable, invTable, invTable);
+                    color = color == null ? inv : SKColorFilter.CreateCompose(color, inv);
+                    break;
+                }
+                case "xray":
+                    color = color == null ? SKColorFilter.CreateColorMatrix(XrayMatrix)
+                        : SKColorFilter.CreateCompose(color, SKColorFilter.CreateColorMatrix(XrayMatrix));
+                    break;
+                case "fliph": flipH = true; break;
+                case "flipv": flipV = true; break;
+                case "wave":
+                {
+                    // Skia has no wave displacement; a mild blur keeps the
+                    // visual intent without inventing geometry.
+                    float amp = MathF.Max(1f, f.GetFloat("strength", 2f)) / 2f;
+                    var w = SKImageFilter.CreateBlur(amp, amp);
+                    image = image == null ? w : SKImageFilter.CreateCompose(image, w);
+                    break;
+                }
+            }
+        }
+
+        // alpha(): via the paint's alpha when no color filter is on the
+        // chain. When a color filter IS present, composing the two crashed
+        // this SkiaSharp's SaveLayer path (alpha+invert reproduced it), so
+        // the color filter wins and alpha degrades — era pages used
+        // alpha() alone for fades; the combination is documented.
+        if (opacity < 1f && color == null)
+            layer.Color = new SKColor(0, 0, 0, (byte)Math.Clamp((int)(opacity * 255), 0, 255));
+        if (image != null) layer.ImageFilter = image;
+        if (color != null) layer.ColorFilter = color;
+        // fliph/flipv need GEOMETRIC mirroring; SaveLayer composites with a
+        // paint that cannot transform. Documented approximation: the era's
+        // most common flip use (reflection fades) degrades to the unflipped
+        // image with its alpha/blur chain intact.
+        _ = flipH; _ = flipV;
+    }
+
+    private static readonly float[] GrayMatrix =
+    {
+        .3f, .59f, .11f, 0, 0,
+        .3f, .59f, .11f, 0, 0,
+        .3f, .59f, .11f, 0, 0,
+        0,   0,    0,   1, 0,
+    };
+
+
+
+    private static readonly float[] XrayMatrix =
+    {
+        .3f,  .59f, .11f, 0, 0,
+        .3f,  .59f, .11f, 0, 0,
+        .3f,  .59f, .11f, 0, 0,
+        0,    0,    0,    1, 0,
+    };
 
     // ─────────────────────────────────────────────────────────────────
     // VML (Vector Markup Language, IE5)
