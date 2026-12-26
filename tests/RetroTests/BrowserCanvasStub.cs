@@ -51,7 +51,7 @@ public class BrowserCanvas
     }
     public Size GetViewportSize() => new(800, 600);
     public Size GetLayoutViewportSize() => new(800, 600);
-    public bool TryMoveWithoutReflow(Retro96.Engine.Dom.DomElement element,
+    public virtual bool TryMoveWithoutReflow(Retro96.Engine.Dom.DomElement element,
         Retro96.Engine.Layout.LayoutBox box, float dx, float dy) => false;
     public void SubmitForm(DomElement? form, object? clickCoords, bool dispatchSubmitEvent = true)
     {
@@ -74,9 +74,9 @@ public class BrowserCanvas
         public object? AsyncState => null;
         public bool CompletedSynchronously => true;
     }
-    public void RequestRerender() { Log.Rerenders++; }
-    public void ReflowDocument() { Log.Reflows++; }
-    public bool TryApplyCompositedLayerUpdates(
+    public virtual void RequestRerender() { Log.Rerenders++; }
+    public virtual void ReflowDocument() { Log.Reflows++; }
+    public virtual bool TryApplyCompositedLayerUpdates(
         DomDocument document,
         IReadOnlyList<KeyValuePair<DomElement, DocumentBindingsState.CompositedStyleUpdate>> updates)
     {
@@ -142,7 +142,7 @@ public class BrowserCanvas
         Log.Rerenders++;
         return true;
     }
-    public bool TryApplyPaintOnlyClassUpdates(
+    public virtual bool TryApplyPaintOnlyClassUpdates(
         DomDocument document,
         IReadOnlyList<KeyValuePair<DomElement, DocumentBindingsState.CompositedStyleSnapshot>> updates)
     {

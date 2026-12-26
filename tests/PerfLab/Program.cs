@@ -63,6 +63,13 @@ static int Bench(string page, string html, int frames, int vw, int vh, int tickM
                       $"(rasterized {t.TilesRasterized}, reused {t.TilesReused})");
     Console.WriteLine($"composite           : {t.CompositeMs / n,8:F2} ms/frame");
     Console.WriteLine($"TOTAL (frame)       : {t.FrameMs / n,8:F2} ms/frame");
+    var rigCanvas = rig.Canvas as RigCanvas;
+    if (rigCanvas != null)
+        Console.WriteLine($"fast paths          : moves={rigCanvas.MovesWithoutReflow} " +
+                          $"reflows={rigCanvas.Reflows} rerenders={rigCanvas.Rerenders} " +
+                          $"composited={rigCanvas.CompositedUpdates}");
+    if (rig.Compositor != null)
+        Console.WriteLine($"compositor          : {rig.Compositor.Describe()}");
     return 0;
 }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Retro96.Drawing;
 using Retro96.Engine.Css;
 using Retro96.Engine.Dom;
@@ -13,26 +14,31 @@ namespace Retro96.Engine.Render;
 /// Opt-in RenderingNG-style compositor for the Retro96 renderer
 /// (RETRO96_COMPOSITE_LAYERS=1, default OFF).
 ///
-/// Paint chunks: the root stacking context's paint output is split into a
-/// base chunk (the root context's own paint, including its negative-z
-/// participants, exactly what PaintStackingContext paints before its
-/// zero/positive loops) plus one chunk per positioned stacking
-/// participant. Clean chunks replay their cached SKPicture; only dirty
-/// chunks re-record. Paint order is the monolithic renderer's order.
+/// Paint chunks — the root stacking context's paint output is split into a
+/// base chunk (canvas + body background, the root context's own paint,
+/// negative-z participants and held-back overflow text) plus one chunk per
+/// zero/positive positioned participant. Clean chunks replay their cached
+/// SKPicture; only dirty chunks re-record. Paint order is exactly the
+/// monolithic renderer's order, so flag ON and OFF are pixel-identical.
 ///
-/// Layers: an element that script moves repeatedly is promoted — its
-/// participant paint is rasterized once into a bitmap and blitted at its
-/// current position every frame, so a move neither re-records the page nor
-/// re-rasters tiles. Promotion is deliberately conservative: anything that
-/// could paint above or after the element (a higher non-promoted
-/// participant, marquee/blink subtrees, fixed boxes, frames, embedded
-/// content, animated images) blocks promotion, and bounds must be
-/// device-pixel aligned so the blit is exactly the monolithic pixels.
+/// Composited layers — an element that script moves repeatedly is promoted:
+/// its paint is rasterized once into a bitmap in LOCAL coordinates (relative
+/// to the element's own origin), and every later frame just blits that
+/// bitmap at the element's current position. A pure move neither re-records
+/// the page nor re-rasters anything; only a content/style change re-rasters
+/// that one layer. Promotion is deliberately conservative (see CanPromote):
+/// anything that could paint above or after the element blocks promotion,
+/// and the element keeps chunk semantics instead.
+///
+/// Merge-by-default / caps — layers exist only while their element keeps
+/// moving (idle ones are demoted back into their chunk), the count is capped
+/// (MaxLayers), the memory is capped (MaxLayerBytes, LRU eviction), and any
+/// rasterization failure demotes rather than drawing something wrong.
 /// </summary>
 public static class CompositorFlags
 {
     /// <summary>Test/shell override hook. When null, the environment
-    /// variable decides.</summary>
+    /// variable decides (RETRO96_COMPOSITE_LAYERS=1, default off).</summary>
     public static Func<bool>? Override;
 
     public static bool Enabled =>
@@ -45,9 +51,13 @@ public static class CompositorFlags
 
     /// <summary>RETRO96_LAYER_VERIFY=1 (implies Enabled): render both the
     /// chunked and the monolithic way, compare, save a diff image on
-    /// mismatch.</summary>
+    /// mismatch (path from RETRO96_LAYER_VERIFY_DIR or the temp dir).</summary>
     public static bool Verify =>
         Enabled && Environment.GetEnvironmentVariable("RETRO96_LAYER_VERIFY") == "1";
+
+    public static string VerifyDir =>
+        Environment.GetEnvironmentVariable("RETRO96_LAYER_VERIFY_DIR") ??
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "retro96-layer-verify");
 }
 
 public sealed class CompositedPageCache : IDisposable
@@ -58,9 +68,12 @@ public sealed class CompositedPageCache : IDisposable
     public const int MaxLayerEdge = 4096;
     /// <summary>Moves observed before an element is promotable.</summary>
     public const int PromotionMoveThreshold = 3;
-    /// <summary>A layer that has not moved for this long is merged back
+    /// <summary>A layer that stops moving for this long is merged back
     /// into its chunk (merged by default, promoted only while moving).</summary>
     public const long DemoteAfterIdleMs = 4000;
+    /// <summary>Extra slack around subtree bounds for glyph overhang,
+    /// list markers and outlines (ghosting protection).</summary>
+    private const float GhostSlack = 8f;
 
     public enum LayerReason
     {
@@ -90,13 +103,15 @@ public sealed class CompositedPageCache : IDisposable
     {
         public DomElement Element = null!;
         public LayoutBox Box = null!;
-        public SKBitmap? Raster;
-        public SKRect Bounds;                  // device-snapped logical bounds
+        public SKBitmap? Raster;               // content in LOCAL coordinates
+        public SKRect LocalBounds;             // local rect the raster covers
+        public SKRect LastBlitBounds = SKRect.Empty;
         public LayerReason Reason;
         public int MoveCount;
         public long LastMoveTick;
         public long Bytes;
-        public bool Demoted;
+        public long ContentKey;                // content/style fingerprint
+        public float LocalWidth, LocalHeight;  // local content extent
 
         public void Dispose()
         {
@@ -108,18 +123,20 @@ public sealed class CompositedPageCache : IDisposable
     private readonly Renderer _renderer;
     private readonly List<PaintChunk> _chunks = new();
     private readonly Dictionary<DomElement, RasterLayer> _layers = new();
-    private readonly Dictionary<DomElement, (SKRect Bounds, int Moves)> _moveHistory = new();
+    private readonly Dictionary<DomElement, (SKPoint Origin, int Moves)> _moveHistory = new();
     private readonly List<(string Name, LayerReason Reason, string Detail)> _layerLog = new();
     private DomDocument? _document;
     private LayoutBox? _rootBox;
     private long _styleRulesRevision = -1;
-    private float _baseBodyWidth = -1, _baseBodyHeight = -1;
+    private SKRect _lastBaseExtent = SKRect.Empty;
     private long _frameCount;
-    private long _chunksReused, _chunksRecorded, _layerBlits, _fallbacks;
+    private long _chunksReused, _chunksRecorded, _layerBlits, _layerRasters, _demotions;
 
     // Per-frame outputs the caller consumes.
     private readonly List<SKRect> _changedAreas = new();
     public IReadOnlyList<SKRect> ChangedAreas => _changedAreas;
+    private readonly List<SKRect> _lastFrameLayerAreas = new();
+    public IReadOnlyList<SKRect> LayerAreas => _lastFrameLayerAreas;
 
     public int ChunkCount => _chunks.Count;
     public int LayerCount => _layers.Count;
@@ -127,7 +144,8 @@ public sealed class CompositedPageCache : IDisposable
     public long ChunksReused => _chunksReused;
     public long ChunksRecorded => _chunksRecorded;
     public long LayerBlits => _layerBlits;
-    public long FullFallbacks => _fallbacks;
+    public long LayerRasters => _layerRasters;
+    public long Demotions => _demotions;
     public IReadOnlyList<(string Name, LayerReason Reason, string Detail)> LayerLog => _layerLog;
 
     public CompositedPageCache(Renderer renderer)
@@ -143,9 +161,8 @@ public sealed class CompositedPageCache : IDisposable
         _layers.Clear();
     }
 
-    /// <summary>Drops every cache (chunks, layers, move history). Call on
-    /// navigation, full relayouts and anything that replaces the layout
-    /// tree wholesale.</summary>
+    /// <summary>Drops every cache. Call on navigation, wholesale relayouts
+    /// and anything that replaces the layout tree.</summary>
     public void Reset()
     {
         foreach (var chunk in _chunks) chunk.Dispose();
@@ -156,8 +173,9 @@ public sealed class CompositedPageCache : IDisposable
         _document = null;
         _rootBox = null;
         _styleRulesRevision = -1;
-        _baseBodyWidth = _baseBodyHeight = -1;
+        _lastBaseExtent = SKRect.Empty;
         _changedAreas.Clear();
+        _lastFrameLayerAreas.Clear();
     }
 
     // ── move accounting ───────────────────────────────────────────────
@@ -170,33 +188,35 @@ public sealed class CompositedPageCache : IDisposable
         var box = element.LayoutBox ?? element.Box;
         if (box == null) return;
 
-        var bounds = SubtreeBounds(box);
+        var origin = new SKPoint(box.BorderRect.Left, box.BorderRect.Top);
         if (_moveHistory.TryGetValue(element, out var prev))
         {
-            int moves = prev.Moves + 1;
-            _moveHistory[element] = (bounds, moves);
+            bool moved = MathF.Abs(prev.Origin.X - origin.X) > 0.25f ||
+                         MathF.Abs(prev.Origin.Y - origin.Y) > 0.25f;
+            int moves = prev.Moves + (moved ? 1 : 0);
+            _moveHistory[element] = (origin, moves);
             if (_layers.TryGetValue(element, out var layer))
             {
                 layer.MoveCount = moves;
                 layer.LastMoveTick = Environment.TickCount64;
             }
-            else if (moves >= PromotionMoveThreshold)
+            else if (moved && moves >= PromotionMoveThreshold)
             {
-                TryPromote(element, box, bounds, LayerReason.FrequentMove);
+                TryPromote(element, box, LayerReason.FrequentMove);
             }
         }
         else
         {
-            _moveHistory[element] = (bounds, 1);
+            _moveHistory[element] = (origin, 1);
         }
     }
 
-    private void TryPromote(DomElement element, LayoutBox box, SKRect bounds, LayerReason reason)
+    private void TryPromote(DomElement element, LayoutBox box, LayerReason reason)
     {
         if (_layers.Count >= MaxLayers) return;
-        string whyNot;
-        if (!CanPromote(box, bounds, out whyNot)) return;
+        if (!CanPromote(box, out string whyNot)) return;
 
+        var local = LocalSubtreeBounds(box);
         var layer = new RasterLayer
         {
             Element = element,
@@ -204,7 +224,9 @@ public sealed class CompositedPageCache : IDisposable
             Reason = reason,
             MoveCount = _moveHistory.TryGetValue(element, out var h) ? h.Moves : 0,
             LastMoveTick = Environment.TickCount64,
-            Bounds = bounds,
+            LocalBounds = local,
+            LocalWidth = local.Width,
+            LocalHeight = local.Height,
         };
         _layers[element] = layer;
         _layerLog.Add((Describe(element), reason, whyNot));
@@ -212,53 +234,55 @@ public sealed class CompositedPageCache : IDisposable
     }
 
     private static string Describe(DomElement element) =>
-        (element.GetAttr("id") is { } id ? "#" + id : element.GetAttr("class") is { } cls ? "." + cls : "") +
-        element.TagName;
+        (element.GetAttr("id") is { } id ? "#" + id :
+         element.GetAttr("class") is { } cls ? "." + cls : "") + element.TagName;
 
     // ── promotion gate ────────────────────────────────────────────────
 
     /// <summary>A participant may be promoted only when nothing else would
-    /// have to paint above or after it: no higher non-promoted participant
-    /// intersects, and no marquee/blink subtree, fixed box, frame,
-    /// embedded object or animated image intersects (all of those paint in
-    /// later passes). Otherwise the element keeps chunk semantics — the
-    /// monolithic paint order stays exact.</summary>
-    private bool CanPromote(LayoutBox box, SKRect bounds, out string reasonDetail)
+    /// have to paint above or after it: no overflow-clip ancestor (a blit
+    /// would escape the clip), no filters/transitions on the element, no
+    /// later-pass content inside the subtree or intersecting it (fixed
+    /// boxes, marquee/blink, frames, embeds, animated images), and no
+    /// higher non-promoted participant over it. Otherwise the element
+    /// keeps chunk semantics — the monolithic paint order stays exact.</summary>
+    private bool CanPromote(LayoutBox box, out string reasonDetail)
     {
         reasonDetail = "ok";
 
-        // Device alignment: the blit must land on whole device pixels or
-        // the layer would not be pixel-identical to the monolithic path.
-        // (Callers pass zoom via the raster pass; the check uses the
-        // current raster zoom recorded at composite time.)
-        float zoom = _rasterZoom;
-        if (MathF.Abs(bounds.Left * zoom - MathF.Round(bounds.Left * zoom)) > 0.01f ||
-            MathF.Abs(bounds.Top * zoom - MathF.Round(bounds.Top * zoom)) > 0.01f)
+        // An overflow-clip ancestor clips at paint time; a moving blit
+        // would escape it. (The shell's own animated-subtree path re-clips
+        // per frame — we simply do not promote inside clips.)
+        for (var p = box.Parent; p != null; p = p.Parent)
         {
-            reasonDetail = "fractional device position";
+            var overflow = p.Element?.Style?.Overflow;
+            if (overflow is OverflowValue.Hidden or OverflowValue.Scroll or OverflowValue.Auto)
+            {
+                reasonDetail = "clipped by ancestor overflow";
+                return false;
+            }
+        }
+
+        var style = box.Element?.Style;
+        if (style is { } s && (s.Filters.Count > 0 || s.TransitionDuration > 0f))
+        {
+            reasonDetail = "filters/transitions move with the box";
             return false;
         }
 
-        if (bounds.Width * zoom > MaxLayerEdge || bounds.Height * zoom > MaxLayerEdge)
+        // Nothing inside may paint in another pass.
+        if (SubtreeHasLaterPassContent(box, out string tag))
         {
-            reasonDetail = "layer too large";
+            reasonDetail = $"subtree contains {tag}";
             return false;
         }
 
-        // Later passes that would paint over the layer.
+        // Later-pass content elsewhere on the page that intersects us.
+        var bounds = SubtreeBounds(box);
         foreach (var other in _rootBox!.Descendants())
         {
-            if (ReferenceEquals(other, box) || other.Element == null) continue;
-
-            bool laterPass = other.BoxType == BoxType.Frame ||
-                             other.BoxType == BoxType.Replaced &&
-                             other.Element.TagName is "embed" or "object" or "img" ||
-                             other.IsFixedPositioned ||
-                             Renderer.BoxIsAnimatedSubtree(other);
-            if (!laterPass) continue;
-            if (other.Element.TagName == "img" && !_animatedImageBoxes.Contains(other))
-                continue;   // static images are fine; only animated ones replay later
-
+            if (other.Element == null || ReferenceEquals(other.Element, box.Element)) continue;
+            if (!IsLaterPassBox(other, _animatedImageBoxes)) continue;
             if (Intersects(bounds, other.BorderRect))
             {
                 reasonDetail = $"intersects later-pass {other.Element.TagName}";
@@ -269,10 +293,11 @@ public sealed class CompositedPageCache : IDisposable
         // Static participants stacked above this one.
         foreach (var chunk in _chunks)
         {
-            if (chunk.Element == null || chunk.Element == box.Element) continue;
+            if (chunk.Element == null || chunk.Owner == null ||
+                ReferenceEquals(chunk.Element, box.Element)) continue;
             if (_layers.ContainsKey(chunk.Element)) continue;   // both promoted: order kept
-            if (!IsStackedAbove(chunk.Owner!, box)) continue;
-            if (Intersects(bounds, SubtreeBounds(chunk.Owner!)))
+            if (!IsStackedAbove(chunk.Owner, box)) continue;
+            if (Intersects(bounds, SubtreeBounds(chunk.Owner)))
             {
                 reasonDetail = $"below static {Describe(chunk.Element)}";
                 return false;
@@ -280,6 +305,35 @@ public sealed class CompositedPageCache : IDisposable
         }
 
         return true;
+    }
+
+    /// <summary>Boxes whose paint happens in passes after the page tiles:
+    /// fixed-positioned, marquee/blink, frames, embedded objects and
+    /// animated images.</summary>
+    private static bool IsLaterPassBox(LayoutBox box, HashSet<LayoutBox> animatedImages)
+    {
+        if (box.IsFixedPositioned) return true;
+        if (box.BoxType == BoxType.Frame) return true;
+        if (box.Element?.TagName is "embed" or "object") return true;
+        if (animatedImages.Contains(box)) return true;
+        return Renderer.BoxIsAnimatedSubtree(box);
+    }
+
+    private static bool SubtreeHasLaterPassContent(LayoutBox box, out string tag)
+    {
+        tag = "";
+        if (box.Element?.TagName is "marquee" or "blink")
+        { tag = box.Element.TagName; return true; }
+        foreach (var descendant in box.Descendants())
+        {
+            if (descendant.IsFixedPositioned) { tag = "fixed descendant"; return true; }
+            if (descendant.BoxType == BoxType.Frame) { tag = "frame"; return true; }
+            if (descendant.Element?.TagName is "embed" or "object")
+            { tag = "embed/object"; return true; }
+            if (descendant.Element?.TagName is "marquee" or "blink")
+            { tag = descendant.Element.TagName; return true; }
+        }
+        return false;
     }
 
     private static bool Intersects(SKRect a, RectangleF b) =>
@@ -290,52 +344,51 @@ public sealed class CompositedPageCache : IDisposable
 
     /// <summary>True when <paramref name="a"/> paints at or after
     /// <paramref name="b"/> in the root context's participant order
-    /// (z-index, then tree order) — the same order the chunks paint in.</summary>
+    /// (z-index, then tree order).</summary>
     private static bool IsStackedAbove(LayoutBox a, LayoutBox b)
     {
         int za = a.Element?.Style?.ZIndex ?? 0, zb = b.Element?.Style?.ZIndex ?? 0;
         if (za != zb) return za > zb;
-        return TreeOrder(a) > TreeOrder(b);
+        return TreeOrderIndex(a) > TreeOrderIndex(b);
     }
 
-    private static int TreeOrder(LayoutBox box)
+    private static int TreeOrderIndex(LayoutBox box)
     {
         int order = 0;
         for (var node = box; node.Parent != null; node = node.Parent)
-        {
-            var siblings = node.Parent.Children;
-            int index = siblings.IndexOf(node);
-            order += index;
-        }
+            order = order * 97 + node.Parent.Children.IndexOf(node) + 1;
         return order;
     }
 
-    // ── dirty scan ────────────────────────────────────────────────────
+    // ── content fingerprints ──────────────────────────────────────────
 
-    /// <summary>Cheap fingerprint of a box subtree's paint-relevant state:
-    /// geometry and style bits of the owner and (bounded) descendants,
-    /// plus hover/focus identity.</summary>
-    private static long SubtreeKey(LayoutBox box, DomElement? hovered, DomElement? focused)
+    /// <summary>Paint-relevant fingerprint of a subtree: geometry RELATIVE
+    /// to the subtree's own origin (a pure move keeps the key stable — that
+    /// is what makes layer content reusable across moves), plus style bits,
+    /// text content and hover/focus identity.</summary>
+    private static long SubtreeKey(LayoutBox box, SKPoint origin,
+        DomElement? hovered, DomElement? focused)
     {
         long key = 17;
         int visited = 0;
-        Accumulate(box, ref key, ref visited, hovered, focused);
-        return visited > 128 ? key ^ 0x5a5a5a5a : key;
+        Accumulate(box, ref key, ref visited, origin, hovered, focused);
+        return key;
 
         static void Accumulate(LayoutBox current, ref long key, ref int visited,
-            DomElement? hovered, DomElement? focused)
+            SKPoint origin, DomElement? hovered, DomElement? focused)
         {
-            if (visited++ > 128) return;
-            key = key * 31 + current.X.GetHashCode();
-            key = key * 31 + current.Y.GetHashCode();
-            key = key * 31 + current.Width.GetHashCode();
-            key = key * 31 + current.Height.GetHashCode();
-            key = key * 31 + (current.TextRun?.GetHashCode() ?? 0);
+            if (visited++ > 192) return;
+            var rect = current.BorderRect;
+            key = key * 31 + (rect.Left - origin.X).GetHashCode();
+            key = key * 31 + (rect.Top - origin.Y).GetHashCode();
+            key = key * 31 + rect.Width.GetHashCode();
+            key = key * 31 + rect.Height.GetHashCode();
+            key = key * 31 + (current.TextRun?.GetHashCode(StringComparison.Ordinal) ?? 0);
             var style = current.StyleOverride ?? current.Element?.Style;
             if (style != null)
             {
                 key = key * 31 + style.BackgroundColor.GetHashCode();
-                key = key * 31 + (style.BackgroundImage?.GetHashCode() ?? 0);
+                key = key * 31 + (style.BackgroundImage?.GetHashCode(StringComparison.Ordinal) ?? 0);
                 key = key * 31 + (int)style.Visibility;
                 key = key * 31 + style.ZIndex;
                 key = key * 31 + (int)style.Position;
@@ -350,35 +403,61 @@ public sealed class CompositedPageCache : IDisposable
             if (ReferenceEquals(current.Element, hovered)) key ^= 0x5f5f;
             if (ReferenceEquals(current.Element, focused)) key ^= 0xf0f0;
             foreach (var child in current.Children)
-                Accumulate(child, ref key, ref visited, hovered, focused);
+                Accumulate(child, ref key, ref visited, origin, hovered, focused);
         }
     }
 
-    private bool BaseNeedsRerecord(LayoutBox rootBox, DomDocument document)
+    // ── bounds ────────────────────────────────────────────────────────
+
+    /// <summary>Bounds of a box subtree in page coordinates, with ghost
+    /// slack (glyph overhang, list markers, outlines). Fixed and marquee
+    /// descendants are excluded — they paint away from this position.</summary>
+    internal static SKRect SubtreeBounds(LayoutBox box)
     {
-        if (_chunks.Count == 0 || _chunks[0].Picture == null) return true;
-        if (_styleRulesRevision != document.StyleRulesRevision) return true;
-        var bodyBox = document.ElementDescendants()
-            .FirstOrDefault(e => e.TagName == "body")?.LayoutBox;
-        if (bodyBox == null) return true;
-        if (Math.Abs(bodyBox.Width - _baseBodyWidth) > 0.01f ||
-            Math.Abs(bodyBox.Height - _baseBodyHeight) > 0.01f) return true;
-        // DOM mutations below participants (text writes, structural
-        // changes) are caught by the document dirty flags the caller
-        // consults; anything unaccounted falls back to a full record.
-        return Engine.Layout.LayoutInvalidation.IsDocumentDirty(document);
+        var rect = box.BorderRect;
+        var bounds = new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
+        foreach (var child in box.Children)
+            AccumulateBounds(child, ref bounds);
+        return bounds;
+
+        static void AccumulateBounds(LayoutBox current, ref SKRect into)
+        {
+            if (current.EffectiveStyle?.Position == PositionValue.Fixed ||
+                current.Element?.TagName == "marquee")
+                return;
+            float slack = GhostSlack + Math.Max(0f, current.EffectiveStyle?.OutlineWidth ?? 0f);
+            var r = current.BorderRect;
+            into.Left = Math.Min(into.Left, r.Left - slack);
+            into.Top = Math.Min(into.Top, r.Top - slack);
+            into.Right = Math.Max(into.Right, r.Right + slack);
+            into.Bottom = Math.Max(into.Bottom, r.Bottom + slack);
+            foreach (var child in current.Children)
+                AccumulateBounds(child, ref into);
+        }
+    }
+
+    /// <summary>Subtree bounds translated into the element's LOCAL frame:
+    /// (0,0) is the element's border-box top-left. This is the raster's
+    /// coordinate space; a move changes only the blit position, never the
+    /// raster.</summary>
+    private static SKRect LocalSubtreeBounds(LayoutBox box)
+    {
+        var page = SubtreeBounds(box);
+        var br = box.BorderRect;
+            var origin = new SKPoint(br.X, br.Y);
+        return new SKRect(page.Left - origin.X, page.Top - origin.Y,
+            Math.Max(1f, page.Width), Math.Max(1f, page.Height));
     }
 
     // ── per-frame record ──────────────────────────────────────────────
 
     private float _rasterZoom = 1f;
     private readonly HashSet<LayoutBox> _animatedImageBoxes = new();
-    private LayoutBox? _lastRootBox;
 
     /// <summary>
-    /// Re-records dirty chunks and returns the areas whose pixels changed
-    /// (for tile invalidation). <paramref name="forcedDirtyElements"/> are
-    /// elements whose paint-only style changed this tick.
+    /// One frame's record pass: re-record dirty chunks, rasterize changed
+    /// layers, and report the page areas whose pixels changed (old + new
+    /// bounds, ghost-slack inflated — for tile invalidation).
     /// </summary>
     public void RecordFrame(
         LayoutBox rootBox, DomDocument document,
@@ -395,14 +474,15 @@ public sealed class CompositedPageCache : IDisposable
         _rasterZoom = zoom > 0.01f ? zoom : 1f;
         _frameCount++;
         _changedAreas.Clear();
+        _lastFrameLayerAreas.Clear();
 
-        if (!ReferenceEquals(_document, document) || !ReferenceEquals(_rootBox, rootBox))
+        if (!ReferenceEquals(_document, document))
         {
+            // Navigation: everything from the old page is invalid.
             Reset();
             _document = document;
-            _rootBox = rootBox;
         }
-        _lastRootBox = rootBox;
+        _rootBox = rootBox;
 
         RefreshAnimatedImageBoxes(rootBox, document, images);
         PruneAndDemoteLayers(rootBox);
@@ -417,73 +497,7 @@ public sealed class CompositedPageCache : IDisposable
             .Select(x => x.Box)
             .ToList();
 
-        // Rebuild the chunk list when the participant set changed shape
-        // (chunks are keyed by element identity, so surviving elements
-        // keep their pictures).
-        bool shapeChanged = _chunks.Count != ordered.Count + 1;
-        if (!shapeChanged)
-        {
-            var chunkElements = _chunks.Where(c => c.Element != null).Select(c => c.Element!).ToList();
-            for (int i = 0; i < ordered.Count; i++)
-                if (!ReferenceEquals(chunkElements[i], ordered[i].Element))
-                { shapeChanged = true; break; }
-        }
-        if (shapeChanged)
-        {
-            var byElement = _chunks.Where(c => c.Element != null)
-                .ToDictionary(c => c.Element!);
-            foreach (var chunk in _chunks.ToList())
-            {
-                var element = chunk.Element;
-                if (element != null && ordered.All(b => !ReferenceEquals(b.Element, element)))
-                {
-                    _changedAreas.Add(GrowForGhost(chunk.Bounds));
-                    chunk.Dispose();
-                    _chunks.Remove(chunk);
-                    _layers.Remove(element, out var layer);
-                    layer?.Dispose();
-                }
-            }
-            // (Re)insert missing participants in order.
-            int slot = 1;
-            foreach (var box in ordered)
-            {
-                var element = box.Element!;
-                PaintChunk? chunk;
-                if (!byElement.TryGetValue(element, out chunk))
-                {
-                    chunk = new PaintChunk
-                    {
-                        Element = element,
-                        Owner = box,
-                        Dirty = true,
-                        DebugName = Describe(element),
-                    };
-                    _chunks.Insert(Math.Min(slot, _chunks.Count), chunk);
-                }
-                else
-                {
-                    chunk.Owner = box;
-                    int existing = _chunks.IndexOf(chunk);
-                    if (existing != slot && existing >= 0)
-                    {
-                        _chunks.RemoveAt(existing);
-                        _chunks.Insert(Math.Min(slot, _chunks.Count), chunk);
-                    }
-                }
-                slot++;
-            }
-        }
-        else
-        {
-            int slot = 1;
-            foreach (var box in ordered)
-            {
-                var chunk = _chunks[slot];
-                chunk.Owner = box;
-                slot++;
-            }
-        }
+        SyncChunkList(ordered);
 
         // Dirty scan.
         bool baseDirty = BaseNeedsRerecord(rootBox, document);
@@ -494,18 +508,16 @@ public sealed class CompositedPageCache : IDisposable
                 chunk.Dirty |= baseDirty;
                 continue;
             }
-            // Promoted elements never record a chunk.
             if (_layers.ContainsKey(chunk.Element)) { chunk.Dirty = false; continue; }
 
-            long key = SubtreeKey(chunk.Owner!, hoveredElement, focusedElement);
-            if (chunk.Picture != null && key == chunk.StyleKey && !chunk.Dirty &&
-                forcedDirtyElements?.Contains(chunk.Element) != true)
-                chunk.Dirty = false;
-            else
-                chunk.Dirty = true;
+            var obr = chunk.Owner!.BorderRect;
+            var origin = new SKPoint(obr.X, obr.Y);
+            long key = SubtreeKey(chunk.Owner, origin, hoveredElement, focusedElement);
+            chunk.Dirty = chunk.Picture == null || chunk.Dirty || key != chunk.StyleKey ||
+                          forcedDirtyElements?.Contains(chunk.Element) == true;
         }
 
-        // Record dirty chunks.
+        // Record dirty chunks; both their old and new bounds are invalid.
         foreach (var chunk in _chunks)
         {
             if (chunk.Element != null && _layers.ContainsKey(chunk.Element)) continue;
@@ -515,26 +527,117 @@ public sealed class CompositedPageCache : IDisposable
             RecordChunk(chunk, rootBox, document, fonts, images,
                 viewportWidth, viewportHeight, hoveredElement, blinkVisible, focusedElement);
             _chunksRecorded++;
-            if (!oldBounds.IsEmpty) _changedAreas.Add(GrowForGhost(oldBounds));
-            _changedAreas.Add(GrowForGhost(chunk.Bounds));
+            if (!oldBounds.IsEmpty) _changedAreas.Add(oldBounds);
+            _changedAreas.Add(chunk.Bounds);
         }
+
+        // Rasterize layers whose CONTENT changed (moves do not re-raster).
+        RasterizeChangedLayers(document, fonts, images, hoveredElement, blinkVisible, focusedElement);
 
         _styleRulesRevision = document.StyleRulesRevision;
-        var body = document.ElementDescendants().FirstOrDefault(e => e.TagName == "body")?.LayoutBox;
-        if (body != null)
-        {
-            _baseBodyWidth = body.Width;
-            _baseBodyHeight = body.Height;
-        }
+        _lastBaseExtent = new SKRect(0, 0, rootBox.Width, rootBox.Height);
     }
 
-    private static SKRect GrowForGhost(SKRect bounds) =>
-        bounds.IsEmpty ? bounds :
-        new SKRect(bounds.Left - 2f, bounds.Top - 2f, bounds.Right + 2f, bounds.Bottom + 2f);
+    private bool BaseNeedsRerecord(LayoutBox rootBox, DomDocument document)
+    {
+        if (_chunks.Count == 0 || _chunks[0].Picture == null) return true;
+        if (_styleRulesRevision != document.StyleRulesRevision) return true;
+        if (MathF.Abs(_lastBaseExtent.Width - rootBox.Width) > 0.01f ||
+            MathF.Abs(_lastBaseExtent.Height - rootBox.Height) > 0.01f)
+            return true;
+        // Anything the incremental-layout engine still marks dirty (text
+        // writes, structural DOM changes) may touch the base flow.
+        return Engine.Layout.LayoutInvalidation.IsDocumentDirty(document);
+    }
+
+    private void SyncChunkList(List<LayoutBox> ordered)
+    {
+        bool shapeChanged = _chunks.Count != ordered.Count + 1 ||
+                            _chunks.Count == 0 || _chunks[0].Element != null;
+        if (!shapeChanged)
+        {
+            for (int i = 0; i < ordered.Count; i++)
+                if (!ReferenceEquals(_chunks[i + 1].Element, ordered[i].Element))
+                { shapeChanged = true; break; }
+        }
+        if (!shapeChanged)
+        {
+            int slot = 1;
+            foreach (var box in ordered)
+                _chunks[slot++].Owner = box;
+            return;
+        }
+
+        // Rebuild: keep pictures for elements that survive, drop the rest.
+        var orderedElements = new HashSet<DomElement>(
+            ordered.Select(b => b.Element!), ReferenceEqualityComparer.Instance);
+
+        foreach (var chunk in _chunks.ToList())
+        {
+            if (chunk.Element == null) continue;
+            if (orderedElements.Contains(chunk.Element)) continue;
+            _changedAreas.Add(chunk.Bounds);
+            chunk.Dispose();
+            _chunks.Remove(chunk);
+            if (_layers.Remove(chunk.Element, out var layer))
+            {
+                if (!layer.LastBlitBounds.IsEmpty)
+                    _changedAreas.Add(layer.LastBlitBounds);
+                layer.Dispose();
+            }
+        }
+
+        // Base chunk first.
+        if (_chunks.Count == 0 || _chunks[0].Element != null)
+        {
+            var baseChunk = _chunks.FirstOrDefault(c => c.Element == null);
+            if (baseChunk != null) _chunks.Remove(baseChunk);
+            else baseChunk = new PaintChunk { DebugName = "base", Dirty = true };
+            _chunks.Insert(0, baseChunk);
+        }
+
+        // Participants in order.
+        int insert = 1;
+        foreach (var box in ordered)
+        {
+            var element = box.Element!;
+            var existing = _chunks.FirstOrDefault(c => ReferenceEquals(c.Element, element));
+            if (existing != null)
+            {
+                existing.Owner = box;
+                int at = _chunks.IndexOf(existing);
+                if (at != insert)
+                {
+                    _chunks.RemoveAt(at);
+                    _chunks.Insert(Math.Min(insert, _chunks.Count), existing);
+                }
+            }
+            else
+            {
+                _chunks.Insert(Math.Min(insert, _chunks.Count), new PaintChunk
+                {
+                    Element = element,
+                    Owner = box,
+                    Dirty = true,
+                    DebugName = Describe(element),
+                });
+            }
+            insert++;
+        }
+        while (_chunks.Count > ordered.Count + 1)
+        {
+            var extra = _chunks[^1];
+            _changedAreas.Add(extra.Bounds);
+            extra.Dispose();
+            _chunks.RemoveAt(_chunks.Count - 1);
+        }
+    }
 
     private void RefreshAnimatedImageBoxes(LayoutBox rootBox, DomDocument document, ImageCache images)
     {
         _animatedImageBoxes.Clear();
+        if (!BrowserRuntime.ImagesEnabled || !BrowserRuntime.AnimatedImagesEnabled)
+            return;
         foreach (var box in rootBox.Descendants())
         {
             var element = box.Element;
@@ -547,7 +650,7 @@ public sealed class CompositedPageCache : IDisposable
                 string abs = ImageCache.ResolveUrl(src, document.BaseUrl?.ToAbsolute());
                 if (images.IsAnimated(abs)) _animatedImageBoxes.Add(box);
             }
-            catch { }
+            catch { /* broken URL: treat as static */ }
         }
     }
 
@@ -559,34 +662,36 @@ public sealed class CompositedPageCache : IDisposable
             var box = element.LayoutBox ?? element.Box;
             if (box == null || !IsInTree(rootBox, box))
             {
-                // Box replaced by a relayout, or element gone: drop the
-                // layer; re-promotion happens only if it moves again.
-                _changedAreas.Add(GrowForGhost(layer.Bounds));
-                layer.Dispose();
-                _layers.Remove(element);
-                MarkChunkDirty(element);
+                Demote(element, "box replaced/removed");
                 continue;
             }
             layer.Box = box;
 
             bool idle = now - layer.LastMoveTick > DemoteAfterIdleMs;
-            if (idle || layer.Demoted ||
-                !CanPromote(box, SubtreeBounds(box), out _))
-            {
-                // Merge back into the static page (merged by default).
-                _changedAreas.Add(GrowForGhost(layer.Bounds));
-                _changedAreas.Add(GrowForGhost(SubtreeBounds(box)));
-                layer.Dispose();
-                _layers.Remove(element);
-                MarkChunkDirty(element);
-            }
+            if (idle || !CanPromote(box, out _))
+                Demote(element, idle ? "idle" : "promotion revoked");
         }
+    }
+
+    private void Demote(DomElement element, string why)
+    {
+        if (!_layers.Remove(element, out var layer)) return;
+        if (!layer.LastBlitBounds.IsEmpty)
+            _changedAreas.Add(layer.LastBlitBounds);
+        if (layer.Box != null)
+            _changedAreas.Add(SubtreeBounds(layer.Box));
+        layer.Dispose();
+        _demotions++;
+        MarkChunkDirty(element);
+        _layerLog.Add((Describe(element), LayerReason.None, why));
+        if (_layerLog.Count > 256) _layerLog.RemoveAt(0);
     }
 
     private void MarkChunkDirty(DomElement element)
     {
-        var chunk = _chunks.FirstOrDefault(c => ReferenceEquals(c.Element, element));
-        if (chunk != null) chunk.Dirty = true;
+        foreach (var chunk in _chunks)
+            if (ReferenceEquals(chunk.Element, element))
+            { chunk.Dirty = true; return; }
     }
 
     private static bool IsInTree(LayoutBox root, LayoutBox box)
@@ -605,9 +710,6 @@ public sealed class CompositedPageCache : IDisposable
         chunk.Picture?.Dispose();
         chunk.Picture = null;
 
-        // Generous cull rect: pictures only store it as a bounds hint, and
-        // glyph overhang/list markers can paint outside the box subtree's
-        // border rects.
         SKRect recordBounds = chunk.Owner == null
             ? SKRect.Create(0, 0,
                 Math.Max(rootBox.Width, viewportWidth),
@@ -627,120 +729,74 @@ public sealed class CompositedPageCache : IDisposable
                 hoveredElement, blinkVisible, focusedElement);
         }
         chunk.Picture = recorder.EndRecording();
-        chunk.Bounds = SubtreeBounds(chunk.Owner!);
-        chunk.StyleKey = SubtreeKey(chunk.Owner!, hoveredElement, focusedElement);
+        chunk.Bounds = chunk.Owner == null ? recordBounds : SubtreeBounds(chunk.Owner);
+        chunk.StyleKey = chunk.Owner == null
+            ? 0
+            : SubtreeKey(chunk.Owner, new SKPoint(chunk.Owner.BorderRect.X, chunk.Owner.BorderRect.Y), hoveredElement, focusedElement);
         chunk.Dirty = false;
     }
 
-    // ── composite ─────────────────────────────────────────────────────
+    // ── layers: raster + blit ─────────────────────────────────────────
 
-    /// <summary>Merges the current chunks into one picture for the tile
-    /// rasterizer (promoted layers are excluded — they blit per frame).</summary>
-    public SKPicture? BuildMergedPicture(float width, float height)
-    {
-        if (_chunks.Count == 0) return null;
-        using var recorder = new SKPictureRecorder();
-        var canvas = recorder.BeginRecording(SKRect.Create(0, 0, width, height));
-        foreach (var chunk in _chunks)
-        {
-            if (chunk.Element != null && _layers.ContainsKey(chunk.Element)) continue;
-            if (chunk.Picture == null) continue;
-            canvas.DrawPicture(chunk.Picture);
-        }
-        return recorder.EndRecording();
-    }
-
-    /// <summary>Paints promoted layers into the page-transformed canvas,
-    /// in participant order. Call after the page tiles and overlay border
-    /// passes, before animated content.</summary>
-    public void PaintLayers(SKCanvas canvas)
-    {
-        foreach (var chunk in _chunks)
-        {
-            if (chunk.Element == null) continue;
-            if (!_layers.TryGetValue(chunk.Element, out var layer)) continue;
-            if (layer.Raster == null || layer.Demoted) continue;
-            var b = layer.Bounds;
-            if (b.Width > 0 && b.Height > 0 && layer.Raster != null)
-            {
-                canvas.DrawBitmap(layer.Raster, b.Left, b.Top,
-                    new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
-                _layerBlits++;
-            }
-            if (CompositorFlags.DebugLayers)
-                Renderer.DrawCompositorDebugOutline(canvas, b,
-                    SKColors.Magenta, $"layer:{layer.Reason}:{chunk.DebugName}");
-        }
-    }
-
-    /// <summary>Rasterizes layers whose content or bounds changed since
-    /// their last raster. Called once per frame before PaintLayers.</summary>
+    /// <summary>Rasterizes layers whose CONTENT changed (relative key or
+    /// size). A pure move keeps the raster — PaintLayers just blits it at
+    /// the new position.</summary>
     public void RasterizeChangedLayers(DomDocument document, FontCache fonts, ImageCache images,
         DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement)
     {
         foreach (var chunk in _chunks)
         {
-            if (chunk.Element == null) continue;
+            if (chunk.Element == null || chunk.Owner == null) continue;
             if (!_layers.TryGetValue(chunk.Element, out var layer)) continue;
 
-            var bounds = SnapToDevice(SubtreeBounds(layer.Box), _rasterZoom);
-            bool boundsChanged = Math.Abs(bounds.Left - layer.Bounds.Left) > 0.01f ||
-                                 Math.Abs(bounds.Top - layer.Bounds.Top) > 0.01f ||
-                                 Math.Abs(bounds.Right - layer.Bounds.Right) > 0.01f ||
-                                 Math.Abs(bounds.Bottom - layer.Bounds.Bottom) > 0.01f;
-            long key = SubtreeKey(layer.Box, hoveredElement, focusedElement);
-            bool styleChanged = key != _layerStyleKeys.GetValueOrDefault(layer.Element);
-            _layerStyleKeys[layer.Element] = key;
+            var box = layer.Box;
+            var br = box.BorderRect;
+            var origin = new SKPoint(br.X, br.Y);
+            long contentKey = SubtreeKey(box, origin, hoveredElement, focusedElement);
+            var local = LocalSubtreeBounds(box);
 
-            if (boundsChanged || styleChanged || layer.Raster == null)
+            bool contentChanged = contentKey != layer.ContentKey ||
+                                  MathF.Abs(local.Width - layer.LocalWidth) > 0.25f ||
+                                  MathF.Abs(local.Height - layer.LocalHeight) > 0.25f;
+            layer.ContentKey = contentKey;
+            layer.LocalWidth = local.Width;
+            layer.LocalHeight = local.Height;
+
+            if (contentChanged || layer.Raster == null)
             {
-                if (!RasterizeLayer(layer, bounds, document, fonts, images,
+                if (!RasterizeLayer(layer, document, fonts, images,
                         hoveredElement, blinkVisible, focusedElement))
                 {
-                    // Rasterization failed (too large / over budget): merge
-                    // back rather than draw something wrong.
-                    layer.Demoted = true;
+                    // Rasterization declined (too large / over budget):
+                    // merge back rather than draw something wrong.
+                    Demote(layer.Element, "raster declined");
                 }
             }
         }
     }
 
-    private readonly Dictionary<DomElement, long> _layerStyleKeys = new();
-
-    private static SKRect SnapToDevice(SKRect bounds, float zoom)
-    {
-        // Whole-device-pixel bounds keep the blit exactly 1:1.
-        float left = MathF.Round(bounds.Left * zoom) / zoom;
-        float top = MathF.Round(bounds.Top * zoom) / zoom;
-        float right = MathF.Round(bounds.Right * zoom) / zoom;
-        float bottom = MathF.Round(bounds.Bottom * zoom) / zoom;
-        return new SKRect(left, top, Math.Max(right, left), Math.Max(bottom, top));
-    }
-
     private bool RasterizeLayer(
-        RasterLayer layer, SKRect bounds, DomDocument document,
+        RasterLayer layer, DomDocument document,
         FontCache fonts, ImageCache images,
         DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement)
     {
         float zoom = _rasterZoom;
-        int width = (int)Math.Ceiling(bounds.Width * zoom);
-        int height = (int)Math.Ceiling(bounds.Height * zoom);
-        if (width <= 0 || height <= 0 || width > MaxLayerEdge || height > MaxLayerEdge)
-            return false;
+        var local = LocalSubtreeBounds(layer.Box);
+        float w = MathF.Min(local.Width * zoom, MaxLayerEdge);
+        float h = MathF.Min(local.Height * zoom, MaxLayerEdge);
+        if (w <= 0f || h <= 0f) return false;
+        int width = Math.Max(1, (int)MathF.Ceiling(w));
+        int height = Math.Max(1, (int)MathF.Ceiling(h));
 
         long bytes = 4L * width * height;
         if (TotalLayerBytes() - layer.Bytes + bytes > MaxLayerBytes)
         {
-            // Evict least-recently-moved layers; if still over budget,
-            // decline (caller demotes).
+            // Evict least-recently-moved layers; if still over, decline.
             foreach (var victim in _layers.Values.Where(l => !ReferenceEquals(l, layer))
                          .OrderBy(l => l.LastMoveTick).ToList())
             {
                 if (TotalLayerBytes() - layer.Bytes + bytes <= MaxLayerBytes) break;
-                _changedAreas.Add(GrowForGhost(victim.Bounds));
-                victim.Dispose();
-                _layers.Remove(victim.Element);
-                MarkChunkDirty(victim.Element);
+                Demote(victim.Element, "memory cap");
             }
             if (TotalLayerBytes() - layer.Bytes + bytes > MaxLayerBytes)
                 return false;
@@ -754,50 +810,96 @@ public sealed class CompositedPageCache : IDisposable
             var cvs = surface.Canvas;
             cvs.Clear(SKColors.Transparent);
             cvs.Scale(zoom, zoom);
-            cvs.Translate(-bounds.Left, -bounds.Top);
+            var lbr = layer.Box.BorderRect;
+            var origin = new SKPoint(lbr.X, lbr.Y);
+            cvs.Translate(-origin.X, -origin.Y);
             _renderer.RecordParticipantChunk(cvs, layer.Box, document, fonts, images,
                 hoveredElement, blinkVisible, focusedElement);
         }
         layer.Raster = raster;
+        layer.LocalBounds = local;
         layer.Bytes = bytes;
-        layer.Bounds = bounds;
+        _layerRasters++;
         return true;
     }
 
-    private long TotalLayerBytes() => _layers.Values.Sum(l => l.Bytes);
-
-    /// <summary>Bounds of a box subtree, with the renderer's cull slack
-    /// for glyph overhang, list markers and outlines. Fixed and marquee
-    /// descendants are excluded — they paint away from this position.</summary>
-    internal static SKRect SubtreeBounds(LayoutBox box)
+    /// <summary>Paints promoted layers into the page-transformed canvas in
+    /// participant order. Call after the page tiles + overlay border
+    /// passes, before animated content.</summary>
+    public void PaintLayers(SKCanvas canvas)
     {
-        var rect = box.BorderRect;
-        var bounds = new SKRect(rect.Left, rect.Top, rect.Right, rect.Bottom);
-        foreach (var child in box.Children)
-            Accumulate(child, ref bounds);
-        return bounds;
-
-        static void Accumulate(LayoutBox current, ref SKRect into)
+        foreach (var chunk in _chunks)
         {
-            if (current.EffectiveStyle?.Position == PositionValue.Fixed ||
-                current.Element?.TagName == "marquee")
-                return;
-            float outline = Math.Max(0f, current.EffectiveStyle?.OutlineWidth ?? 0f);
-            float slack = 8f + outline;
-            var r = current.BorderRect;
-            into.Left = Math.Min(into.Left, r.Left - slack);
-            into.Top = Math.Min(into.Top, r.Top - slack);
-            into.Right = Math.Max(into.Right, r.Right + slack);
-            into.Bottom = Math.Max(into.Bottom, r.Bottom + slack);
-            foreach (var child in current.Children)
-                Accumulate(child, ref into);
+            if (chunk.Element == null || chunk.Owner == null) continue;
+            if (!_layers.TryGetValue(chunk.Element, out var layer)) continue;
+            if (layer.Raster == null) continue;
+
+            var lbr = layer.Box.BorderRect;
+            var origin = new SKPoint(lbr.X, lbr.Y);
+            var local = layer.LocalBounds;
+            float destX = origin.X + local.Left;
+            float destY = origin.Y + local.Top;
+            if (local.Width <= 0 || local.Height <= 0) continue;
+
+            canvas.DrawBitmap(layer.Raster, destX, destY,
+                new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+            _layerBlits++;
+            var blit = new SKRect(destX, destY, destX + local.Width, destY + local.Height);
+            if (!layer.LastBlitBounds.IsEmpty && layer.LastBlitBounds != blit)
+                _lastFrameLayerAreas.Add(layer.LastBlitBounds);
+            _lastFrameLayerAreas.Add(blit);
+            layer.LastBlitBounds = blit;
+
+            if (CompositorFlags.DebugLayers)
+                Renderer.DrawCompositorDebugOutline(canvas, blit,
+                    SKColors.Magenta, $"LAYER {layer.Reason} {chunk.DebugName}");
         }
     }
+
+    /// <summary>Merges the current chunks (excluding promoted layers) into
+    /// one picture for the tile rasterizer — the direct replacement for
+    /// the monolithic page display list.</summary>
+    public SKPicture? BuildMergedPicture(float width, float height)
+    {
+        if (_chunks.Count == 0) return null;
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(SKRect.Create(0, 0, width, height));
+        foreach (var chunk in _chunks)
+        {
+            if (chunk.Element != null && _layers.ContainsKey(chunk.Element)) continue;
+            if (chunk.Picture == null) continue;
+            canvas.DrawPicture(chunk.Picture);
+        }
+        var picture = recorder.EndRecording();
+        if (CompositorFlags.DebugLayers)
+        {
+            foreach (var chunk in _chunks)
+            {
+                if (chunk.Element != null && _layers.ContainsKey(chunk.Element)) continue;
+                if (chunk.Picture == null) continue;
+                Renderer.DrawCompositorDebugOutline(canvas, chunk.Bounds,
+                    chunk.Element == null ? SKColors.Cyan : SKColors.Yellow,
+                    $"CHUNK {chunk.DebugName}");
+            }
+        }
+        return picture;
+    }
+
+    private long TotalLayerBytes() => _layers.Values.Sum(l => l.Bytes);
 
     private static SKRect Inflate(SKRect r, float by) =>
         new(r.Left - by, r.Top - by, r.Right + by, r.Bottom + by);
 
     public string Describe() =>
         $"chunks={_chunks.Count} layers={_layers.Count} reused={_chunksReused} " +
-        $"recorded={_chunksRecorded} layerBlits={_layerBlits} frames={_frameCount}";
+        $"recorded={_chunksRecorded} blits={_layerBlits} rasters={_layerRasters} " +
+        $"demotions={_demotions} frames={_frameCount}";
+}
+
+/// <summary>Reference-equality comparer for DomElement keys.</summary>
+internal sealed class ReferenceEqualityComparer : IEqualityComparer<DomElement>
+{
+    public static readonly ReferenceEqualityComparer Instance = new();
+    public bool Equals(DomElement? a, DomElement? b) => ReferenceEquals(a, b);
+    public int GetHashCode(DomElement obj) => RuntimeHelpers.GetHashCode(obj);
 }

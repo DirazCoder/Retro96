@@ -54,19 +54,26 @@ public sealed class PageRig
     private readonly ResourceLoader _loader;
     private readonly CookieStore _cookies = new();
     private readonly ImageCache _imageCache;
-    private readonly Renderer _renderer;
-    private readonly Renderer _animationRenderer;
+    private readonly Renderer _renderer;          // ONE renderer: chunk recording,
+                                                  // animated replay AND reference
+                                                  // renders share marquee epoch state
     private CompositedPageCache? _compositor;
     public bool UseCompositor;   // mirrors RETRO96_COMPOSITE_LAYERS for the rig
 
     public CompositedPageCache? Compositor => _compositor;
+
+    // Shell-like coalesced reflow/repaint requests (set by RigCanvas).
+    internal bool ReflowRequested;
+    internal bool RepaintRequested;
+    internal readonly List<RectangleF> PendingMoveAreas = new();
+    internal readonly List<DomElement> PendingMoveElements = new();
 
     public JsScope Scope = new();
     public JsInterpreter Interpreter = null!;
     public DocumentBindingsState State = new();
     public DomDocument Document = null!;
     public LayoutBox? RootBox;
-    public readonly BrowserCanvas Canvas = new();
+    public readonly RigCanvas Canvas;
 
     // Display-list caches, mirroring BrowserCanvas.
     private SKPicture? _rootDisplayList;
@@ -86,7 +93,7 @@ public sealed class PageRig
         _imageCache = new ImageCache { CookieStore = _cookies };
         InlineLayout.SetFontCache(_fontCache);
         _renderer = new Renderer(_fontCache, _imageCache, _loader);
-        _animationRenderer = new Renderer(_fontCache, _imageCache, _loader);
+        Canvas = new RigCanvas(this);
         UseCompositor = CompositorFlags.Enabled;
         if (UseCompositor)
             _compositor = new CompositedPageCache(_renderer);
@@ -140,43 +147,49 @@ public sealed class PageRig
         var stage = Stopwatch.StartNew();
         t.ScriptCalls++;
         Interpreter.TickTimers();
+        // Moves that landed during the tick feed layer promotion accounting
+        // (the shell does this inside its own move fast paths).
+        if (_compositor != null && UseCompositor)
+        {
+            foreach (var element in PendingMoveElements)
+                _compositor.NoteMove(element);
+        }
+        PendingMoveElements.Clear();
         t.ScriptMs += stage.Elapsed.TotalMilliseconds;
 
-        // layout (what ReflowDocument does when scripts touched geometry)
+        // layout — ONLY when something actually requested a reflow (the
+        // shell's RequestRerender/ReflowDocument coalescing, not per frame).
         stage = Stopwatch.StartNew();
         bool rebuilt = false;
-        if (NeedsRelayout())
+        if (ReflowRequested || NeedsRelayout())
         {
             t.LayoutCalls++;
             StyleResolver.Resolve(Document, _vw);
             RootBox = LayoutEngine.BuildLayoutTree(Document, _vw, _vh);
+            Canvas.RigRootBox = RootBox;
+            Canvas.RigDocument = Document;
             rebuilt = true;
+            ReflowRequested = false;
         }
         t.LayoutMs += stage.Elapsed.TotalMilliseconds;
 
-        // record-page (BuildRootDisplayList / compositor RecordFrame)
+        // record-page (BuildRootDisplayList / compositor RecordFrame) —
+        // only when the page actually changed (repaint requested / rebuilt).
         stage = Stopwatch.StartNew();
-        bool chunksRecorded = false;
-        if (_compositor != null && UseCompositor && RootBox != null)
+        bool needsRecord = RepaintRequested || rebuilt || _rootDisplayList == null;
+        if (needsRecord && _compositor != null && UseCompositor && RootBox != null)
         {
             t.RecordCalls++;
-            if (rebuilt)
-            {
-                // A fresh tree: keep chunk pictures for surviving elements,
-                // but force a shape rescan.
-            }
             float width = Math.Max(1f, Math.Max(RootBox.Width, _vw));
             float height = Math.Max(1f, Math.Max(RootBox.Height, _vh));
             _rootDisplayListSize = new SizeF(width, height);
             _compositor.RecordFrame(RootBox, Document, _fontCache, _imageCache,
-                width, height, null, true, null, zoom: 1f);
-            chunksRecorded = true;
+                width, height, null, true, null, zoom: _tileZoom);
 
             // The merged picture of clean chunks replaces the monolithic
             // page picture; changed areas invalidate only their tiles.
             _rootDisplayList?.Dispose();
             _rootDisplayList = _compositor.BuildMergedPicture(width, height);
-            if (_rootDisplayList != null) t.RecordMisses++; else t.RecordMisses++;
 
             // Re-collect animation caches when the tree was rebuilt.
             if (rebuilt)
@@ -188,9 +201,21 @@ public sealed class PageRig
                 CollectAnimationCaches();
             }
         }
-        else if (rebuilt || _rootDisplayList == null)
+        else if (needsRecord)
         {
             t.RecordCalls++;
+            // The shell's TryMoveWithoutReflow keeps tiles outside the two
+            // moved bounds; every other repaint rebuilds the whole list.
+            if (PendingMoveAreas.Count > 0 && _rootDisplayList != null)
+            {
+                foreach (var area in PendingMoveAreas)
+                    DiscardTilesAt(area);
+            }
+            else
+            {
+                foreach (var tile in _tiles.Values) tile.Bitmap.Dispose();
+                _tiles.Clear();
+            }
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
             _animatedSubtrees.Clear();
@@ -214,6 +239,7 @@ public sealed class PageRig
                 _rootDisplayList = recorder.EndRecording();
             }
         }
+        PendingMoveAreas.Clear();
         t.RecordMs += stage.Elapsed.TotalMilliseconds;
 
         // composite: tiles + overlays + animated subtrees + fixed (CPU surface)
@@ -256,14 +282,14 @@ public sealed class PageRig
                 {
                     if (box.Width <= 0f || box.Height <= 0f) continue;
                     t.AnimatedSubtreesPainted++;
-                    _animationRenderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
+                    _renderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
                         _fontCache, _imageCache, null, true, null);
                 }
                 // animated images
                 foreach (var box in _animatedImages)
                 {
                     if (box.Width <= 0f || box.Height <= 0f) continue;
-                    _animationRenderer.RenderAnimatedImageToCanvas(cvs, box, Document,
+                    _renderer.RenderAnimatedImageToCanvas(cvs, box, Document,
                         _imageCache, _fontCache);
                 }
             }
@@ -271,14 +297,41 @@ public sealed class PageRig
             // fixed boxes paint last, over the page
             if (RootBox != null)
             {
-                _animationRenderer.RenderFixedToCanvas(cvs, RootBox, Document,
+                _renderer.RenderFixedToCanvas(cvs, RootBox, Document,
                     _fontCache, _imageCache, _vw, _vh, 0f, 0f, null, true, null,
                     gpuContext: null, fixedBoxes: _fixedBoxes);
             }
         }
         t.CompositeMs += stage.Elapsed.TotalMilliseconds;
         t.FrameMs += sw.Elapsed.TotalMilliseconds;
+        RepaintRequested = false;
         return t;
+    }
+
+    internal void RequestReflow() => ReflowRequested = true;
+    internal void RequestRepaint() => RepaintRequested = true;
+
+    /// <summary>RigCanvas move hook: record the element for promotion
+    /// accounting and (flag OFF) collect the two invalidated areas.</summary>
+    internal void NoteMoved(DomElement element, RectangleF[]? areas)
+    {
+        PendingMoveElements.Add(element);
+        if (areas != null)
+            PendingMoveAreas.AddRange(areas);
+        RepaintRequested = true;
+    }
+
+    internal SizeF GetDocumentContentSize()
+    {
+        if (RootBox == null) return new SizeF(_vw, _vh);
+        float w = Math.Max(RootBox.ScrollableRight, _vw);
+        float h = 0f;
+        foreach (var box in RootBox.Descendants())
+        {
+            var r = box.BorderRect;
+            if (r.Bottom > h) h = r.Bottom;
+        }
+        return new SizeF(Math.Max(w, _vw), Math.Max(h, _vh));
     }
 
     private void CollectAnimationCaches()
@@ -324,11 +377,28 @@ public sealed class PageRig
 
     private bool NeedsRelayout()
     {
-        // Mirrors the shell: any pending script reflow request, style dirty
-        // elements, or a missing root.
+        // Mirrors the shell exactly: a reflow runs only when script
+        // requested one (RequestReflow → ReflowDocument) or there is no
+        // tree yet. Style-dirty flags from paint-only fast-path writes are
+        // deliberately LEFT dirty — the shell does the same (they resolve
+        // lazily at the next layout-metric read).
         if (RootBox == null) return true;
-        if (State.StyleDirtyElements.Count > 0) return true;
-        return LayoutInvalidation.IsDocumentDirty(Document);
+        return false;
+    }
+
+    private void DiscardTilesAt(RectangleF area)
+    {
+        float side = TileSize / _tileZoom;
+        int minCol = Math.Max(0, (int)Math.Floor(area.Left / side) - 1);
+        int maxCol = (int)Math.Ceiling(area.Right / side) + 1;
+        int minRow = Math.Max(0, (int)Math.Floor(area.Top / side) - 1);
+        int maxRow = (int)Math.Ceiling(area.Bottom / side) + 1;
+        for (int row = minRow; row <= maxRow; row++)
+        for (int col = minCol; col <= maxCol; col++)
+        {
+            if (_tiles.Remove((col, row), out var stale))
+                stale.Bitmap.Dispose();
+        }
     }
 
     private void DrawTiles(SKCanvas cvs, StageTimings t,
@@ -437,16 +507,16 @@ public sealed class PageRig
                 foreach (var box in _animatedSubtrees)
                 {
                     if (box.Width <= 0f || box.Height <= 0f) continue;
-                    _animationRenderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
+                    _renderer.RenderAnimatedBoxToCanvas(cvs, box, Document,
                         _fontCache, _imageCache, null, true, null);
                 }
                 foreach (var box in _animatedImages)
                 {
                     if (box.Width <= 0f || box.Height <= 0f) continue;
-                    _animationRenderer.RenderAnimatedImageToCanvas(cvs, box, Document,
+                    _renderer.RenderAnimatedImageToCanvas(cvs, box, Document,
                         _imageCache, _fontCache);
                 }
-                _animationRenderer.RenderFixedToCanvas(cvs, RootBox, Document,
+                _renderer.RenderFixedToCanvas(cvs, RootBox, Document,
                     _fontCache, _imageCache, width, height, 0f, 0f, null, true, null,
                     gpuContext: null, fixedBoxes: _fixedBoxes);
             }

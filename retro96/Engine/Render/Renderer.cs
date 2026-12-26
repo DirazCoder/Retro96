@@ -947,11 +947,11 @@ public class Renderer : IDisposable
     internal static bool BoxIsAnimatedSubtree(LayoutBox box) =>
         IsAnimatedSubtree(box.Element);
 
-    /// <summary>Paints the root stacking context's own output — the root
-    /// box with its in-flow descendants, its negative-z participants and
-    /// the deferred overflow text — leaving the zero/positive positioned
-    /// participants unpainted so the compositor can slot them in
-    /// separately, in the same order.</summary>
+    /// <summary>Paints the root stacking context's own output — the canvas
+    /// background, the root box with its in-flow descendants, its negative-z
+    /// participants and the deferred overflow text — leaving the
+    /// zero/positive positioned participants unpainted so the compositor can
+    /// slot them in separately, in the same order.</summary>
     internal void RecordBaseChunk(SKCanvas canvas, LayoutBox rootBox, DomDocument document,
         FontCache fonts, ImageCache images,
         float viewportWidth, float viewportHeight,
@@ -986,7 +986,17 @@ public class Renderer : IDisposable
             foreach (var item in zero) _deferredStackedBoxes.Add(item.Box);
             foreach (var item in positive) _deferredStackedBoxes.Add(item.Box);
 
+            // The monolithic RenderToCanvas paints the canvas background and
+            // the body background image BEFORE the document; the base chunk
+            // owns both (page background + root context paint).
+            float docWidth = Math.Max(rootBox.Width, _viewportWidth);
+            float docHeight = Math.Max(rootBox.Height, _viewportHeight);
+            Color pageBackground = BrowserRuntime.ResolveBackground(
+                ResolveBodyBackgroundColor(document));
+            canvas.DrawRect(SKRect.Create(0f, 0f, docWidth, docHeight),
+                FillPaintFor(pageBackground));
             using var g = new SkiaRenderContext(canvas);
+            PaintBodyBackgroundImage(document, images, g, docWidth, docHeight);
             PaintBoxWithClipAndFixed(g, rootBox, fonts, images, hoveredElement, blinkVisible,
                 focusedElement, skipAnimatedContent: false, skipAnimatedImages: false,
                 skipFixedPositioned: false, negativeParticipants: negative);

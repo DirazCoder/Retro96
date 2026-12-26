@@ -357,6 +357,24 @@ public sealed class DocumentBindingsState
             "background-repeat" or "background-position" or "text-decoration" or
             "outline-color" or "outline-style" or "outline-width";
 
+    /// <summary>The background shorthand is paint-only when the value is a
+    /// plain colour (no image part) — the classic twinkling-star /
+    /// rollover-lights pattern writes style.background every tick, and a
+    /// colour-only change can never move or resize anything.</summary>
+    internal static bool IsPaintOnlyBackgroundShorthand(string value)
+    {
+        string v = value.Trim();
+        if (v.Length == 0) return true;    // background:'' clears to transparent
+        // Reject anything that looks like it carries an image or multiple
+        // parts with urls/gradients (gradients don't exist in this engine,
+        // but a url( token definitely does).
+        if (v.Contains("url(", StringComparison.OrdinalIgnoreCase) ||
+            v.Contains("gradient", StringComparison.OrdinalIgnoreCase))
+            return false;
+        // A single token (or rgb()/rgba(...) function) is a colour.
+        return !v.Contains(' ');
+    }
+
     public bool TryUpdateFixedWidthText(DomElement element, DomText textNode, string newText)
     {
         if (_reflowPending || Interpreter is not { IsExecuting: true })
@@ -4732,9 +4750,16 @@ public static class DomBindings
             // reads and the paint/script-completion flush resolve it
             if (_state != null) _state.MarkStyleDirty(_element);
             else _element.NeedsStyleRecalc = true;
+            // The background SHORTHAND is paint-only for plain colour values
+            // (star/rollover pages write style.background='color' per tick).
+            bool backgroundShorthandPaintOnly =
+                key == "background" && !removes &&
+                DocumentBindingsState.IsPaintOnlyBackgroundShorthand(v) &&
+                _state?.RequestPaintOnlyStyleUpdate(_element, "background-color") == true;
             bool paintOnlyStyleUpdate =
                 _state?.RequestPaintOnlyStyleUpdate(_element, key) == true;
-            if (!fastVisualUpdate && !paintOnlyStyleUpdate) Reflow($"style.{key}");
+            if (!fastVisualUpdate && !paintOnlyStyleUpdate && !backgroundShorthandPaintOnly)
+                Reflow($"style.{key}");
         }
 
         /// <summary>Writes an inline declaration as "<paramref name="property"/>: Npx"

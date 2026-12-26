@@ -80,6 +80,7 @@
     <Compile Include="../../retro96/Engine/Render/PaintChunk.cs" Condition="Exists('../../retro96/Engine/Render/PaintChunk.cs')" />
     <Compile Include="../../retro96/Engine/Render/CompositedLayers.cs" Condition="Exists('../../retro96/Engine/Render/CompositedLayers.cs')" />
     <!-- harness sources -->
+    <Compile Include="RigCanvas.cs" />
     <Compile Include="LayoutHarnessShim.cs" />
     <Compile Include="PageRig.cs" />
     <Compile Include="Program.cs" />
