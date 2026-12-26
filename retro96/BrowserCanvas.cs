@@ -15304,6 +15304,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         after.Inflate(8f, 8f);
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
+        _overlayBoxes.Clear();
         _rootRasterizedDisplayList?.Discard(new[] { before, after });
         Invalidate();
         return true;
