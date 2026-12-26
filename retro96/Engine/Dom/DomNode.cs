@@ -364,6 +364,10 @@ public class DomDocument : DomNode
     public string       BaseTarget   { get; set; } = "";
     public string       Charset      { get; set; } = "iso-8859-1";
     public string       QuirksMode   { get; set; } = "html32";
+
+    /// <summary>Quirks mode as current browsers define it, which differs from
+    /// <see cref="QuirksMode"/>. No DOCTYPE means quirks.</summary>
+    public bool         UsesModernQuirks { get; set; } = true;
     public bool         AuthorStylesDisabled { get; set; }
     public string       MediaType    { get; set; } = "screen";
     public IReadOnlyList<CssFontFaceRule> FontFaceRules { get; internal set; } =

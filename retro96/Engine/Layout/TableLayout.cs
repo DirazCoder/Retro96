@@ -466,12 +466,14 @@ public static class TableLayout
                 LayoutCellContent(box, cellW, styleOverride, floats);
 
                 float hAttr = GetPx(box.Element, "height", 0f);
-                // Like CSS height, the attribute sizes the content; padding adds to it.
-                if (hAttr > 0f)
-                    box.Height = Math.Max(box.Height, hAttr);
                 float cssHeight = box.Element?.Style?.Height ?? 0f;
-                if (cssHeight > 0f)
-                    box.Height = Math.Max(box.Height, cssHeight);
+                float authoredH = Math.Max(hAttr, cssHeight);
+                // Quirks mode counts padding and borders inside a cell's height.
+                if (box.Element?.OwnerDocument()?.UsesModernQuirks == true)
+                    authoredH -= box.PaddingTop + box.PaddingBottom
+                                 + cellBorderTop + cellBorderBottom;
+                if (authoredH > 0f)
+                    box.Height = Math.Max(box.Height, authoredH);
 
                 float outerCellH = box.Height + box.PaddingTop + box.PaddingBottom
                                              + cellBorderTop + cellBorderBottom;

@@ -160,6 +160,7 @@ public static class HtmlParser
                 {
                     case DoctypeToken doctype:
                         _doc.QuirksMode = DetermineQuirksMode(doctype.RawText);
+                        _doc.UsesModernQuirks = IsModernQuirksDoctype(doctype.RawText);
                         _doc.AppendChild(new DomDoctype(doctype.RawText));
                         break;
 
@@ -1668,6 +1669,25 @@ public static class HtmlParser
     // ─────────────────────────────────────────────────────────────────────
     // Quirks mode from DOCTYPE
     // ─────────────────────────────────────────────────────────────────────
+
+    // https://html.spec.whatwg.org/multipage/parsing.html#the-initial-insertion-mode
+    private static bool IsModernQuirksDoctype(string rawText)
+    {
+        if (string.IsNullOrEmpty(rawText))
+            return true;
+
+        string upper = rawText.ToUpperInvariant();
+        if (upper.Contains("DTD HTML 3") || upper.Contains("DTD HTML 2") ||
+            upper.Contains("DTD HTML//") ||
+            upper.Contains("DTD HTML 4.0 TRANSITIONAL") ||
+            upper.Contains("DTD HTML 4.0 FRAMESET"))
+            return true;
+
+        bool loose401 = upper.Contains("DTD HTML 4.01 TRANSITIONAL") ||
+                        upper.Contains("DTD HTML 4.01 FRAMESET");
+        // These two are quirks only when the system identifier is missing.
+        return loose401 && !upper.Contains(".DTD");
+    }
 
     private static string DetermineQuirksMode(string rawText)
     {
