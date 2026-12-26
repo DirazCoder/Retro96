@@ -1413,7 +1413,7 @@ public class Renderer : IDisposable
         if (_deferredOverflowTextBoxes?.Contains(box) != true)
             PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
 
-        PaintBorderedInlines(g, box);
+        PaintDecoratedInlines(g, box);
 
         bool clipsChildren = overflow != OverflowValue.Visible;
         // Boxes move between paints, so bounds only live as long as the outermost clip.
@@ -1507,9 +1507,13 @@ public class Renderer : IDisposable
         e.TagName is not ("img" or "input" or "select" or "textarea" or "button") &&
         (s.BorderTopStyle is not (BorderStyleValue.None or BorderStyleValue.Hidden) && s.BorderTopWidth > 0f);
 
-    /// <summary>Draws each bordered inline once per line, around all of its
-    /// text, including text owned by nested elements such as &lt;b&gt;.</summary>
-    private void PaintBorderedInlines(SkiaRenderContext g, LayoutBox block)
+    private static bool IsFilledInline(DomElement e) =>
+        e.Style is { Display: DisplayValue.Inline, Position: PositionValue.Static } s &&
+        s.BackgroundColor != Color.Empty && s.BackgroundColor != Color.Transparent;
+
+    /// <summary>Draws each bordered or filled inline once per line, behind all of
+    /// its text, including text owned by nested elements such as &lt;b&gt;.</summary>
+    private void PaintDecoratedInlines(SkiaRenderContext g, LayoutBox block)
     {
         Dictionary<DomElement, List<RectangleF>>? lines = null;
         foreach (var child in block.Children)
@@ -1519,7 +1523,10 @@ public class Renderer : IDisposable
             for (var e = child.Element; e != null && !ReferenceEquals(e, block.Element);
                  e = e.Parent as DomElement)
             {
-                if (!IsBorderedInline(e)) continue;
+                // A run's own background is already painted with its box.
+                if (!IsBorderedInline(e) &&
+                    (ReferenceEquals(e, child.Element) || !IsFilledInline(e)))
+                    continue;
                 lines ??= new();
                 if (!lines.TryGetValue(e, out var rects)) lines[e] = rects = new();
                 var r = child.ContentRect;
@@ -1537,6 +1544,12 @@ public class Renderer : IDisposable
             var s = e.Style!;
             if (s.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
                 continue;
+            if (!IsBorderedInline(e))
+            {
+                foreach (var line in rects)
+                    g.FillRectangle(FillPaintFor(s.BackgroundColor), line);
+                continue;
+            }
             for (int i = 0; i < rects.Count; i++)
             {
                 float left = i == 0 ? s.BorderLeftWidth : 0f;
