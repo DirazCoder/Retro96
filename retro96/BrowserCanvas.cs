@@ -1519,7 +1519,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!BrowserRuntime.JavaScriptDialogsEnabled)
             return VbsMsgBoxResult.Cancel;
 
-        MessageBoxButtons nativeButtons = buttons switch
+        // The script's value packs the button set (low bits) with an icon flag.
+        MessageBoxButtons nativeButtons = (VbsMsgBoxButtons)((int)buttons & 0x07) switch
         {
             VbsMsgBoxButtons.OkOnly => MessageBoxButtons.OK,
             VbsMsgBoxButtons.OkCancel => MessageBoxButtons.OKCancel,
@@ -1529,8 +1530,16 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             VbsMsgBoxButtons.RetryCancel => MessageBoxButtons.RetryCancel,
             _ => MessageBoxButtons.OK
         };
+        MessageBoxIcon icon = ((int)buttons & 0x70) switch
+        {
+            16 => MessageBoxIcon.Error,
+            32 => MessageBoxIcon.Question,
+            48 => MessageBoxIcon.Warning,
+            64 => MessageBoxIcon.Information,
+            _ => MessageBoxIcon.None
+        };
         var result = MessageBox.Show(FindForm(), prompt,
-            string.IsNullOrEmpty(title) ? "Retro96" : title, nativeButtons);
+            string.IsNullOrEmpty(title) ? "Retro96" : title, nativeButtons, icon);
         return result switch
         {
             DialogResult.OK => VbsMsgBoxResult.Ok,
