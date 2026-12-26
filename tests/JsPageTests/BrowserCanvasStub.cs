@@ -85,6 +85,8 @@ public class BrowserCanvas
     }
     public void PrefetchImage(string url) { Log.PrefetchedImages.Add(url); }
     public void PrintDocument() { }
+    public void NoteUserGesture() { }
+    public bool UserGestureActive => true;   // tests simulate an engaged user
     public Retro96.Engine.Dom.DomElement? ElementFromPoint(
         Retro96.Engine.Dom.DomDocument document, float x, float y) => null;
     public void WindowBlur() { }

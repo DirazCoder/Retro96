@@ -796,7 +796,12 @@ public static class DomBindings
             // Feature strings ("width=400,height=300") were cosmetic
             // differences between shells — parsed shape is accepted; every
             // feature beyond opening the window is ignored (documented).
-            if (!string.IsNullOrEmpty(url) && BrowserRuntime.ScriptedWindowsAllowed)
+            // Safety: popups need (a) the user's ScriptedWindows preference
+            // and (b) a RECENT USER CLICK — page-load scripts cannot spawn
+            // windows (era popup-blocker behaviour).
+            if (!string.IsNullOrEmpty(url) &&
+                BrowserRuntime.ScriptedWindowsAllowed &&
+                canvas.UserGestureActive)
                 canvas.OpenNewWindow(url);
 
             // Documented limitation: the opened window is a separate shell
@@ -900,7 +905,8 @@ public static class DomBindings
             w.Set("showModalDialog", Fn(scope, "showModalDialog", (self, args) =>
             {
                 string url = args.Length > 0 ? args[0].ToJsString() : "";
-                if (BrowserRuntime.ScriptedWindowsAllowed && url.Length > 0)
+                if (BrowserRuntime.ScriptedWindowsAllowed &&
+                    url.Length > 0 && canvas.UserGestureActive)
                     canvas.ShowAlert(url);
                 return JsValue.Undefined;
             }));
