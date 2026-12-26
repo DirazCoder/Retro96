@@ -929,7 +929,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         ArgumentNullException.ThrowIfNull(rootBox);
 
         // Before the VBScript teardown, so window_onunload still has a session.
-        if (!ReferenceEquals(doc, _document))
+        // A source edit reuses the interpreter, so it is not an unload.
+        if (!ReferenceEquals(js, _jsInterpreter))
             FireUnload();
 
         // Deterministic VBScript session teardown: the outgoing page's
