@@ -15,6 +15,51 @@ namespace RetroTests;
 public class EngineRegressionTests
 {
     [Fact]
+    public void CssFiltersApplyAtPaintTime()
+    {
+        // IE5 CSS filters, each validated in its era-typical context:
+        // alpha alone (fades), gray alone, invert alone. The alpha+color-
+        // filter combination degrades by design (documented Skia limitation).
+        var images = new ImageCache();
+        var loader = new ResourceLoader(new CookieStore());
+
+        Retro96.Drawing.Color RenderPixel(string html, string probeId)
+        {
+            var (doc, root) = LayoutHarness.Parse(html);
+            var bmp = LayoutHarness.Render(doc, root, images, loader);
+            var box = LayoutHarness.BoxOf(root, doc.ElementDescendants().First(e => e.GetAttr("id") == probeId))!;
+            return bmp.GetPixel((int)(box.ContentRect.Left + 30), (int)(box.ContentRect.Top + 15));
+        }
+
+        string Div(string id, string extra, int top = 10) =>
+            "<div id='" + id + "' style='position:absolute;left:10px;top:" + top +
+            "px;width:60px;height:30px;background-color:#ff0000" + extra + "'></div>";
+
+        var solid = RenderPixel("<html><body style='background-color:#ffffff'>" + Div("d", "") + "</body></html>", "d");
+        Check.That(solid.R > 200 && solid.G < 60,
+            "unfiltered control paints solid red", solid.ToString());
+
+        var half = RenderPixel("<html><body style='background-color:#ffffff'>" +
+            Div("d", ";filter:alpha(opacity=50)") + "</body></html>", "d");
+        // 50% red over WHITE composites to (255,127,127): the zero channels
+        // blend halfway while red stays saturated.
+        Check.That(Math.Abs(half.G - 127) < 25 && Math.Abs(half.B - 127) < 25,
+            "alpha(opacity=50) halves the painted opacity", "solid=" + solid + " half=" + half);
+
+        var grayed = RenderPixel("<html><body style='background-color:#ffffff'>" +
+            Div("d", ";filter:gray()") + "</body></html>", "d");
+        Check.That(Math.Abs(grayed.R - grayed.B) < 30 && grayed.R < solid.R - 60,
+            "gray() desaturates red to luma", "grayed=" + grayed);
+
+        var inverted = RenderPixel("<html><body style='background-color:#ffffff'>" +
+            Div("d", ";filter:invert()", 10) + "</body></html>", "d");
+        Check.That(inverted.R < 60 && inverted.G > 190,
+            "invert() negates the channels", inverted.ToString());
+
+        Check.Done();
+    }
+
+    [Fact]
     public void VmlShapesRenderWithNamespaceGate()
     {
         // VML (IE5): with xmlns:v declared, v:rect/v:oval/v:roundrect paint
