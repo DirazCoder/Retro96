@@ -7839,7 +7839,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             catch { continue; }
             stableIsLatest = false;
 
-            var extent = GetDocumentContentExtent(candidate, vp.Width, vp.Height);
+            (float Width, float Height) extent;
+            using (Retro96.DebugLog.Time("reflow-extent"))
+                extent = GetDocumentContentExtent(candidate, vp.Width, vp.Height);
             var expected = SolveScrollbarVisibility(
                 extent.Width * zoom, extent.Height * zoom,
                 ClientSize.Width, ClientSize.Height);
@@ -7915,8 +7917,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _showHorizontalScrollbar = finalH;
         _lastLayoutWidth = finalWidth;
         _lastLayoutHeight = finalHeight;
-        ApplyRelayout(_document, finalRoot);
-        UpdateScrollBars(scheduleReflow: false, recomputeVisibility: false);
+        using (Retro96.DebugLog.Time("reflow-apply"))
+            ApplyRelayout(_document, finalRoot);
+        using (Retro96.DebugLog.Time("reflow-scrollbars"))
+            UpdateScrollBars(scheduleReflow: false, recomputeVisibility: false);
         if (float.IsFinite(keepScrollX)) _scrollOffset.X = Math.Max(0f, keepScrollX);
         if (float.IsFinite(keepScrollY)) _scrollOffset.Y = Math.Max(0f, keepScrollY);
         ClampScrollOffsetToDocument();
