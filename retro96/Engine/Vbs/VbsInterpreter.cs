@@ -451,10 +451,17 @@ public sealed class VbsInterpreter
         if (value.Type == VbVarType.Object)
         {
             // Implicit Let on an object -> its default property, else 438.
-            if (!value.TryDefault(out var def))
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                    "Object doesn't support this property or method", stmt.Line);
-            value = def;
+            // EXCEPT when the target is a member of another object: the
+            // era's `element.onclick = GetRef("proc")` stores the object
+            // itself (no default-property unwrap) — the host object's
+            // TrySetMember decides what to do with it.
+            if (stmt.Target is not VbsMemberExpr && stmt.Target is not VbsWithMemberExpr)
+            {
+                if (!value.TryDefault(out var def))
+                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
+                        "Object doesn't support this property or method", stmt.Line);
+                value = def;
+            }
         }
         AssignTarget(stmt.Target, value, isSet: false, f);
     }

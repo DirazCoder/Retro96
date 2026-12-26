@@ -744,6 +744,27 @@ public sealed class Vbs50Tests
                     _el.SetAttr("value", value.ToStringVariant());
                     return true;
             }
+            // on* event properties: store the handler through the JS wrapper
+            // so the shared dispatch chain fires it (GetRef values resolve to
+            // their procedure's JS global — VBS procs are registered as JS
+            // functions by the harness after each block runs).
+            if (name.StartsWith("on", StringComparison.OrdinalIgnoreCase) &&
+                name.Length > 2)
+            {
+                string procName;
+                if (value.Type == VbVarType.Object &&
+                    value.AsObject() is VbsGetRefObject gr)
+                    procName = gr.ProcedureName;
+                else
+                    procName = value.ToStringVariant();
+                var fn = _page.Interpreter.GlobalScope.Get(procName);
+                if (fn.Type == Retro96.Engine.Js.JsType.Function)
+                {
+                    var wrapper = Retro96.Engine.Js.DomBindings.WrapElement(_el, _page.State);
+                    wrapper.Set(name.ToLowerInvariant(), fn);
+                    return true;
+                }
+            }
             return false;
         }
 
@@ -973,6 +994,45 @@ public sealed class Vbs50Tests
         string output2 = page.VbsOutput.ToString();
         int ticks2 = output2.Split("tick", StringSplitOptions.RemoveEmptyEntries).Length - 1;
         Assert.True(ticks2 == ticks, "clearInterval stopped the repeats: before=" + ticks + " after=" + ticks2);
+    }
+
+    [Fact]
+    public void VbsGetRefOnElementEventFires()
+    {
+        // Checklist §4 (GetRef on event properties): assigning GetRef to an
+        // element's event property from VBScript must route through the JS
+        // dispatch chain, and firing the event must run the VBS procedure.
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><head><script language=\"VBScript\">\n" +
+            "Sub btn_go_Click\n" +
+            "  WScript.Echo \"vbs-click-ran\"\n" +
+            "End Sub\n" +
+            "Sub wire_it\n" +
+            "  document.getElementById(\"btnGo\").onclick = GetRef(\"btn_go_Click\")\n" +
+            "  WScript.Echo \"wired\"\n" +
+            "End Sub\n" +
+            "</script></head><body>\n" +
+            "<input type=\"button\" id=\"btnGo\" value=\"Go\">\n" +
+            "<script language=\"VBScript\">\n" +
+            "wire_it\n" +
+            "</script></body></html>");
+        Assert.True(page.ScriptErrors.Count == 0,
+            "script errors: " + string.Join(" | ", page.ScriptErrors));
+        Assert.Contains("wired", page.VbsOutput.ToString());
+
+        // Fire the click through the same interpreter the page used.
+        var btn = page.Document.GetElementByIdFast("btnGo");
+        Assert.NotNull(btn);
+        var wrapper = Retro96.Engine.Js.DomBindings.WrapElement(btn!, page.State);
+        var onclick = wrapper.Get("onclick");
+        Assert.True(onclick.Type == Retro96.Engine.Js.JsType.Function,
+            "onclick is a function after GetRef assignment, was: " + onclick.Type);
+        page.Interpreter.CallFunction(onclick.GetFunction(),
+            Retro96.Engine.Js.JsValue.FromObject(wrapper),
+            Array.Empty<Retro96.Engine.Js.JsValue>());
+
+        Assert.Contains("vbs-click-ran", page.VbsOutput.ToString());
     }
 
     [Fact]
