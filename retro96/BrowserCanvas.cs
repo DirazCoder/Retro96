@@ -3720,6 +3720,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _keyboardFocusOutlineVisible && _keyboardFocusFrame == null
                     ? _document.FocusedElement : null,
                 zoom: Math.Max(0.25f, EffectiveZoom));
+            // Demotion and re-records change pixels outside the moved box.
+            _rootRasterizedDisplayList?.Discard(compositor.ChangedAreas
+                .Select(a => new RectangleF(a.Left, a.Top, a.Width, a.Height)).ToList());
             return compositor.BuildMergedPicture(width, height);
         }
 
@@ -15390,12 +15393,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _overlayBoxes.Clear();
-        // A promoted element blits its layer per frame — the move itself
-        // does not discard any tiles (only a demotion/re-record will).
-        var movedCompositor = GetRootCompositor();
-        if (movedCompositor == null ||
-            movedCompositor.ChangedAreas.Count == 0 && movedCompositor.LayerAreas.Count == 0)
-            _rootRasterizedDisplayList?.Discard(new[] { before, after });
+        // Even a promoted element can still be baked into tiles from before
+        // its promotion, so the old and new areas are always stale.
+        _rootRasterizedDisplayList?.Discard(new[] { before, after });
         Invalidate();
         return true;
     }

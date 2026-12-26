@@ -110,6 +110,7 @@ public sealed class CompositedPageCache : IDisposable
         public int MoveCount;
         public long LastMoveTick;
         public long Bytes;
+        public float Zoom = 1f;                // device pixels per page unit in Raster
         public long ContentKey;                // content/style fingerprint
         public float LocalWidth, LocalHeight;  // local content extent
 
@@ -151,9 +152,18 @@ public sealed class CompositedPageCache : IDisposable
         if (layer.Raster == null || !ReferenceEquals(layer.Box, box)) return false;
         var br = box.BorderRect;
         var local = layer.LocalBounds;
-        canvas.DrawBitmap(layer.Raster, br.X + local.Left, br.Y + local.Top,
-            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+        DrawLayer(canvas, layer, br.X + local.Left, br.Y + local.Top);
         return true;
+    }
+
+    // The raster is already in device pixels and the canvas is already zoomed,
+    // so the destination has to be given in page units or zoom applies twice.
+    private static void DrawLayer(SKCanvas canvas, RasterLayer layer, float x, float y)
+    {
+        var raster = layer.Raster!;
+        canvas.DrawBitmap(raster,
+            SKRect.Create(x, y, raster.Width / layer.Zoom, raster.Height / layer.Zoom),
+            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
     }
 
     public int ChunkCount => _chunks.Count;
@@ -999,6 +1009,7 @@ public sealed class CompositedPageCache : IDisposable
             var local = LocalSubtreeBounds(box);
 
             bool contentChanged = contentKey != layer.ContentKey ||
+                                  layer.Zoom != _rasterZoom ||
                                   MathF.Abs(local.Width - layer.LocalWidth) > 0.25f ||
                                   MathF.Abs(local.Height - layer.LocalHeight) > 0.25f;
             layer.ContentKey = contentKey;
@@ -1060,6 +1071,7 @@ public sealed class CompositedPageCache : IDisposable
                 hoveredElement, blinkVisible, focusedElement);
         }
         layer.Raster = raster;
+        layer.Zoom = zoom;
         layer.LocalBounds = local;
         layer.Bytes = bytes;
         _layerRasters++;
@@ -1088,8 +1100,7 @@ public sealed class CompositedPageCache : IDisposable
                 Console.WriteLine($"[layer] {chunk.DebugName} blit at {destX:F1},{destY:F1} " +
                     $"(origin {origin.X:F1},{origin.Y:F1} local {local.Left:F1},{local.Top:F1} " +
                     $"{local.Width:F0}x{local.Height:F0})");
-            canvas.DrawBitmap(layer.Raster, destX, destY,
-                new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+            DrawLayer(canvas, layer, destX, destY);
             _layerBlits++;
             var blit = new SKRect(destX, destY, destX + local.Width, destY + local.Height);
             if (!layer.LastBlitBounds.IsEmpty && layer.LastBlitBounds != blit)
@@ -1149,9 +1160,8 @@ public sealed class CompositedPageCache : IDisposable
                     {
                         var origin2 = layer.BorderRect;
                         var local2 = rasterLayer.LocalBounds;
-                        canvas.DrawBitmap(rasterLayer.Raster,
-                            origin2.X + local2.Left, origin2.Y + local2.Top,
-                            new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+                        DrawLayer(canvas, rasterLayer,
+                            origin2.X + local2.Left, origin2.Y + local2.Top);
                     }
                     else
                     {

@@ -1846,6 +1846,47 @@ public class EngineRegressionTests
     }
 
     [Fact]
+    public void PromotedLayerIsNotZoomedTwice()
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><body style='margin:0'><div id='win' style='position:absolute;" +
+            "top:0;left:0;width:100px;height:100px;background:#00ff00'></div></body></html>");
+        var window = doc.ElementDescendants().First(e => e.GetAttr("id") == "win");
+        var box = LayoutHarness.BoxOf(root, window)!;
+        using var images = new ImageCache { CookieStore = new CookieStore() };
+        using var loader = new ResourceLoader(new CookieStore());
+        var renderer = new Renderer(LayoutHarness.Fonts, images, loader);
+        CompositorFlags.Override = () => true;
+        try
+        {
+            using var compositor = new CompositedPageCache(renderer);
+            void Record() => compositor.RecordFrame(root, doc, LayoutHarness.Fonts, images,
+                800, 600, null, true, null, zoom: 1.5f);
+            Record();
+            for (int i = 0; i < 10 && compositor.LayerCount == 0; i++)
+            {
+                LayoutEngine.OffsetBoxTree(box, 1, 0);
+                compositor.NoteMove(window);
+            }
+            Record();
+            Check.That(compositor.LayerCount == 1, "moving box was promoted",
+                $"layers={compositor.LayerCount}");
+
+            using var bitmap = new SkiaSharp.SKBitmap(300, 300);
+            using var canvas = new SkiaSharp.SKCanvas(bitmap);
+            canvas.Clear(SkiaSharp.SKColors.White);
+            canvas.Scale(1.5f);
+            compositor.PaintLayers(canvas);
+            canvas.Flush();
+            var outside = bitmap.GetPixel(200, 100);
+            Check.That(outside.Red > 200, "a 100px box covers 150 device pixels, not 225",
+                $"pixel={outside}");
+        }
+        finally { CompositorFlags.Override = null; }
+        Check.Done();
+    }
+
+    [Fact]
     public void FixedPositionStaysAtViewportBottomWhenDocumentScrolls()
     {
         var (doc, root) = LayoutHarness.Parse(
