@@ -68,6 +68,9 @@ public sealed class CompositedPageCache : IDisposable
     public const int MaxLayerEdge = 4096;
     /// <summary>Moves observed before an element is promotable.</summary>
     public const int PromotionMoveThreshold = 3;
+    /// <summary>Boxes smaller than this both ways are cheaper to re-record
+    /// than to layer, and chunks keep their stacking order exact.</summary>
+    public const float MinLayerEdge = 24f;
     /// <summary>A layer that stops moving for this long is merged back
     /// into its chunk (merged by default, promoted only while moving).</summary>
     public const long DemoteAfterIdleMs = 4000;
@@ -373,6 +376,14 @@ public sealed class CompositedPageCache : IDisposable
     private bool CanPromote(LayoutBox box, out string reasonDetail)
     {
         reasonDetail = "ok";
+
+        // Cursor trails and the like: layering them buys nothing, and they soon
+        // wander under content that the promotion-time overlap check never saw.
+        if (box.BorderRect.Width < MinLayerEdge && box.BorderRect.Height < MinLayerEdge)
+        {
+            reasonDetail = "too small to be worth a layer";
+            return false;
+        }
 
         // A layer blits in document space; fixed content lives in viewport space.
         if (box.IsInFixedSubtree)
