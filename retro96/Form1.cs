@@ -139,7 +139,7 @@ public static class DebugLog
                 parent._children.Add(text);
                 parent._childMs += ms;
             }
-            else if (ms >= 20)
+            else if (ms >= 8)
                 AppendTiming(text);
         }
     }
