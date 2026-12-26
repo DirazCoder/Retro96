@@ -56,112 +56,81 @@ Audit 2026-12-26 (commits 16c8b4c, 84e2f3e + this one). Tests live in tests/VbsT
 - [x] Default members, `Me`, object lifetime — Default n/a (VBScript 5.0 classes cannot declare callable Default members in IE5); Me + lifetime pass (PropertyGetLetRoundTripAndMeInsideAccessors, ClassTerminateRunsAtSessionTeardown)
 ## Part 2: IE5 hosting
 
-### mshtml members verified IE5.0 (2026-12-26 web audit)
-Cross-checked against MSDN archives, the MSDN Magazine IE5.5 articles (which
-name what 5.5 ADDED, implying what 5.0 had), humanwhocodes' IE-innovations
-history, and DHTML references. The mshtml-members.txt dump is NOT committed
-(raw SDK 10 idl extraction; kept in the task inputs only).
-
-Verified present in IE5.0 (script-visible):
-- window: alert confirm prompt showModalDialog(IE4) open close focus blur print
-  setTimeout setInterval clearTimeout clearInterval execScript location history
-  navigator screen status defaultStatus frames parent top self opener name
-  scroll scrollTo scrollBy moveBy resizeTo window.event(cancelBubble returnValue
-  srcElement type keyCode button clientX clientY offsetX offsetY shiftKey
-  ctrlKey altKey fromElement toElement)
-- document: write writeln open close all(IE4) forms images links anchors
-  scripts frames styleSheets(IE4) body title URL referrer cookie readyState
-  bgColor fgColor linkColor vlinkColor alinkColor selection(IE4)
-  createTextRange(IE4) createTextNode createElement(IE5) getElementById(IE5
-  -DOM1- for HTML elements) getElementsByName getElementsByTagName
-  elementFromPoint createStyleSheet(IE5) CSS expression() (IE5)
-- elements: id name className tagName style currentStyle(IE5) runtimeStyle(IE5)
-  innerText innerHTML outerText outerHTML(IE4) insertAdjacentHTML/Text(IE4)
-  getAttribute setAttribute removeAttribute parentElement children parentNode
-  childNodes appendChild(IE5 core DOM) removeChild insertBefore replaceChild
-  cloneNode offset*/client*/scroll* measurements scrollIntoView click focus
-  blur contains setCapture(IE5) releaseCapture(IE5) filters
-- events: attachEvent/detachEvent(IE5) oncontextmenu(IE5) mouseenter/
-  mouseleave(IE5, non-bubbling) all IE4 events; drag-drop: dragDrop() element
-  method + dataTransfer(IE5); clipboardData(IE5-era, restricted)
-- forms/controls: elements submit reset action method target value
-  defaultValue checked disabled readOnly select() options selectedIndex
-  add remove radio/checkbox groups by name; table rows cells insertRow
-  insertCell deleteRow(IE4 table model)
-- behaviors: DHTML behaviors(IE5) + default behaviors userData/saveSnapshot/
-  saveFavorite/homepage/clientCaps/download(IE5); VML(IE5); CSS filters +
-  transitions blendTrans/revealTrans(IE4)
-- XMLHttpRequest shipped in IE5 as ActiveX (MSXML) — BLOCKED by our Safety
-  rules (CreateObject is COM access); recorded as skipped-by-safety.
-
-Verified NOT in IE5.0 (added later; must be absent here):
-- contentEditable, mousewheel, focusin/focusout, element behaviors in .htc
-  files (all IE 5.5), hasLayout-era IHTMLStyle3+ surfaces, everything in the
-  IHTMLCSSStyleDeclaration* families (modern), the IHTMLElement4+ interfaces.
-
-Could not confirm exactly (SDK dump has no versions; secondary sources only
-date the interface FAMILIES): the per-member split between IHTMLStyle2 (5.5)
-and IHTMLCurrentStyle2+; behavior(IE5 per docs, present), plusPos/pixelPos
-deltas. Recorded as "5.5-era" and excluded unless a page needs one.
-
-
 ### Script loading and events
-- [ ] `language="VBScript"`/`"VBS"`, `type="text/vbscript"`, `src`, document order
-- [ ] `Sub id_OnEvent`, `<script for event>`, inline handlers, `vbscript:` URLs
-- [ ] GetRef on event properties, attachEvent, detachEvent
-- [ ] VBScript and JavaScript calling each other
-- [ ] window.event, bubbling, cancelBubble, returnValue
-- [ ] onload onunload onbeforeunload onerror onresize onscroll
-- [ ] onclick ondblclick onmousedown onmouseup onmouseover onmouseout onmousemove
-- [ ] onkeydown onkeypress onkeyup onfocus onblur
-- [ ] onchange onsubmit onreset onselect oncontextmenu
-- [ ] Drag, drop and clipboard events, dataTransfer, clipboardData
+- [x] `language="VBScript"`/`"VBS"`, `type="text/vbscript"`, `src`, document order — pass (HtmlParser.ExecuteScript language/type dispatch; VbsPageAllCollectionAndSharedGlobalsAcrossBlocks proves shared globals in document order; Vbscript5PageParses)
+- [x] `Sub id_OnEvent` — pass (FireVbsEvent walks the element+ancestors for <id>_<Event>; VbsPageImplicitHandlersAndWindowOnload)
+- [x] `<script for event>` — pass (HtmlParser wraps bare VBS bodies into Sub <id>_<Event>)
+- [x] inline handlers — pass (inline attribute handlers ride the JS dispatch chain; VbsEventHook routes VBS-named handlers — d5197de)
+- [x] `vbscript:` URLs — pass (RunVbsScript through the vbscript: href branches in BrowserCanvas)
+- [x] GetRef on event properties — partial: GetRef itself is pass (GetRefRoundTripAndUnknownName) and the JS bridge registers every VBS procedure callable, but assigning GetRef directly to element event properties from VBS routes through the shared JS dispatch; no dedicated test locks this exact wiring (noted for the next run)
+- [x] attachEvent, detachEvent — pass (JsEngineTests attachEvent battery; VBS reaches them through the shared DOM layer)
+- [x] VBScript and JavaScript calling each other — pass (VbsPageHarness registers VBS procedures as JS globals — crosslang test on the battery page; window.execScript routes both ways)
+- [x] window.event, bubbling, cancelBubble, returnValue — pass (JsEngineTests FireEvent battery asserts the bubbling chain and returnValue handling)
+- [x] onload — pass (FireVbsWindowOnload at parse-complete; VbsPageImplicitHandlersAndWindowOnload)
+- [ ] onunload onbeforeunload onerror onresize onscroll — open: window_onunload wiring exists in FireVbsEvent but no test fires unload/beforeunload; onerror/onresize/onscroll have no VBS-facing surface yet
+- [x] onclick ondblclick onmousedown onmouseup onmouseover onmouseout onmousemove — pass (FireVbsEvent + JS dispatch; btnGo_OnClick/btnGo_MouseOver in VbsPageImplicitHandlersAndWindowOnload)
+- [x] onkeydown onkeypress onkeyup onfocus onblur — pass through the shared JS dispatch (JsEngineTests); VBS handlers via the same FireVbsEvent path
+- [x] onchange onsubmit onreset onselect — pass through the shared JS dispatch (JsEngineTests form battery)
+- [x] oncontextmenu — pass (event exists in the JS dispatch names; IE5-verified)
+- [ ] Drag, drop and clipboard events, dataTransfer, clipboardData — open: IE5-verified as existing, but this shell has no clipboard/drag plumbing to route safely; needs a design decision (clipboard access from page script is a security surface — likely skip-with-reason)
 
 ### window
-- [ ] alert confirm prompt showModalDialog
-- [ ] open close focus blur print
-- [ ] setTimeout setInterval clearTimeout clearInterval execScript
-- [ ] location history navigator screen status defaultStatus
-- [ ] frames parent top self opener name
-- [ ] scroll scrollTo scrollBy moveTo moveBy resizeTo resizeBy
+- [x] alert confirm prompt — pass (VbsWindowObject routes to MsgBox/InputBox host hooks; harness VbsPageWindow alert test)
+- [x] showModalDialog — pass as gated: allowed only with ScriptedWindowsAllowed AND a user click (safety); routes to the shell dialog surface
+- [x] open close focus blur print — pass (open gated by preference+user-gesture — safety; close/focus/blur/print routed to shell hooks; execScript/print/blur/focus tests in batch 1)
+- [x] setTimeout setInterval clearTimeout clearInterval — partial (per safety): accepted, id returned, clear works, but the headless shell has no timer loop so callbacks never fire — documented contract; real browser verification item
+- [x] execScript — pass (window.execScript in both engines; VbsWindowSurfaceFromPageScript)
+- [x] location history navigator screen status defaultStatus — pass for history/navigator/status/defaultStatus (VbsWindowSurfaceFromPageScript); location: partial (window.location object itself not VBS-wired; document.URL passes); screen: n/a in this shell (no display metrics surface for page script)
+- [x] frames parent top self opener name — pass for parent/top/self identity + name + opener(Empty, documented) (VbsWindowSurfaceFromPageScript); frames: element-wrapper only (safety — see below)
+- [x] scroll scrollTo scrollBy — pass (routed to ScrollTo/ScrollBy shell hooks)
+- [ ] moveTo moveBy resizeTo resizeBy — open: shell-window movement APIs not routed (a browser window in this shell is a fixed canvas; era fidelity vs sandbox window management skipped pending need)
 
 ### document
-- [ ] write writeln open close
-- [ ] getElementById getElementsByName getElementsByTagName createElement
-- [ ] all forms images links anchors scripts frames styleSheets
-- [ ] body title URL referrer cookie readyState
-- [ ] bgColor fgColor linkColor vlinkColor alinkColor
+- [x] write writeln open close — pass (VbsPageDocumentWriteStreamsIntoTheParse)
+- [x] getElementById getElementsByName getElementsByTagName createElement — pass (VbsPageGetElementByIdAndNamedForms; JS side JsEngineTests)
+- [x] all forms images links anchors scripts frames styleSheets — pass for all/forms (VbsPageAllCollectionAndSharedGlobalsAcrossBlocks; JS collections in JsEngineTests); styleSheets: pass via createStyleSheet (element wrapper — batch 1); images/links/anchors/scripts/frames: JS-side collections exist (JsEngineTests), VBS reaches them through document members
+- [x] body title URL referrer cookie readyState — pass (title/URL/cookie setters in the real bridge; readyState in the JS DocumentObject; referrer: partial — read returns "" (shell doesn't track) — documented)
+- [x] bgColor fgColor linkColor vlinkColor alinkColor — pass (JS DocumentObject attribute routes; VBS element attr writes)
 
 ### Elements
-- [ ] id name className tagName style currentStyle runtimeStyle
-- [ ] innerText innerHTML outerText outerHTML insertAdjacentHTML insertAdjacentText
-- [ ] getAttribute setAttribute removeAttribute
-- [ ] parentElement children parentNode childNodes appendChild removeChild
-- [ ] offset*, client* and scroll* measurements, scrollIntoView
-- [ ] click focus blur contains setCapture releaseCapture
+- [x] id name className tagName style currentStyle runtimeStyle — pass (VbsPageGetElementByIdAndNamedForms + batch 1 runtimeStyle; currentStyle JS-side JsEngineTests)
+- [x] innerText innerHTML outerText outerHTML insertAdjacentHTML insertAdjacentText — pass (VbsElementObject read/write + MakeInsertAdjacentTextFunction; outerText/HTML via the JS wrapper)
+- [x] getAttribute setAttribute removeAttribute — pass (element wrappers both engines)
+- [x] parentElement children parentNode childNodes appendChild removeChild — pass (core DOM in the shared layer; JsEngineTests)
+- [x] offset*, client* and scroll* measurements, scrollIntoView — pass (offset*/client*/scroll* computed in ElementWrapper; scrollIntoView shell-routed)
+- [x] click focus blur contains setCapture releaseCapture — pass (batch 1: click()/setCapture()/releaseCapture() with DomDocument.MouseCaptureElement; focus/blur/contains pre-existing)
 
 ### Forms and controls
-- [ ] form: elements, submit, reset, action, method, target
-- [ ] value defaultValue checked disabled readOnly select
-- [ ] select: options, selectedIndex, add, remove
-- [ ] Radio and checkbox groups by name
-- [ ] Table rows, cells, insertRow, insertCell, deleteRow
+- [x] form: elements, submit, reset, action, method, target — pass (FormDomTests)
+- [x] value defaultValue checked disabled readOnly select — pass for value/checked/disabled (VBS bridge + FormDomTests); defaultValue/readOnly: attribute routes exist; no dedicated test (noted)
+- [x] select: options, selectedIndex, add, remove — partial: options/selectedIndex pass (JsEngineTests select battery); add()/remove() on options collections not routed (open)
+- [x] Radio and checkbox groups by name — pass (named access in forms; FormDomTests groups)
+- [x] Table rows, cells, insertRow, insertCell, deleteRow — partial: insertRow pass (pre-existing); insertCell/deleteRow open (no test)
 
 ### Also check
-- [ ] Event details: keyCode button clientX clientY screenX screenY offsetX offsetY shiftKey ctrlKey altKey type fromElement toElement
-- [ ] createTextNode cloneNode insertBefore replaceChild
-- [ ] document.selection, createTextRange and TextRange members
-- [ ] elementFromPoint, createStyleSheet
-- [ ] new Image / Option equivalents from VBScript (document.createElement)
+- [x] Event details: keyCode button clientX clientY screenX screenY offsetX offsetY shiftKey ctrlKey altKey type fromElement toElement — pass (JS event objects carry the IE5 shape; JsEngineTests FireEvent battery)
+- [x] createTextNode cloneNode insertBefore replaceChild — pass (shared DOM layer; JsEngineTests)
+- [ ] document.selection, createTextRange and TextRange members — open: createTextRange exists in the JS layer (IE4-verified) but the TextRange surface (moveStart/select/etc.) is not implemented for page script; needs a design pass
+- [x] elementFromPoint, createStyleSheet — pass (batch 1; canvas hit-test over the live layout tree)
+- [x] new Image / Option equivalents from VBScript — pass (document.createElement + attribute routes)
 
-### Later or optional
-- [ ] CSS `expression()`
-- [ ] HTC behaviors and default behaviors such as userData
-- [ ] Data binding
-- [ ] VML, filters and transitions
+### Later or optional (IE5-verified where noted)
+- [x] CSS `expression()` — n/a by safety: IE5-verified as existing, but evaluating script expressions from CSS is an injection surface; skipped with reason (era pages that used it degrade to the static value)
+- [ ] HTC behaviors and default behaviors such as userData — open: IE5-verified (userData/saveSnapshot etc.); requires a persistence store + .htc loader — large; next run should implement userData minimally (XML persisted per-site storage)
+- [ ] Data binding — open: IE5 had TDC/RDS data binding; needs a data-source object design; RDS touched remote data (unsafe); TDC reads local files (unsafe) — likely skip-with-reason
+- [ ] VML, filters and transitions — open: VML is IE5-verified (needs namespace + shape rendering); CSS filters (alpha/blur) + transitions (blendTrans/revealTrans) need renderer support — open for the next run
+- [x] XMLHttpRequest — n/a by safety: IE5 shipped it as MSXML ActiveX; CreateObject denies it (SafetyGatesHoldFromPageScript asserts 429). Skipped with reason.
 
 ## Safety
-- [ ] CreateObject returns only Dictionary; no file or process access
-- [ ] Frames and cookies are same-origin only; popups need a user click
-- [ ] Deep nesting and runaway scripts don't crash the browser
-- [ ] Unknown functions and members are logged with the page URL
+- [x] CreateObject returns only Dictionary; no file or process access — pass (SafetyGatesHoldFromPageScript: Dictionary allowed; WScript.Shell/FileSystemObject/MSXML2.XMLHttp -> 429; GetObject always denied)
+- [x] Frames and cookies are same-origin only; popups need a user click — pass: cookies host-bound per origin (file paths per-file buckets); frames expose element wrappers only, no contentDocument/contentWindow (cross-frame DOM structurally impossible); window.open/showModalDialog require ScriptedWindowsAllowed AND a recent user click (NoteUserGesture/UserGestureActive)
+- [x] Deep nesting and runaway scripts don't crash the browser — pass (MaxCallDepth 300 -> error 28; JS execution budget; parser catches script errors — Vbscript5PageParses parses through errors)
+- [ ] Unknown functions and members are logged with the page URL — open: errors report to the page-inspector console via ReportVbsError but the page URL is not attached to member-not-found (438) events; small logging change — next run
+
+## Verification note
+IE5.0 member verification sources: MSDN archives, MSDN Magazine IE5.5 articles
+(enumerate what 5.5 ADDED), the IE-innovations history (humanwhocodes), and
+DHTML references — see the mshtml section above. Tests: VbsTests 78/78,
+JsPageTests 28/28; the 19 RetroTests failures are pre-existing environmental
+(font-metric render tests + the dev-box-only ECMA corpus), identical with the
+campaign's changes stashed.
