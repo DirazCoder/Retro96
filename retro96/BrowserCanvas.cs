@@ -4137,8 +4137,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             foreach (var layer in layers)
             {
                 if (Contains(layer, box) || Contains(box, layer)) continue;
-                // An outer layer paints its nested layers itself.
-                if (layers.Any(outer => outer != layer && Contains(outer, layer))) continue;
                 int layerLevel = StackLevel(layer);
                 if (layerLevel < level || (layerLevel == level && boxInLayer)) continue;
 
@@ -4146,6 +4144,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (rect.Right <= area.Left || rect.Left >= area.Right ||
                     rect.Bottom <= area.Top || rect.Top >= area.Bottom)
                     continue;
+
+                // An outer layer paints its nested layers itself. This scans every
+                // layer, so it runs only for the few that overlap.
+                if (layers.Any(outer => outer != layer && Contains(outer, layer))) continue;
 
                 int state = canvas.Save();
                 try
