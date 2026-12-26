@@ -131,6 +131,35 @@ internal static class IncrementalLayout
         return root;
     }
 
+    /// <summary>True when the next pass at this size is sure to run
+    /// incrementally and restyle every changed element itself, so the caller
+    /// can skip resolving the whole document first.</summary>
+    internal static bool WillRestyleDirty(
+        DomDocument document, float viewportWidth, float viewportHeight)
+    {
+        if (!LayoutInvalidation.Enabled ||
+            !LayoutInvalidation.IsDocumentDirty(document) ||
+            LayoutInvalidation.IsViewportChanged(document, viewportWidth, viewportHeight) ||
+            LayoutInvalidation.IsStyleRulesChanged(document) ||
+            // expression() values are re-evaluated by every document resolve.
+            ComputedStyle.ExpressionsEvaluated != 0 ||
+            !StyleResolver.CanResolveSubtrees(document, viewportWidth))
+            return false;
+
+        var bodyBox = document.ElementDescendants()
+            .FirstOrDefault(e => e.TagName == "body")?.LayoutBox;
+        if (bodyBox == null)
+            return false;
+        var root = RootOf(bodyBox);
+        if (root == null || root.Element != null || HasFloats(root))
+            return false;
+
+        return !document.ElementDescendants().Any(e => e.TagName == "frameset" ||
+            e.Style is { } style &&
+                (style.GeneratedBefore != null || style.GeneratedAfter != null ||
+                 style.CounterReset != null || style.CounterIncrement != null));
+    }
+
     // ── verification (RETRO96_LAYOUT_VERIFY=1) ─────────────────────────
     //
     // Rebuilds the document fully (dirty state is clear, so the next

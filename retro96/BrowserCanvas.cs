@@ -1117,7 +1117,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_batchingReflow) { _reflowQueued = true; return; }
         foreach (var element in _document.ElementDescendants())
             element.IsCompositedLayer = false;
-        ReflowDocumentToStableViewport();
+        ReflowDocumentToStableViewport(restyleDirtyOnly: true);
     }
 
     public bool TryApplyCompositedLayerUpdates(
@@ -7771,7 +7771,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// the other scrollbar is needed; probing the four states avoids the old
     /// one-frame V/H oscillation during repeated zoom operations.
     /// </summary>
-    private bool ReflowDocumentToStableViewport(bool preserveGestureViewport = false)
+    private bool ReflowDocumentToStableViewport(bool preserveGestureViewport = false, bool restyleDirtyOnly = false)
     {
         if (_document == null || _fontCache == null || _imageCache == null || _resourceLoader == null)
             return false;
@@ -7825,8 +7825,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             try
             {
-                using (Retro96.DebugLog.Time("reflow-style"))
-                    Engine.Css.StyleResolver.Resolve(_document, vp.Width);
+                if (!restyleDirtyOnly || !Engine.Layout.IncrementalLayout.WillRestyleDirty(
+                        _document, vp.Width, vp.Height))
+                {
+                    using (Retro96.DebugLog.Time("reflow-style"))
+                        Engine.Css.StyleResolver.Resolve(_document, vp.Width);
+                }
             }
             catch { /* keep the document's current computed styles */ }
 

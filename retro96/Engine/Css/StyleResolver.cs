@@ -315,11 +315,7 @@ public static class StyleResolver
     internal static bool TryResolveHoverChange(
         DomDocument doc, DomElement? previous, DomElement? current, float viewportWidth)
     {
-        if (!AuthorRuleCache.TryGetValue(doc, out var cached) ||
-            !IsAuthorRuleCacheCurrent(doc, cached) ||
-            !cached.ViewportWidth.Equals(viewportWidth) ||
-            cached.Index.HasSiblingSelectors ||
-            doc.TextSizeScale != 1f)
+        if (!CanResolveSubtrees(doc, viewportWidth))
             return false;
 
         var before = previous == null ? new List<DomElement>() : HoveredElementAndAncestors(previous).ToList();
@@ -345,6 +341,15 @@ public static class StyleResolver
         }
         return true;
     }
+
+    /// <summary>True when restyling a subtree on its own gives the same result
+    /// as resolving the whole document.</summary>
+    internal static bool CanResolveSubtrees(DomDocument doc, float viewportWidth) =>
+        AuthorRuleCache.TryGetValue(doc, out var cached) &&
+        IsAuthorRuleCacheCurrent(doc, cached) &&
+        cached.ViewportWidth.Equals(viewportWidth) &&
+        !cached.Index.HasSiblingSelectors &&
+        doc.TextSizeScale == 1f;
 
     private static void ResolveDocument(
         DomDocument doc, AuthorRuleIndex ruleIndex, float viewportWidth)
