@@ -3118,7 +3118,7 @@ public static class DomBindings
         /// Properties, so consecutive reads observe the same object and
         /// its writes reflow the page.
         /// </summary>
-        private static IEnumerable<DomElement> OptionsOf(DomElement select)
+        internal static IEnumerable<DomElement> OptionsOf(DomElement select)
         {
             foreach (var e in select.ElementDescendants())
                 if (e.TagName == "option")
@@ -3164,6 +3164,13 @@ public static class DomBindings
 
         internal static string OptionValue(DomElement opt) =>
             opt.GetAttr("value") ?? (opt.InnerText ?? "").Trim();
+
+        internal static void SelectByIndex(DomElement select, int index)
+        {
+            int i = 0;
+            foreach (var o in OptionsOf(select))
+                o.SetAttr("selected", i++ == index ? "" : null);
+        }
 
         internal static void SelectByValue(DomElement select, string value)
         {
@@ -4443,16 +4450,7 @@ public static class DomBindings
                 }
                 if (name == "selectedIndex")
                 {
-                    int idx = (int)value.ToNumber();
-                    int i = 0;
-                    bool done = false;
-                    foreach (var o in OptionsOf(_element))
-                    {
-                        bool sel = !done && i == idx;
-                        if (sel) done = true;
-                        o.SetAttr("selected", sel ? "" : null);
-                        i++;
-                    }
+                    SelectByIndex(_element, (int)value.ToNumber());
                     _canvas?.RequestRerender();
                     return;
                 }

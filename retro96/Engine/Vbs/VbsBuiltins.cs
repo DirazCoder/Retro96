@@ -1036,7 +1036,11 @@ public static class VbsBuiltins
             int decimals = (int)L(a, 1, -1);
             if (decimals < -1 || decimals > 99) throw Err5();
             if (decimals < 0) decimals = 2;
-            return VbsVariant.Of(x.ToString("P" + decimals, CultureInfo.CurrentCulture));
+            // VBScript writes "25%"; the invariant culture would add a space.
+            var format = (System.Globalization.NumberFormatInfo)_locale.NumberFormat.Clone();
+            if (_locale.Equals(CultureInfo.InvariantCulture))
+                format.PercentPositivePattern = format.PercentNegativePattern = 1;
+            return VbsVariant.Of(x.ToString("P" + decimals, format));
         };
     }
 

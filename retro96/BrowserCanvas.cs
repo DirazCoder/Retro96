@@ -2411,6 +2411,16 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 case "value":
                     value = VbsVariant.Of(CurrentValue());
                     return true;
+                case "selectedindex" when _element.TagName == "select":
+                {
+                    var selected = Engine.Js.DomBindings.ElementWrapper.SelectedOption(_element);
+                    value = VbsVariant.FromLong(
+                        selected == null ? -1 : Options().IndexOf(selected));
+                    return true;
+                }
+                case "options" when _element.TagName == "select":
+                    value = VbsVariant.Of(new VbsElementList(Options(), _canvas, _page));
+                    return true;
                 case "checked":
                     value = VbsVariant.Of(_element.HasAttr("checked"));
                     return true;
@@ -2457,6 +2467,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             value = default;
             return false;
         }
+
+        private List<DomElement> Options() =>
+            Engine.Js.DomBindings.ElementWrapper.OptionsOf(_element).ToList();
 
         // <select> and <option> keep their value outside the "value"
         // attribute, so share the JS bridge's rules for them.
@@ -2511,6 +2524,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     _canvas.RequestRerender();
                     return true;
                 }
+                case "selectedindex" when _element.TagName == "select":
+                    Engine.Js.DomBindings.ElementWrapper.SelectByIndex(
+                        _element, (int)value.ToDoubleMath());
+                    _canvas.RequestRerender();
+                    return true;
                 case "checked":
                 {
                     bool on = value.IsConditionTrue();
@@ -2563,6 +2581,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             switch (name.ToLowerInvariant())
             {
+                case "options" when _element.TagName == "select":
+                    return new VbsElementList(Options(), _canvas, _page)
+                        .TryInvokeDefault(args, out result);
                 case "getattribute":
                     result = VbsVariant.Of(_element.GetAttrOrDefault(
                         args.Length > 0 ? args[0].ToStringVariant() : "", ""));
