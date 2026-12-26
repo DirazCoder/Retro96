@@ -79,7 +79,13 @@ internal static class IncrementalLayout
             return null;
         }
         if (!LayoutInvalidation.IsDocumentDirty(document))
-            return null; // clean: nothing to do (caller keeps previous tree)
+        {
+            // Phase 7 fast path: nothing changed since the last completed
+            // pass, so the previous tree IS the current layout.  Skip
+            // style+layout entirely (DOM reads after a no-op script tick
+            // hit this every second on a live counter page).
+            return previousRoot;
+        }
 
         // Floats cross block boundaries: band math cannot be replayed
         // partially.  Conservative gate — no floats anywhere in the tree,

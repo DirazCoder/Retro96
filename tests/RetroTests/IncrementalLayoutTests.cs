@@ -155,6 +155,25 @@ public class IncrementalLayoutTests
     }
 
     [Fact]
+    public void CleanDocumentReturnsPreviousTreeWithoutRelayout()
+    {
+        var (doc, root) = Parse(Page.Replace("BIGROWS", BigTable(20)));
+        if (!IncrementalEnabled)
+        {
+            _out.WriteLine("incremental disabled — clean fast path is opt-in; skipping");
+            return;
+        }
+        LayoutInvalidation.ResetCounters();
+        int reusedBefore = LayoutInvalidation.ReusedBoxes;
+        int laidBefore = LayoutInvalidation.LaidOutBoxes;
+        var again = LayoutEngine.BuildLayoutTree(doc, 800, 600);
+        Assert.Same(root, again);   // same tree object, not a rebuild
+        Assert.Equal(reusedBefore, LayoutInvalidation.ReusedBoxes);
+        Assert.Equal(laidBefore, LayoutInvalidation.LaidOutBoxes);
+        _out.WriteLine("clean fast path: no boxes laid, previous root returned");
+    }
+
+    [Fact]
     public void CounterUpdateReusesCleanSubtreeBoxes()
     {
         var (doc, root) = Parse(Page.Replace("BIGROWS", BigTable(250)));
