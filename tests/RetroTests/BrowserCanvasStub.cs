@@ -264,6 +264,7 @@ public class BrowserCanvas
         Retro96.Engine.Js.JsInterpreter? jsInterpreter) { }
     public void ClearPageSelection() { }
     public string? GetDomSelectionText() => null;
+        public void SelectTextRange(Engine.Dom.DomElement root, int start, int end) { }
 
     // ── headless shell-service overrides (era defaults) ──
     public virtual void ShowAlert(string message) { Log.Alerts.Add(message); }

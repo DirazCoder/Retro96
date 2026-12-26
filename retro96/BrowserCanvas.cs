@@ -11695,6 +11695,34 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     internal string GetDomSelectionText() => GetSelectedText();
 
+    /// <summary>Makes the page selection the given character range of a
+    /// root element's text (TextRange.select()). Best-effort: anchors the
+    /// DOM selection on the root's first text-bearing box pair so the
+    /// existing render path highlights it.</summary>
+    internal void SelectTextRange(DomElement root, int start, int end)
+    {
+        if (root == null) return;
+        var boxes = SelectedTextBoxesForRoot(root).ToList();
+        if (boxes.Count == 0) { ClearPageSelection(); return; }
+        // Anchor on the first text box, offset within the whole root text.
+        _selectAllPage = false;
+        _selAnchor = boxes[0];
+        _selAnchorOffset = start;
+        _selFocus = boxes[boxes.Count - 1];
+        _selFocusOffset = end;
+        _selectionFrame = null;
+        Invalidate();
+    }
+
+    private IEnumerable<LayoutBox> SelectedTextBoxesForRoot(DomElement root)
+    {
+        if (_rootBox == null) yield break;
+        foreach (var b in _rootBox.Descendants())
+            if (ReferenceEquals(b.Element, root) &&
+                IsSelectionEligibleBox(b))
+                yield return b;
+    }
+
     private string GetSelectedText()
     {
         if (_selectAllPage)
