@@ -1685,14 +1685,18 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (normalized.Length == 0) return false;
         normalized = char.ToUpperInvariant(normalized[0]) + normalized[1..].ToLowerInvariant();
 
-        // <id>_OnClick for the element and its bubbling ancestors (IE5).
+        // <id>_OnClick or <name>_OnClick for the element and its bubbling
+        // ancestors (IE5 binds both).
         for (DomNode? n = element; n is DomElement; n = n.Parent)
         {
-            string? id = ((DomElement)n).GetAttr("id");
-            if (!string.IsNullOrEmpty(id) &&
-                (page.FireVbsHandler(session, id + "_On" + normalized) ||
-                 page.FireVbsHandler(session, id + "_" + normalized)))
-                return true;
+            var current = (DomElement)n;
+            foreach (var key in new[] { current.GetAttr("id"), current.GetAttr("name") })
+            {
+                if (!string.IsNullOrEmpty(key) &&
+                    (page.FireVbsHandler(session, key + "_On" + normalized) ||
+                     page.FireVbsHandler(session, key + "_" + normalized)))
+                    return true;
+            }
         }
 
         // window_onload / window_onunload fire on body load events.
