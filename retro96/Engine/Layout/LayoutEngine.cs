@@ -54,11 +54,24 @@ public static class LayoutEngine
         if (document == null)
             return MakeRootBox(null, viewportWidth, viewportHeight);
 
+        // Incremental path: when the previous tree is available and only
+        // marked-dirty subtrees changed, patch it instead of rebuilding.
+        // Rebuilds run with ReuseActive off, so full passes behave exactly
+        // as before.
+        var incrementalRoot = IncrementalLayout.Run(
+            document, viewportWidth, viewportHeight);
+        if (incrementalRoot != null)
+            return incrementalRoot;
+
         foreach (var e in document.ElementDescendants())
         {
             e.Box = null;
             e.LayoutBox = null;
         }
+        // A full rebuild is also the bookkeeping point: the fresh tree is
+        // the current layout result, so nothing is dirty and the reuse
+        // caches describe boxes that no longer exist in the tree.
+        LayoutInvalidation.NoteFullLayout(document);
 
         var frameset = FindTopLevelFrameset(document);
         if (frameset != null)
@@ -176,6 +189,130 @@ public static class LayoutEngine
     {
         element.LayoutBox = box;
         element.Box = box;
+    }
+
+    // ── incremental layout entry (called from BuildLayoutTree) ────────
+
+    /// <summary>One incremental pass: re-lay the body box's dirty children
+    /// against its (unchanged) width, adopting clean children's existing
+    /// boxes and shifting later siblings.  Returns the same root, or null
+    /// when the shape of the change needs the full builder.</summary>
+    internal static LayoutBox? TryRunIncremental(
+        DomDocument document, float viewportWidth, float viewportHeight)
+    {
+        return IncrementalLayout.Run(document, viewportWidth, viewportHeight);
+    }
+
+    /// <summary>Public wrapper the incremental driver calls after patching
+    /// the tree: recompute the root extent from the live (half-reused)
+    /// tree.</summary>
+    internal static void ExpandRootPublic(
+        LayoutBox root, float viewportWidth, float viewportHeight) =>
+        ExpandRoot(root, viewportWidth, viewportHeight);
+
+    /// <summary>Relay the body's children incrementally: clean children
+    /// whose inputs match are adopted in place (translated when they move);
+    /// dirty ones are re-generated and re-laid-out; siblings after a height
+    /// change are shifted, never re-laid.</summary>
+    internal static void RelayoutBodyIncrementally(
+        DomDocument document, LayoutBox bodyBox,
+        float viewportWidth, float viewportHeight)
+    {
+        LayoutInvalidation.ReuseActive = true;
+        try
+        {
+            var previousChildren = bodyBox.Children.ToList();
+
+            // Regenerate the body's raw children like a normal build, but
+            // re-adopting clean element boxes where their inputs match.
+            bodyBox.Children.Clear();
+            float contentX = bodyBox.X + bodyBox.BorderLeft + bodyBox.PaddingLeft;
+            float contentY = bodyBox.Y + bodyBox.BorderTop + bodyBox.PaddingTop;
+            float currentY = contentY;
+
+            var generated = GenerateBoxesAdopting(
+                BodyOwnerElement(document), bodyBox, bodyBox.Width);
+            NormaliseAndAttach(generated, bodyBox);
+
+            // Re-lay the body's block children (the normal pass, but the
+            // dirty flags now drive per-child adoption inside).
+            LayoutBlockChildren(bodyBox, bodyBox.Width, viewportHeight, null);
+
+            // Shifted-sibling pass: any previously-clean child that kept its
+            // box but moved gets translated; dirt-driven deltas are recorded
+            // as paint rects.
+            LayoutEngine.RecordAdoptionDeltas(previousChildren, bodyBox);
+        }
+        finally
+        {
+            LayoutInvalidation.ReuseActive = false;
+        }
+    }
+
+    private static DomElement BodyOwnerElement(DomDocument document) =>
+        document.ElementDescendants().First(e => e.TagName == "body");
+
+    /// <summary>GenerateBoxes variant that adopts a clean element's previous
+    /// box instead of creating a new one (when its layout inputs match).
+    /// Text nodes always regenerate — they are cheap and their boxes get
+    /// mutated by inline layout.</summary>
+    private static List<LayoutBox> GenerateBoxesAdopting(
+        DomElement element, LayoutBox parentBox, float containingWidth)
+    {
+        var result = new List<LayoutBox>();
+        foreach (var node in element.Children)
+        {
+            switch (node)
+            {
+                case DomElement elem:
+                {
+                    if (IsNonVisualTag(elem.TagName) || elem.Style?.Display == DisplayValue.None)
+                        break;
+                    // The reuse test in one place: clean subtree + same
+                    // containing width ⇒ previous box is a valid result.
+                    var inputs = new ChildLayoutInputs(containingWidth, 0f);
+                    if (LayoutInvalidation.TryGetReuseInputs(elem, inputs, out var reused) &&
+                        reused != null)
+                    {
+                        reused.Parent = parentBox;
+                        reused.IsReusedSubtree = true;
+                        LayoutInvalidation.ReusedBoxes++;
+                        PublishBox(elem, reused);
+                        result.Add(reused);
+                        break;
+                    }
+                    // Fall through to the normal generator for this subtree.
+                    var fresh = GenerateBoxes(elem, parentBox, containingWidth);
+                    result.AddRange(fresh);
+                    break;
+                }
+                default:
+                {
+                    var fresh = GenerateBoxes(element, parentBox, containingWidth);
+                    result.AddRange(fresh);
+                    break;
+                }
+            }
+        }
+        return result;
+    }
+
+    internal static void RecordAdoptionDeltas(
+        List<LayoutBox> previousChildren, LayoutBox bodyBox)
+    {
+        var previousByElement = new Dictionary<DomElement, LayoutBox>();
+        foreach (var child in previousChildren)
+            if (child.Element != null && !previousByElement.ContainsKey(child.Element))
+                previousByElement[child.Element] = child;
+
+        foreach (var child in bodyBox.Children)
+        {
+            if (child.Element == null ||
+                !previousByElement.TryGetValue(child.Element, out var old))
+                continue;
+            if (Math.Abs(old.X - child.X) > 0.01f || Math.Abs(old.Y - child.Y) > 0.01f)
+                LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
+        }
     }
 
     private static float ResolveStyleLength(float? absolute, float? percent, float fallback,

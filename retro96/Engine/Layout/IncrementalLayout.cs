@@ -49,68 +49,77 @@ internal static class IncrementalLayout
     /// full builder.</summary>
     public static LayoutBox? Run(
         DomDocument document,
-        LayoutBox previousRoot,
         float viewportWidth,
         float viewportHeight)
     {
-        if (!LayoutInvalidation.Enabled || previousRoot == null)
+        if (!LayoutInvalidation.Enabled)
+            return null;
+
+        var body = document.ElementDescendants().FirstOrDefault(e => e.TagName == "body");
+        var bodyBox = body?.LayoutBox;
+        if (body == null || bodyBox == null)
+            return null;
+
+        // The previous root must still be alive and boxless elements must
+        // not exist (a fresh full pass clears LayoutBox; reuse requires the
+        // previous tree's boxes to still be referenced).
+        var previousRoot = RootOf(bodyBox);
+        if (previousRoot == null || previousRoot.Element != null)
             return null;
 
         // Whole-document input changes that no subtree can absorb:
         if (LayoutInvalidation.IsViewportChanged(document, viewportWidth, viewportHeight))
         {
-            // Body margins/padding are percentages of the viewport; every
-            // containing width below changes.  Too coarse to patch.
             NoteFallback("viewport changed");
             return null;
         }
         if (LayoutInvalidation.IsStyleRulesChanged(document))
         {
-            // New/changed author rules can restyle anything: the style pass
-            // would have to re-match the whole document.
             NoteFallback("style rules changed");
             return null;
         }
+        if (!LayoutInvalidation.IsDocumentDirty(document))
+            return null; // clean: nothing to do (caller keeps previous tree)
 
-        var body = document.ElementDescendants().FirstOrDefault(e => e.TagName == "body");
-        if (body == null || body.LayoutBox == null || previousRoot.Element != null)
-            return null;
-
-        // Floats cross block boundaries: if anything is floated inside the
-        // dirty range's parent chain, in-flow geometry below the float is
-        // input to band math we cannot replay partially.  Conservative gate:
-        // any float in the previous tree at all → full layout.  (Common
-        // counter/table pages have no floats and take the fast path.)
+        // Floats cross block boundaries: band math cannot be replayed
+        // partially.  Conservative gate — no floats anywhere in the tree,
+        // or we rebuild.
         if (HasFloats(previousRoot))
         {
             NoteFallback("floats present");
             return null;
         }
 
-        // 1 ─ incremental style: resolve styles for dirty elements and their
-        //     descendants (inheritance flows downward).  The author-rule
-        //     cache is intact (rules/viewport unchanged), so per-element
-        //     resolve is a cascade re-match without re-reading stylesheets.
+        // Frameset documents have no body-driven flow.
+        if (document.ElementDescendants().Any(e => e.TagName == "frameset"))
+        {
+            NoteFallback("frameset document");
+            return null;
+        }
+
+        // 1 ─ incremental style: re-resolve styles for dirty elements (and
+        //     descendants, because inheritance flows downward).
         RestyleDirty(document, body);
 
-        // 2 ─ incremental boxes.  The body box is re-laid-out (it may have
-        //     dirty children); its own inputs (viewport) are unchanged, so
-        //     its margins/width stay — rebuild its children against it.
-        var bodyBox = body.LayoutBox;
-        float bodyOldBottom = bodyBox.BorderRect.Bottom;
-
+        // 2 ─ incremental boxes.
         LayoutInvalidation.IncrementalPasses++;
-
         LayoutEngine.RelayoutBodyIncrementally(document, bodyBox,
             viewportWidth, viewportHeight);
 
-        // 3 ─ root extent.  Clean subtrees kept their document-absolute
-        //     geometry, so re-expanding from the live tree is exact.
+        // 3 ─ root extent from the live (half-reused) tree.
         LayoutEngine.ExpandRootPublic(previousRoot, viewportWidth, viewportHeight);
 
         LayoutInvalidation.NoteLayoutViewport(document, viewportWidth, viewportHeight);
         LayoutInvalidation.ClearAllDirty(document);
         return previousRoot;
+    }
+
+    private static LayoutBox? RootOf(LayoutBox box)
+    {
+        var root = box;
+        while (root.Parent != null)
+            root = root.Parent;
+        return root;
     }
 
     private static bool HasFloats(LayoutBox root) =>
@@ -121,12 +130,12 @@ internal static class IncrementalLayout
     private static void RestyleDirty(DomDocument document, DomElement body)
     {
         // Restyle the body itself if marked (its style feeds everything).
-        if (LayoutInvalidation.IsDirty(body))
-            StyleResolver.Resolve(document, 800f); // body dirty → cheap path below still fine
+        if (LayoutInvalidation.GetDirty(body) == LayoutDirtyKind.Self)
+            StyleResolver.Resolve(document, 800f);
         // Per-element incremental resolve: dirty elements + descendants.
         foreach (var element in body.ElementDescendants())
         {
-            if (!StyleNeedsRecalc(element))
+            if (LayoutInvalidation.GetDirty(element) != LayoutDirtyKind.Self)
                 continue;
             ResolveSubtreeStyle(element, document);
         }
@@ -141,7 +150,7 @@ internal static class IncrementalLayout
         // public TryResolveElement resolves one element (and the resolver's
         // ResolveNode recursion below it), which is exactly what an
         // inheritance-driven subtree restyle needs.
-        float viewportWidth = LayoutInvalidation.GetLastInputs(element)?.ContainingWidth ?? 800f;
+        float viewportWidth = 800f;
         if (!StyleResolver.TryResolveElement(element, document, viewportWidth))
         {
             // No author-rule cache (first pass) — resolve whole document once.
