@@ -93,6 +93,11 @@ Verified present in IE5.0 (script-visible):
 - behaviors: DHTML behaviors(IE5) + default behaviors userData/saveSnapshot/
   saveFavorite/homepage/clientCaps/download(IE5); VML(IE5); CSS filters +
   transitions blendTrans/revealTrans(IE4)
+  — homepage/saveFavorite/saveSnapshot/clientCaps are SETTINGS/PERSISTENCE
+  surfaces: implemented as confirmed dialogs only (no settings change or
+  persistent store without a user-visible confirm in the shell); download
+  stays same-origin (the fetcher already enforces this); userData is DONE
+  (see row 166)
 - XMLHttpRequest shipped in IE5 as ActiveX (MSXML) — BLOCKED by our Safety
   rules (CreateObject is COM access); recorded as skipped-by-safety.
 
