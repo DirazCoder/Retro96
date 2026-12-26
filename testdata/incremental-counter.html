@@ -1,0 +1,52 @@
+<html>
+<head><title>Incremental Layout Fixture</title>
+<style>
+body { margin: 8px; font-family: Courier New, monospace; font-size: 13px; }
+td, th { font-family: Courier New, monospace; font-size: 13px; }
+#clock { border: 1px solid #000; table-layout: fixed; width: 240px; }
+#clock td { border: 1px solid #888; height: 16px; }
+#tick { background-color: #000080; color: #ffffff; }
+#tock { background-color: #800000; color: #ffffff; }
+.row2 { background-color: #c0c0c0; }
+</style>
+<script>
+var n = 0;
+function pad(s) { while (s.length < 4) s = "0" + s; return s; }
+function tick() {
+  n++;
+  var c = document.getElementById("cells");
+  if (c) {
+    var a = c.rows[0].cells[0], b = c.rows[0].cells[1];
+    if (a.firstChild) a.firstChild.data = pad(String(n));
+    if (b.firstChild) b.firstChild.data = pad(String(n * 7 % 10000));
+    var d = c.rows[1].cells[0];
+    if (d.firstChild) d.firstChild.data = pad(String(n * 3 % 10000));
+    var on = n % 2 == 0;
+    d.className = on ? "row2" : "";
+  }
+  var h = document.getElementById("hits");
+  if (h && h.firstChild) h.firstChild.data = "hits: " + n;
+  var t = document.getElementById("total");
+  if (t && t.firstChild) t.firstChild.data = "total: " + (n * 7 % 10000);
+  window.setTimeout(tick, 1000);
+}
+</script>
+</head>
+<body onload="tick()">
+<table id="clock" cellspacing="0" cellpadding="0"><tbody id="cells">
+<tr><td width="120">0000</td><td width="120">0000</td></tr>
+<tr><td colspan="2">0000</td></tr>
+</tbody></table>
+<p id="hits">hits: 0</p>
+<p id="total">total: 0</p>
+<hr>
+<table id="big" border="1" cellspacing="0" width="240">
+<script>
+var rows = "";
+for (var i = 0; i < 250; i++)
+  rows += "<tr><td>row " + i + "</td><td>static " + (i * 9 % 100) + "</td></tr>";
+document.write(rows);
+</script>
+</table>
+</body>
+</html>

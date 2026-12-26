@@ -62,6 +62,7 @@
     <!-- test sources -->
     <Compile Include="TestHelpers.cs" />
     <Compile Include="EngineRegressionTests.cs" />
+    <Compile Include="IncrementalLayoutTests.cs" />
     <Compile Include="HtmlParserTests.cs" />
     <Compile Include="CssParserTests.cs" />
     <Compile Include="JsEngineTests.cs" />
