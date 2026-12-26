@@ -466,9 +466,9 @@ public static class TableLayout
                 LayoutCellContent(box, cellW, styleOverride, floats);
 
                 float hAttr = GetPx(box.Element, "height", 0f);
+                // Like CSS height, the attribute sizes the content; padding adds to it.
                 if (hAttr > 0f)
-                    box.Height = Math.Max(box.Height, hAttr - box.PaddingTop - box.PaddingBottom
-                                                     - cellBorderTop - cellBorderBottom);
+                    box.Height = Math.Max(box.Height, hAttr);
                 float cssHeight = box.Element?.Style?.Height ?? 0f;
                 if (cssHeight > 0f)
                     box.Height = Math.Max(box.Height, cssHeight);
