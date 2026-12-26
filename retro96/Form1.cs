@@ -2197,11 +2197,14 @@ public partial class Form1 : Form
 
         string baseUrl = document.BaseUrl?.ToAbsolute() ?? "";
 
-        foreach (var frameBox in frameBoxes)
+        // Fetched side by side: one slow frame must not hold back the others.
+        await Task.WhenAll(frameBoxes.Select(LoadOneAsync));
+
+        async Task LoadOneAsync(LayoutBox frameBox)
         {
             var frameElem = frameBox.Element!;
             string? src = frameElem.GetAttr("src");
-            if (string.IsNullOrEmpty(src)) continue;
+            if (string.IsNullOrEmpty(src)) return;
 
             var blankDoc = HtmlParser.Parse("<html><body></body></html>",
                 ParsedUrl.Parse("about:blank"), _cookieStore);

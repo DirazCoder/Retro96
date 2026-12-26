@@ -196,9 +196,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _blinkVisible = true;
     private DomElement? _lastHoveredElement;
     private FrameView? _lastHoveredFrame;
-    private const long OverflowScrollHoverDelayMs = 1000;
-    private DomElement? _hoveredOverflowScrollElement;
-    private long _overflowScrollHoverStartedAt;
+    // A wheel gesture that began on the page keeps scrolling the page when a
+    // scroll box slides under the pointer.
+    private const long PageWheelGestureGapMs = 250;
+    private long _lastPageWheelAt = long.MinValue / 2;
 
     // Focused text field only: editable <input> or <textarea>.
     // Other form controls never enter this text-editing focus mode.
@@ -224,6 +225,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private float _fieldDragPointerY;
     private FrameView? _fieldDragPointerFrame;
     private readonly Timer _fieldDragAutoScrollTimer = new() { Interval = 30 };
+    private readonly Timer _selectionAutoScrollTimer = new() { Interval = 30 };
     // Find navigation may target a horizontal position inside an unfocused
     // single-line control. Keep that view per element so the highlight remains
     // attached while the control is horizontally scrolled or clipped.
@@ -542,6 +544,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         };
         _caretTimer.Tick += OnCaretTick;
         _fieldDragAutoScrollTimer.Tick += OnFieldDragAutoScrollTick;
+        _selectionAutoScrollTimer.Tick += OnSelectionAutoScrollTick;
         UpdateAnimationRefreshRate();
         _caretTimer.Start();
 
@@ -625,6 +628,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _imageRepaintTimer.Dispose();
             _caretTimer.Dispose();
             _fieldDragAutoScrollTimer.Dispose();
+            _selectionAutoScrollTimer.Dispose();
             _measureGfx?.Dispose();
             DisposeDisplayLists();
 
@@ -733,6 +737,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _overlayBoxes.Clear();
         _wheelTargets.Clear();
         _stackedLayers.Clear();
+        _tooManyLayers = null;
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
     }
@@ -822,6 +827,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _overlayBoxes.Clear();
         _wheelTargets.Clear();
         _stackedLayers.Clear();
+        _tooManyLayers = null;
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
     }
@@ -1504,6 +1510,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         if (ReferenceEquals(_document, document) && _rootBox != null)
         {
+            // Scripts read scrollHeight and friends constantly; rebuilding an
+            // unchanged page on each read makes every script pay for page size.
+            if (IsLayoutCurrent(document))
+                return;
             ReflowDocumentToStableViewport();
             return;
         }
@@ -1528,6 +1538,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         Engine.Css.StyleResolver.Resolve(document, viewport.Width);
         _ = LayoutEngineApi.BuildLayoutTree(document, viewport.Width, viewport.Height);
     }
+
+    private bool IsLayoutCurrent(DomDocument document) =>
+        !_scrollbarVisibilityDirty &&
+        Engine.Css.ComputedStyle.ExpressionsEvaluated == 0 &&
+        !Engine.Layout.LayoutInvalidation.IsDocumentDirty(document) &&
+        !Engine.Layout.LayoutInvalidation.IsStyleRulesChanged(document) &&
+        !Engine.Layout.LayoutInvalidation.IsViewportChanged(
+            document, _lastLayoutWidth, _lastLayoutHeight);
 
     public bool ApplyEditedSource(string markup)
         => ApplyEditedSource(markup, out _);
@@ -3713,7 +3731,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// Reset on navigation by InvalidateDisplayLists.</summary>
     private CompositedPageCache? GetRootCompositor()
     {
-        if (!CompositorEnabled) return null;
+        if (!CompositorEnabled || HasTooManyLayersToComposite()) return null;
         if (_fontCache == null || _imageCache == null || _resourceLoader == null)
             return null;
         if (_rootCompositor == null || _compositorRenderer == null)
@@ -3723,6 +3741,23 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _rootCompositor = new CompositedPageCache(_compositorRenderer);
         }
         return _rootCompositor;
+    }
+
+    // The compositor records one picture per positioned box. A page drawing with
+    // thousands of them (DIV "pixels") costs far more that way than as one
+    // culled page picture.
+    private const int MaxCompositedParticipants = 256;
+    private bool? _tooManyLayers;
+
+    private bool HasTooManyLayersToComposite()
+    {
+        if (_rootBox == null) return false;
+        return _tooManyLayers ??= _rootBox.Descendants()
+            .Where(box => box.Element?.Style is { } style &&
+                style.Position != PositionValue.Static &&
+                ReferenceEquals(box.Element.LayoutBox, box))
+            .Skip(MaxCompositedParticipants)
+            .Any();
     }
 
     private SKPicture? BuildRootDisplayList(GRContext? gpuContext)
@@ -4564,12 +4599,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 PaintFrameSelectionOverlay(g, frameBox, view, destRect);
             PaintFrameScrollbars(g, destRect, view, frameBox);
             if (view.FrameBorder) PaintFrameBorder(g, destRect);
-            if (_focusedFrame == frameBox)
-            {
-                using var focusPen = new Pen(Color.FromArgb(0x00, 0x00, 0x80), 1);
-                g.DrawRectangle(focusPen, destRect.X, destRect.Y,
-                    Math.Max(0f, destRect.Width - 1f), Math.Max(0f, destRect.Height - 1f));
-            }
             PaintFocusedFrameFieldOverlayRecursive(g, destRect, view);
         }
         finally
@@ -7388,9 +7417,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float x = clientPoint.X / EffectiveZoom + PaintScrollX;
         float y = clientPoint.Y / EffectiveZoom + PaintScrollY;
 
-        if (_rootBox != null && IsOverflowScrollHoverReady(_rootBox, x, y) &&
-            TryScrollOverflowBox(_rootBox, x, y, delta, horizontal: true))
+        if (_rootBox != null && OverflowBoxTakesWheel(_rootBox, x, y, horizontal: true))
         {
+            TryScrollOverflowBox(_rootBox, x, y, delta, horizontal: true);
             CloseMenusOnScroll();
             Invalidate();
             return true;
@@ -7550,10 +7579,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
         }
 
-        if (_rootBox != null && IsOverflowScrollHoverReady(_rootBox, x, y) &&
-            TryScrollOverflowBox(_rootBox, x, y, e.Delta,
-                (ModifierKeys & Keys.Shift) == Keys.Shift))
+        // The box keeps the wheel even at its end, so the page doesn't move under it.
+        bool sideways = (ModifierKeys & Keys.Shift) == Keys.Shift;
+        if (_rootBox != null && OverflowBoxTakesWheel(_rootBox, x, y, sideways))
         {
+            TryScrollOverflowBox(_rootBox, x, y, e.Delta, sideways);
             CloseMenusOnScroll();
             Invalidate();
             return;
@@ -7593,6 +7623,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Scrolling is transform-only: reuse the cached GPU display list and
         // submit a new frame with the updated translation. Precision wheel/touchpad
         // deltas stay fractional for smooth motion instead of being truncated.
+        _lastPageWheelAt = Environment.TickCount64;
         CloseMenusOnScroll();
         var content = GetDocumentContentSize();
         float zoomForScroll = Math.Max(0.25f, EffectiveZoom);
@@ -7753,39 +7784,21 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return null;
     }
 
-    private void TrackOverflowScrollHover(DomElement? element)
+    private bool OverflowBoxTakesWheel(LayoutBox root, float x, float y, bool horizontal)
     {
-        if (ReferenceEquals(element, _hoveredOverflowScrollElement))
-            return;
-
-        _hoveredOverflowScrollElement = element;
-        _overflowScrollHoverStartedAt = element == null ? 0 : Environment.TickCount64;
-    }
-
-    private void UpdateOverflowScrollHover(System.Drawing.Point clientPoint)
-    {
-        if (_rootBox == null)
-        {
-            TrackOverflowScrollHover(null);
-            return;
-        }
-
-        float x = clientPoint.X / EffectiveZoom + PaintScrollX;
-        float y = clientPoint.Y / EffectiveZoom + PaintScrollY;
-        TrackOverflowScrollHover(FindOverflowScrollElementAtPoint(_rootBox, x, y));
-    }
-
-    private bool IsOverflowScrollHoverReady(LayoutBox root, float x, float y)
-    {
-        var hovered = FindOverflowScrollElementAtPoint(root, x, y);
-        if (!ReferenceEquals(hovered, _hoveredOverflowScrollElement))
-        {
-            TrackOverflowScrollHover(hovered);
+        if (Environment.TickCount64 - _lastPageWheelAt < PageWheelGestureGapMs)
             return false;
-        }
 
-        return hovered != null &&
-            Environment.TickCount64 - _overflowScrollHoverStartedAt >= OverflowScrollHoverDelayMs;
+        foreach (var box in GetWheelTargets(root).Scrollers)
+        {
+            if (!box.HitTest(x, y)) continue;
+            var metrics = box.GetOverflowScrollMetrics();
+            if (horizontal
+                    ? metrics.HasHorizontalScrollbar && metrics.MaxScrollX > 0f
+                    : metrics.HasVerticalScrollbar && metrics.MaxScrollY > 0f)
+                return true;
+        }
+        return false;
     }
 
     protected override void OnResize(EventArgs e)
@@ -8902,6 +8915,90 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         return UpdateFieldDragSelection(_focusedInput, box, localX, localY, frameView);
     }
 
+    // Windows sends no MouseMove while the pointer is parked past an edge, so a
+    // timer keeps the view scrolling and the selection growing.
+    private void OnSelectionAutoScrollTick(object? sender, EventArgs e)
+    {
+        if (!_selecting || (MouseButtons & MouseButtons.Left) == 0)
+        {
+            _selectionAutoScrollTimer.Stop();
+            return;
+        }
+
+        var pointer = PointToClient(Cursor.Position);
+        if (ScrollTowardSelectionPointer(pointer))
+            OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, pointer.X, pointer.Y, 0));
+    }
+
+    // Scrolls the innermost thing the drag started in that can still move:
+    // scroll box, then frame, then page.
+    private bool ScrollTowardSelectionPointer(System.Drawing.Point pointer)
+    {
+        float zoom = Math.Max(0.25f, EffectiveZoom);
+        float x = pointer.X / zoom + PaintScrollX;
+        float y = pointer.Y / zoom + PaintScrollY;
+        var view = _selectionFrame ?? _pendingSelectionFrame;
+
+        if (view == null)
+        {
+            for (var box = _pendingSelectionAnchor; box != null; box = box.Parent)
+            {
+                if (box.Element is not { Style.Overflow: OverflowValue.Scroll or OverflowValue.Auto } element ||
+                    !ReferenceEquals(element.LayoutBox, box))
+                    continue;
+
+                var metrics = box.GetOverflowScrollMetrics();
+                var (boxX, boxY) = ToBoxSpace(box, x, y);
+                var face = box.PaddingRect;
+                float nextX = Math.Clamp(box.ScrollOffsetX + EdgeScrollStep(boxX, face.Left, face.Right),
+                    0f, Math.Max(0f, metrics.MaxScrollX));
+                float nextY = Math.Clamp(box.ScrollOffsetY + EdgeScrollStep(boxY, face.Top, face.Bottom),
+                    0f, Math.Max(0f, metrics.MaxScrollY));
+                if (nextX == box.ScrollOffsetX && nextY == box.ScrollOffsetY) continue;
+
+                box.ScrollOffsetX = nextX;
+                box.ScrollOffsetY = nextY;
+                InvalidateScrolledBox(box);
+                Invalidate();
+                return true;
+            }
+        }
+        else if (TryGetFrameScreenRect(view, out var frame))
+        {
+            var content = GetFrameContentSize(view.RootBox, frame.Width, frame.Height);
+            float nextX = Math.Clamp(view.Scroll.X + EdgeScrollStep(x, frame.Left, frame.Right),
+                0f, Math.Max(0f, content.Width - frame.Width));
+            float nextY = Math.Clamp(view.Scroll.Y + EdgeScrollStep(y, frame.Top, frame.Bottom),
+                0f, Math.Max(0f, content.Height - frame.Height));
+            if (view.ScrollingEnabled && (nextX != view.Scroll.X || nextY != view.Scroll.Y))
+            {
+                view.Scroll.X = nextX;
+                view.Scroll.Y = nextY;
+                Invalidate();
+                return true;
+            }
+        }
+
+        var viewport = GetViewportSize();
+        float dx = EdgeScrollStep(pointer.X / zoom, 0f, viewport.Width / zoom, 12f);
+        float dy = EdgeScrollStep(pointer.Y / zoom, 0f, viewport.Height / zoom, 12f);
+        if (dx == 0f && dy == 0f) return false;
+
+        float oldX = _scrollOffset.X, oldY = _scrollOffset.Y;
+        ScrollBy(dx, dy);
+        return oldX != _scrollOffset.X || oldY != _scrollOffset.Y;
+    }
+
+    // The window passes a margin so it scrolls when maximized, where the
+    // pointer can't go past the screen.
+    private static float EdgeScrollStep(float position, float start, float end, float margin = 0f)
+    {
+        float before = start + margin - position;
+        if (before > 0f) return -Math.Min(48f, 4f + before * 0.5f);
+        float after = position - (end - margin);
+        return after > 0f ? Math.Min(48f, 4f + after * 0.5f) : 0f;
+    }
+
     private void OnFieldDragAutoScrollTick(object? sender, EventArgs e)
     {
         if (!_fieldDragging || _focusedInput == null)
@@ -8914,14 +9011,28 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // native-like autoscroll even when the pointer is parked just beyond
         // the right/left edge and Windows sends no additional MouseMove events.
         var field = _focusedInput;
-        if (field.TagName != "input") return;
-
         var root = _fieldDragPointerFrame?.RootBox ?? _rootBox;
         if (root == null) return;
         var box = FindBoxForElement(root, field);
         if (box == null) return;
 
         var face = box.ContentRect;
+        if (field.TagName == "textarea")
+        {
+            int lines = _fieldDragPointerY < face.Top ? -1 : _fieldDragPointerY > face.Bottom ? 1 : 0;
+            var geo = lines == 0 ? null : GetTextareaGeometry(field, box, _fieldDragPointerFrame);
+            if (geo == null) return;
+            int next = Math.Clamp(_textareaScrollLine + lines, 0,
+                Math.Max(0, geo.Lines.Count - geo.VisibleLines));
+            if (next == _textareaScrollLine) return;
+            _textareaScrollLine = next;
+            PersistFocusedTextareaScrollState();
+            UpdateFieldDragSelection(field, box, _fieldDragPointerX,
+                _fieldDragPointerY, _fieldDragPointerFrame);
+            return;
+        }
+        if (field.TagName != "input") return;
+
         const float edge = 10f;
         bool nearLeft = _fieldDragPointerX < face.Left + 3f + edge;
         bool nearRight = _fieldDragPointerX > face.Right - 3f - edge;
@@ -10120,11 +10231,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         using var timing = Retro96.DebugLog.Time("mousemove");
         base.OnMouseMove(e);
-        if (_selecting)
-            TrackOverflowScrollHover(null);
-        else
-            UpdateOverflowScrollHover(e.Location);
-
         // A pressed link owns the mouse gesture from down to up.  Do not run
         // hover hit-testing or text-selection logic while it is captured: a
         // tiny pointer drift must never synthesize a selection or alter active
@@ -10505,6 +10611,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _selFocus = f;
                 Invalidate();
             }
+            if (_dragMoved) _selectionAutoScrollTimer.Start();
             return;
         }
 
@@ -11569,7 +11676,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        TrackOverflowScrollHover(null);
         // FIX: onmouseout never fired when the pointer simply left the
         // canvas, and the I-beam/hand cursor stuck.
         if (!_selecting && !_fieldDragging)
