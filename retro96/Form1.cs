@@ -3066,6 +3066,9 @@ public partial class Form1 : Form
                     if (BrowserRuntime.JavaScriptEnabled && win != null)
                         interpreter.FireWindowEvent(win, "onload");
 
+                    if (BrowserRuntime.VbScriptEnabled)
+                        _canvas.FireVbsWindowOnload(document);
+
                     var body = document.ElementDescendants()
                         .FirstOrDefault(e => e.TagName == "body");
                     DebugLog.Write($"BODY ONLOAD(local): found={body != null} " +

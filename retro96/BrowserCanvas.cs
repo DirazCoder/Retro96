@@ -1617,7 +1617,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     new Dictionary<string, IVbsDispatchObject>
                     {
                         ["document"] = page.DocumentObject,
-                        ["window"] = new VbsWindowObject(this, page)
+                        ["window"] = new VbsWindowObject(this, page),
+                        ["navigator"] = new VbsNavigatorObject(),
+                        ["screen"] = new VbsScreenObject(this)
                     });
                 page.Js = _jsInterpreter;
                 succeeded = page.Session.TryRun(out error);
