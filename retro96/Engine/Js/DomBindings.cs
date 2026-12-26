@@ -331,10 +331,6 @@ public sealed class DocumentBindingsState
         if (StyleResolver.HasStyleAttributeSelector(element, document))
             return Reject("style attribute selector present");
 
-        if (property == "visibility" &&
-            element.Style.Position is PositionValue.Absolute or PositionValue.Fixed)
-            return Reject("positioned visibility goes through reflow");
-
         float viewportWidth = 0;
         for (var current = box; current != null && viewportWidth <= 0; current = current.Parent)
             viewportWidth = current.ViewportWidth;

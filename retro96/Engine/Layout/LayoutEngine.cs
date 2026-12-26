@@ -240,6 +240,12 @@ public static class LayoutEngine
             // generating boxes (display:none, non-visual) lose their stale
             // references; the reuse cache (LaidBox) is separate and
             // unaffected, so adoption still works.
+            // Adoption republishes only the subtree root, so remember the
+            // descendants' links before they are cleared.
+            var previousLinks = document.ElementDescendants()
+                .Where(e => !ReferenceEquals(e, body) && e.LayoutBox != null)
+                .Select(e => (Element: e, Box: e.LayoutBox!))
+                .ToList();
             foreach (var e in document.ElementDescendants())
             {
                 if (!ReferenceEquals(e, body))
@@ -252,6 +258,11 @@ public static class LayoutEngine
             var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width, adopting: true);
             NormaliseAndAttach(rawChildren, bodyBox);
             LayoutBlock(bodyBox, viewportWidth, viewportHeight);
+
+            var liveBoxes = bodyBox.Descendants().ToHashSet();
+            foreach (var (element, box) in previousLinks)
+                if (element.LayoutBox == null && liveBoxes.Contains(box))
+                    PublishBox(element, box);
 
             // Translation pass: an adopted (frozen) child that placement
             // moved needs its whole subtree shifted — descendants keep
