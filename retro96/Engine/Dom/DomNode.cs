@@ -75,10 +75,14 @@ public abstract class DomNode
         Children.Add(child);
         // structure revision: the id/name index rebuilds lazily on the
         // next indexed lookup (removals cannot update it incrementally
-        // without a subtree walk, so they mark the index dirty instead)
-        oldDocument?.MarkStructureChanged();
-        if (!ReferenceEquals(oldDocument, newDocument))
-            newDocument?.MarkStructureChanged();
+        // without a subtree walk, so they mark the index dirty instead).
+        // Text and comments are never indexed.
+        if (child is DomElement)
+        {
+            oldDocument?.MarkStructureChanged();
+            if (!ReferenceEquals(oldDocument, newDocument))
+                newDocument?.MarkStructureChanged();
+        }
         if (affectsStyles)
         {
             oldDocument?.MarkStyleRulesChanged();
@@ -118,9 +122,12 @@ public abstract class DomNode
 
         newNode.Parent = this;
         Children.Insert(idx, newNode);
-        oldDocument?.MarkStructureChanged();
-        if (!ReferenceEquals(oldDocument, newDocument))
-            newDocument?.MarkStructureChanged();
+        if (newNode is DomElement)
+        {
+            oldDocument?.MarkStructureChanged();
+            if (!ReferenceEquals(oldDocument, newDocument))
+                newDocument?.MarkStructureChanged();
+        }
         if (affectsStyles)
         {
             oldDocument?.MarkStyleRulesChanged();
@@ -160,7 +167,8 @@ public abstract class DomNode
         if (Children.Remove(child))
         {
             child.Parent = null;
-            document?.MarkStructureChanged();
+            if (child is DomElement)
+                document?.MarkStructureChanged();
             if (affectsStyles)
                 document?.MarkStyleRulesChanged();
         }
