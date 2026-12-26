@@ -1806,6 +1806,45 @@ public class EngineRegressionTests
         Check.Done();
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("z-index:1000;")]
+    public void FixedContentNeverEntersTheScrollingPagePicture(string zIndex)
+    {
+        var (doc, root) = LayoutHarness.Parse(
+            "<html><body style='margin:0'>" +
+            "<div style='position:fixed;top:0;left:0;width:100px;height:40px;background:#00ff00;" +
+            zIndex + "'><div style='position:relative;width:50px;height:20px;background:#00ff00'>" +
+            "</div></div></body></html>");
+        using var images = new ImageCache { CookieStore = new CookieStore() };
+        using var loader = new ResourceLoader(new CookieStore());
+        var renderer = new Renderer(LayoutHarness.Fonts, images, loader);
+        using var compositor = new CompositedPageCache(renderer);
+        compositor.RecordFrame(root, doc, LayoutHarness.Fonts, images, 800, 600,
+            null, true, null);
+        using var composited = compositor.BuildMergedPicture(800, 600);
+
+        using var recorder = new SkiaSharp.SKPictureRecorder();
+        renderer.RenderToCanvas(
+            recorder.BeginRecording(SkiaSharp.SKRect.Create(0, 0, 800, 600)),
+            root, doc, LayoutHarness.Fonts, images, 800, 600, 0, 0, null, true,
+            skipFixedPositioned: true);
+        using var monolithic = recorder.EndRecording();
+
+        foreach (var picture in new[] { composited, monolithic })
+        {
+            using var bitmap = new SkiaSharp.SKBitmap(800, 600);
+            using var canvas = new SkiaSharp.SKCanvas(bitmap);
+            canvas.DrawPicture(picture);
+            canvas.Flush();
+            var pixel = bitmap.GetPixel(10, 10);
+            Check.That(pixel.Red > 200 || pixel.Green < 100,
+                "fixed box and its positioned child are left to the viewport pass",
+                $"pixel={pixel}");
+        }
+        Check.Done();
+    }
+
     [Fact]
     public void FixedPositionStaysAtViewportBottomWhenDocumentScrolls()
     {

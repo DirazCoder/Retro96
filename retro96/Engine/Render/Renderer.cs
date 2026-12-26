@@ -1027,6 +1027,8 @@ public class Renderer : IDisposable
         bool skipAnimatedContent = false, bool skipAnimatedImages = false,
         bool skipFixedPositioned = false)
     {
+        if (skipFixedPositioned && HasFixedPositionedAncestor(box)) return;
+
         _baseUrl = document.BaseUrl?.ToAbsolute();
         if (viewportWidth > 0f) _viewportWidth = viewportWidth;
         if (viewportHeight > 0f) _viewportHeight = viewportHeight;
@@ -1143,6 +1145,10 @@ public class Renderer : IDisposable
         DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement,
         bool skipAnimatedContent, bool skipAnimatedImages, bool skipFixedPositioned)
     {
+        // Positioned descendants of a fixed box are collected as participants in
+        // their own right, so skipping only the fixed box would leave them behind.
+        if (skipFixedPositioned && HasFixedPositionedAncestor(box)) return;
+
         var previous = _paintingDeferredStackingEntry;
         _paintingDeferredStackingEntry = box;
         int clipState = g.Save();

@@ -226,8 +226,9 @@ public sealed class CompositedPageCache : IDisposable
         {
             var cvs = surface.Canvas;
             cvs.Clear(SKColors.White);
+            // The composited side has no fixed pass, so neither may the reference.
             _renderer.RenderToCanvas(cvs, rootBox, document, fonts, images,
-                w, h, 0f, 0f, hoveredElement, blinkVisible);
+                w, h, 0f, 0f, hoveredElement, blinkVisible, skipFixedPositioned: true);
         }
 
         // 3) compare + save on mismatch
@@ -357,6 +358,13 @@ public sealed class CompositedPageCache : IDisposable
     private bool CanPromote(LayoutBox box, out string reasonDetail)
     {
         reasonDetail = "ok";
+
+        // A layer blits in document space; fixed content lives in viewport space.
+        if (box.IsInFixedSubtree)
+        {
+            reasonDetail = "fixed to the viewport";
+            return false;
+        }
 
         // An overflow-clip ancestor clips at paint time; a moving blit
         // would escape it. (The shell's own animated-subtree path re-clips
@@ -961,7 +969,7 @@ public sealed class CompositedPageCache : IDisposable
         else
         {
             _renderer.RecordParticipantChunk(canvas, chunk.Owner, document, fonts, images,
-                hoveredElement, blinkVisible, focusedElement);
+                hoveredElement, blinkVisible, focusedElement, skipFixedPositioned: true);
         }
         chunk.Picture = recorder.EndRecording();
         chunk.Bounds = chunk.Owner == null ? recordBounds : SubtreeBounds(chunk.Owner);
