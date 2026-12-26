@@ -2458,7 +2458,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     foreach (var child in _element.Children.ToList())
                         _element.RemoveChild(child);
                     _element.AppendChild(new DomText(value.ToStringVariant()));
-                    _canvas.RequestRerender();
+                    _canvas.ReflowDocument();
                     return true;
                 case "value":
                 {
@@ -2495,14 +2495,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
                 case "style":
                     _element.SetAttr("style", value.ToStringVariant());
-                    _canvas.RequestRerender();
+                    _canvas.ReflowDocument();
                     return true;
             }
 
             if (RoutedAttrs.Contains(name))
             {
                 _element.SetAttr(name, value.ToStringVariant());
-                _canvas.RequestRerender();
+                _canvas.ReflowDocument();
                 return true;
             }
             return false;
@@ -2522,7 +2522,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _element.RemoveChild(child);
             foreach (var child in source.ToList())
                 _element.AppendChild(child);
-            _canvas.RequestRerender();
+            _canvas.ReflowDocument();
         }
 
         public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
@@ -2535,7 +2535,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return true;
                 case "setattribute":
                     if (args.Length >= 2)
+                    {
                         _element.SetAttr(args[0].ToStringVariant(), args[1].ToStringVariant());
+                        _canvas.ReflowDocument();
+                    }
                     result = VbsVariant.Empty;
                     return true;
                 case "focus":
