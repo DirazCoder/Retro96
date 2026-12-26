@@ -154,6 +154,12 @@ public class Renderer : IDisposable
     /// 1px rules could disappear altogether.</summary>
     internal static bool CrispRects;
 
+    /// <summary>Animation clock seam. Null (default) means the real
+    /// wall clock; tests pin it so marquee phases are deterministic and
+    /// two renders of the same frame compare pixel-identical.</summary>
+    internal static long? AnimationClockOverride;
+    internal static long AnimationNow => AnimationClockOverride ?? Environment.TickCount64;
+
     private sealed class SkiaRenderContext : IDisposable
     {
         private const char LegacyBulletMarker = '\uE000';
@@ -912,6 +918,131 @@ public class Renderer : IDisposable
         }
 
         Walk(contextRoot);
+    }
+
+    // ── chunked painting (RETRO96_COMPOSITE_LAYERS) ───────────────────
+    // The compositor splits the root stacking context's paint output into
+    // reusable per-participant chunks. The two entry points below paint
+    // exactly what the monolithic PaintDocument paints, but scoped:
+    //
+    //   RecordBaseChunk         the root context's own paint + in-flow
+    //                           content + negative-z participants
+    //   RecordParticipantChunk  one positioned participant, with the same
+    //                           overflow-ancestor clip the monolithic pass
+    //                           applies
+
+    /// <summary>Collects the ROOT stacking context's participants — the
+    /// same walk PaintStackingContext performs, exposed for the
+    /// compositor's chunk decomposition.</summary>
+    internal static void CollectRootStackingParticipants(
+        LayoutBox root,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)> negative,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)> zero,
+        List<(LayoutBox Box, int ZIndex, int TreeOrder)> positive) =>
+        CollectStackingContextParticipants(root, negative, zero, positive);
+
+    /// <summary>True when this box's element is inside a marquee or blink
+    /// subtree — those boxes replay in the animated pass, after any
+    /// promoted layer would blit, so they block layer promotion.</summary>
+    internal static bool BoxIsAnimatedSubtree(LayoutBox box) =>
+        IsAnimatedSubtree(box.Element);
+
+    /// <summary>Paints the root stacking context's own output — the root
+    /// box with its in-flow descendants, its negative-z participants and
+    /// the deferred overflow text — leaving the zero/positive positioned
+    /// participants unpainted so the compositor can slot them in
+    /// separately, in the same order.</summary>
+    internal void RecordBaseChunk(SKCanvas canvas, LayoutBox rootBox, DomDocument document,
+        FontCache fonts, ImageCache images,
+        float viewportWidth, float viewportHeight,
+        DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement)
+    {
+        _baseUrl = document.BaseUrl?.ToAbsolute();
+        _scrollX = 0f;
+        _scrollY = 0f;
+        _viewportWidth = Math.Max(1f, viewportWidth);
+        _viewportHeight = Math.Max(1f, viewportHeight);
+        _pageScrollTransformApplied = false;
+        _cullBounds.Clear();
+
+        PruneMarqueeState(rootBox);
+        var previousDeferred = _deferredStackedBoxes;
+        var previousPass = _paintingDeferredStackingEntry;
+        var previousOverflowText = _deferredOverflowTextBoxes;
+        var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
+            skipAnimatedContent: false, skipFixedPositioned: false);
+        try
+        {
+            _deferredStackedBoxes = new HashSet<LayoutBox>();
+            _deferredOverflowTextBoxes = overflowText;
+
+            // Same participant collection as PaintStackingContext, but the
+            // zero/positive participants are painted by their own chunks:
+            // hold them back from the base chunk.
+            var negative = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
+            var zero = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
+            var positive = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
+            CollectStackingContextParticipants(rootBox, negative, zero, positive);
+            foreach (var item in zero) _deferredStackedBoxes.Add(item.Box);
+            foreach (var item in positive) _deferredStackedBoxes.Add(item.Box);
+
+            using var g = new SkiaRenderContext(canvas);
+            PaintBoxWithClipAndFixed(g, rootBox, fonts, images, hoveredElement, blinkVisible,
+                focusedElement, skipAnimatedContent: false, skipAnimatedImages: false,
+                skipFixedPositioned: false, negativeParticipants: negative);
+        }
+        finally
+        {
+            _deferredStackedBoxes = previousDeferred;
+            _paintingDeferredStackingEntry = previousPass;
+            _deferredOverflowTextBoxes = previousOverflowText;
+        }
+    }
+
+    /// <summary>Paints one positioned stacking participant with the same
+    /// clip treatment the monolithic pass applies (PaintStackingParticipant:
+    /// overflow-ancestor clips, transition/filter layers, fixed handling).</summary>
+    internal void RecordParticipantChunk(SKCanvas canvas, LayoutBox box, DomDocument document,
+        FontCache fonts, ImageCache images,
+        DomElement? hoveredElement, bool blinkVisible, DomElement? focusedElement,
+        float viewportWidth = 0f, float viewportHeight = 0f)
+    {
+        _baseUrl = document.BaseUrl?.ToAbsolute();
+        if (viewportWidth > 0f) _viewportWidth = viewportWidth;
+        if (viewportHeight > 0f) _viewportHeight = viewportHeight;
+
+        using var g = new SkiaRenderContext(canvas);
+        var previous = _paintingDeferredStackingEntry;
+        _paintingDeferredStackingEntry = box;
+        int clipState = g.Save();
+        try
+        {
+            ClipToOverflowAncestors(g, box);
+            PaintBox(g, box, fonts, images, hoveredElement, blinkVisible, focusedElement,
+                skipAnimatedContent: false, skipAnimatedImages: false, skipFixedPositioned: false);
+        }
+        finally
+        {
+            g.Restore(clipState);
+            _paintingDeferredStackingEntry = previous;
+        }
+    }
+
+    /// <summary>Compositor debug overlay: outlines a chunk/layer bounds.</summary>
+    internal static void DrawCompositorDebugOutline(SKCanvas canvas, SKRect bounds,
+        SKColor color, string label)
+    {
+        using var paint = new SKPaint
+        {
+            Color = color,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = 1f,
+            IsAntialias = false,
+        };
+        canvas.DrawRect(bounds, paint);
+        using var text = new SKPaint { Color = color, IsAntialias = true };
+        canvas.DrawText(label, bounds.Left, Math.Max(10f, bounds.Top - 2f),
+            new SKFont(SKTypeface.Default, 9), text);
     }
 
     private void PaintDocument(SkiaRenderContext g, LayoutBox rootBox, FontCache fonts,
@@ -1791,7 +1922,7 @@ public class Renderer : IDisposable
         string direction = elem.GetAttrOrDefault("direction", "left").Trim().ToLowerInvariant();
         bool vertical = direction is "up" or "down";
         bool towardEnd = vertical ? direction == "down" : direction == "right";
-        var translation = GetMarqueeTranslation(box, Environment.TickCount64);
+        var translation = GetMarqueeTranslation(box, AnimationNow);
 
         // The marquee is repainted every display frame directly onto the GPU.
         // Feeding a glyph run a continuously-changing fractional X position can

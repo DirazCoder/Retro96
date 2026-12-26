@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Retro96 PerfLab — mouse trail + twinkling stars + marquee</title>
+<style>
+  .trail { position: absolute; width: 12px; height: 12px; left: 0px; top: 0px; }
+  .star { position: absolute; width: 9px; height: 9px; left: 0px; top: 0px; }
+  #trail1 { background: #ff0000; z-index: 1; }
+  #trail2 { background: #ff8000; z-index: 1; }
+  #trail3 { background: #ffff00; z-index: 1; }
+  #trail4 { background: #00ff00; z-index: 1; }
+  #trail5 { background: #0080ff; z-index: 1; }
+  #trail6 { background: #0000ff; z-index: 1; }
+  #trail7 { background: #8000ff; z-index: 1; }
+</style>
+</head>
+<body bgcolor="#000030" text="#ffffff">
+
+<h2 align="center">PerfLab: 7-element mouse trail + 40 twinkling stars + marquee</h2>
+
+<marquee width="90%" bgcolor="#404040">*** WELCOME TO THE INTERWEB SUPER-HIGHWAY *** THE FUTURE IS NOW *** BEST VIEWED IN ANY BROWSER AT 640x480 ***</marquee>
+
+<p>
+<table border="2" cellpadding="4" cellspacing="0" width="70%" align="center">
+<tr><th bgcolor="#808080">Station</th><th bgcolor="#808080">Status</th></tr>
+<tr><td>Mouse trail</td><td>ACTIVE</td></tr>
+<tr><td>Twinkling stars</td><td>ACTIVE</td></tr>
+<tr><td>Marquee</td><td>ACTIVE</td></tr>
+</table>
+</p>
+
+<div id="trail1" class="trail"></div>
+<div id="trail2" class="trail"></div>
+<div id="trail3" class="trail"></div>
+<div id="trail4" class="trail"></div>
+<div id="trail5" class="trail"></div>
+<div id="trail6" class="trail"></div>
+<div id="trail7" class="trail"></div>
+
+<script>
+// ── classic mouse-trail: 7 positioned elements follow the cursor, 60ms cadence.
+// Each tick moves each element to the position the previous one held.
+var trail = [];
+for (var i = 1; i <= 7; i++)
+  trail.push(document.getElementById("trail" + i));
+
+var spots = [];
+for (var j = 0; j < 7; j++)
+  spots.push({ x: 40 + j * 20, y: 200 + Math.sin(j) * 40 });
+
+function moveTrail()
+{
+  // shift positions: element i takes the spot of element i-1
+  var head = spots[0];
+  for (var k = spots.length - 1; k > 0; k--)
+    spots[k] = spots[k - 1];
+  head.x = 40 + (head.x - 39) % 500;
+  head.y = 200 + Math.abs(Math.sin(head.x / 40)) * 120;
+  spots[0] = head;
+
+  for (var m = 0; m < trail.length; m++)
+  {
+    var e = trail[m];
+    var style = e.style;
+    style.left = spots[m].x + "px";
+    style.top  = spots[m].y + "px";
+  }
+}
+
+// ── twinkling stars: 40 absolutely-positioned stars toggling colors.
+var stars = [];
+for (var s = 0; s < 40; s++)
+{
+  var d = document.createElement("div");
+  d.className = "star";
+  d.id = "star" + s;
+  d.style.left = (s % 10) * 60 + 10 + "px";
+  d.style.top = 320 + Math.floor(s / 10) * 50 + "px";
+  d.style.background = s % 2 ? "#ffffff" : "#8080ff";
+  document.body.appendChild(d);
+  stars.push(d);
+}
+
+function twinkle()
+{
+  for (var t = 0; t < stars.length; t++)
+    stars[t].style.background = ((t + twinklePhase) % 3)
+      ? "#8080ff" : "#ffff00";
+  twinklePhase++;
+}
+var twinklePhase = 0;
+
+// 60ms animation tick — the classic setInterval cadence of the trail pages.
+setInterval(function () { moveTrail(); twinkle(); }, 60);
+</script>
+
+</body>
+</html>
