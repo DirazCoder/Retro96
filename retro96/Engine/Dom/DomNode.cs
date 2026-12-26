@@ -346,6 +346,10 @@ public class DomDocument : DomNode
     public DomElement? ActiveElement { get; set; }
     public DomElement? FocusedElement { get; set; }
 
+    /// <summary>IE5 setCapture target: all mouse events route here until
+    /// releaseCapture. Null when no capture is active.</summary>
+    public DomElement? MouseCaptureElement { get; set; }
+
     /// <summary>
     /// Set by HtmlParser.Parse just before it returns.  While false (the
     /// parse is still streaming), document.write output is handed back to

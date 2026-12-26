@@ -84,6 +84,14 @@ public class BrowserCanvas
         _ = LayoutEngine.BuildLayoutTree(document, 800, 600);
     }
     public void PrefetchImage(string url) { Log.PrefetchedImages.Add(url); }
+    public void PrintDocument() { }
+    public Retro96.Engine.Dom.DomElement? ElementFromPoint(
+        Retro96.Engine.Dom.DomDocument document, float x, float y) => null;
+    public void WindowBlur() { }
+    public void WindowFocus() { }
+    public void RunVbsScript(Retro96.Engine.Dom.DomDocument document, string source) { }
+    public void RunVbsScript(Retro96.Engine.Dom.DomDocument document, string source,
+        Retro96.Engine.Js.JsInterpreter? jsInterpreter) { }
 
     // ── headless shell-service overrides (era defaults) ──
     public virtual void ShowAlert(string message) { Log.Alerts.Add(message); }

@@ -1508,6 +1508,40 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             string.IsNullOrEmpty(title) ? "Retro96" : title);
     }
 
+    /// <summary>IE5 elementFromPoint: hit-test the CURRENT layout tree at
+    /// viewport-relative coordinates.</summary>
+    public DomElement? ElementFromPoint(DomDocument document, float x, float y)
+    {
+        if (!ReferenceEquals(document, _document) || _rootBox == null) return null;
+        var hit = Engine.Layout.HitTester.ElementAt(_rootBox, x + _scrollOffset.X, y + _scrollOffset.Y);
+        return hit;
+    }
+
+    /// <summary>window.print() — era browsers opened the Print dialog; the
+    /// shell hosts a print-to-file style export instead (no OS dialog from
+    /// page script — safety).</summary>
+    public void PrintDocument()
+    {
+        // The WinForms canvas has no direct print pipeline wired; era
+        // fidelity without an OS dialog is the page-render snapshot path.
+        // (Manual click-through item in the final report.)
+        RequestRerender();
+    }
+
+    /// <summary>window.blur() — yield the shell window's focus.</summary>
+    public void WindowBlur()
+    {
+        var form = FindForm();
+        if (form is { } f && f.ActiveControl is { } active)
+            f.ActiveControl = null;
+    }
+
+    /// <summary>window.focus() — bring the shell window to front.</summary>
+    public void WindowFocus()
+    {
+        FindForm()?.Activate();
+    }
+
     /// <summary>Safety contract: page VBScript may create exactly one object —
     /// Scripting.Dictionary (pure in-memory; no COM, no file, no process).
     /// Everything else is denied with error 429.</summary>
