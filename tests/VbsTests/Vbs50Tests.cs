@@ -813,6 +813,38 @@ public sealed class Vbs50Tests
     }
 
     [Fact]
+    public void SafetyGatesHoldFromPageScript()
+    {
+        // 1) CreateObject: only Scripting.Dictionary; 429 for everything else.
+        var host = new RecordingHost();
+        var session = CreateSession(
+            "On Error Resume Next\n" +
+            "Set d = CreateObject(\"Scripting.Dictionary\")\n" +
+            "WScript.Echo TypeName(d)\n" +
+            "Set w = CreateObject(\"WScript.Shell\")\n" +
+            "WScript.Echo Err.Number\n" +
+            "Err.Clear\n" +
+            "Set f = CreateObject(\"Scripting.FileSystemObject\")\n" +
+            "WScript.Echo Err.Number\n" +
+            "Err.Clear\n" +
+            "Set x = CreateObject(\"MSXML2.XMLHttp\")\n" +
+            "WScript.Echo Err.Number",
+            host);
+        Run(session);
+        Assert.Equal(new[] { "Dictionary", "429", "429", "429" }, host.Lines);
+
+        // 2) GetObject: always denied in the page host.
+        host = new RecordingHost();
+        session = CreateSession(
+            "On Error Resume Next\n" +
+            "Set o = GetObject(\"C:\\evil.txt\")\n" +
+            "WScript.Echo Err.Number",
+            host);
+        Run(session);
+        Assert.Equal(new[] { "429" }, host.Lines);
+    }
+
+    [Fact]
     public void VbsWindowSurfaceFromPageScript()
     {
         using var page = new VbsPageHarness();

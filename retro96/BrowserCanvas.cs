@@ -8803,8 +8803,18 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         catch { RequestRerender(); }
     }
 
+    /// <summary>User-gesture window for popup gating: window.open and
+    /// friends only work while this timestamp is fresh (a real click sets
+    /// it). Headless tests set it directly.</summary>
+    private long _lastUserGestureTicks;
+    private static readonly TimeSpan GestureWindow = TimeSpan.FromSeconds(5);
+    public void NoteUserGesture() => _lastUserGestureTicks = Environment.TickCount64;
+    public bool UserGestureActive =>
+        Environment.TickCount64 - _lastUserGestureTicks < GestureWindow.Ticks;
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        NoteUserGesture();
         base.OnMouseDown(e);
 
         _dragMoved = false;
