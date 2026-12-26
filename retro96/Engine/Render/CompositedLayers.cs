@@ -623,7 +623,8 @@ public sealed class CompositedPageCache : IDisposable
         var page = SubtreeBounds(box);
         var br = box.BorderRect;
             var origin = new SKPoint(br.X, br.Y);
-        return new SKRect(page.Left - origin.X, page.Top - origin.Y,
+        // SKRect takes right/bottom edges, not a size.
+        return SKRect.Create(page.Left - origin.X, page.Top - origin.Y,
             Math.Max(1f, page.Width), Math.Max(1f, page.Height));
     }
 
@@ -1082,7 +1083,9 @@ public sealed class CompositedPageCache : IDisposable
             cvs.Scale(zoom, zoom);
             var lbr = layer.Box.BorderRect;
             var origin = new SKPoint(lbr.X, lbr.Y);
-            cvs.Translate(-origin.X, -origin.Y);
+            // The raster's top-left is local.Left/Top (negative, for the slack),
+            // not the box origin; the blit adds that offset back.
+            cvs.Translate(-origin.X - local.Left, -origin.Y - local.Top);
             _renderer.RecordParticipantChunk(cvs, layer.Box, document, fonts, images,
                 hoveredElement, blinkVisible, focusedElement);
         }

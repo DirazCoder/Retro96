@@ -1850,7 +1850,8 @@ public class EngineRegressionTests
     {
         var (doc, root) = LayoutHarness.Parse(
             "<html><body style='margin:0'><div id='win' style='position:absolute;" +
-            "top:0;left:0;width:100px;height:100px;background:#00ff00'></div></body></html>");
+            "top:20px;left:20px;width:100px;height:100px;background:#00ff00'>" +
+            "<div style='width:10px;height:10px'></div></div></body></html>");
         var window = doc.ElementDescendants().First(e => e.GetAttr("id") == "win");
         var box = LayoutHarness.BoxOf(root, window)!;
         using var images = new ImageCache { CookieStore = new CookieStore() };
@@ -1878,7 +1879,14 @@ public class EngineRegressionTests
             canvas.Scale(1.5f);
             compositor.PaintLayers(canvas);
             canvas.Flush();
-            var outside = bitmap.GetPixel(200, 100);
+            // A child gives the raster slack around the box; the box itself
+            // must still start exactly where layout put it.
+            var justBefore = bitmap.GetPixel((int)(box.BorderRect.Left * 1.5f) - 3, 100);
+            var justInside = bitmap.GetPixel((int)(box.BorderRect.Left * 1.5f) + 3, 100);
+            Check.That(justBefore.Red > 200 && justInside.Red < 50,
+                "promoting a box does not shift it",
+                $"before={justBefore}, inside={justInside}");
+            var outside = bitmap.GetPixel(250, 100);
             Check.That(outside.Red > 200, "a 100px box covers 150 device pixels, not 225",
                 $"pixel={outside}");
         }
