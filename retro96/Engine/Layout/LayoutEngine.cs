@@ -71,7 +71,7 @@ public static class LayoutEngine
         // A full rebuild is also the bookkeeping point: the fresh tree is
         // the current layout result, so nothing is dirty and the reuse
         // caches describe boxes that no longer exist in the tree.
-        LayoutInvalidation.NoteFullLayout(document);
+        LayoutInvalidation.NoteFullLayout(document, viewportWidth, viewportHeight);
 
         var frameset = FindTopLevelFrameset(document);
         if (frameset != null)
@@ -282,6 +282,7 @@ public static class LayoutEngine
                         break;
                     }
                     // Fall through to the normal generator for this subtree.
+                    LayoutInvalidation.LaidOutBoxes++;
                     var fresh = GenerateBoxes(elem, parentBox, containingWidth);
                     result.AddRange(fresh);
                     break;
@@ -310,8 +311,19 @@ public static class LayoutEngine
             if (child.Element == null ||
                 !previousByElement.TryGetValue(child.Element, out var old))
                 continue;
-            if (Math.Abs(old.X - child.X) > 0.01f || Math.Abs(old.Y - child.Y) > 0.01f)
-                LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
+            float dx = child.X - old.X;
+            float dy = child.Y - old.Y;
+            if (Math.Abs(dx) <= 0.01f && Math.Abs(dy) <= 0.01f)
+                continue;
+            if (child.IsReusedSubtree)
+            {
+                // Placement overwrote this box's X/Y; put it back and move
+                // the WHOLE subtree (descendants keep stale absolute coords).
+                child.X = old.X;
+                child.Y = old.Y;
+                OffsetBoxTree(child, dx, dy);
+            }
+            LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
         }
     }
 
@@ -1677,12 +1689,28 @@ public static class LayoutEngine
                              or BoxType.TableCell
                              or BoxType.TableCaption)
             {
-                LayoutBlock(child, box.Width, containingHeight, floatCtx);
+                if (child.IsReusedSubtree)
+                {
+                    // Adopted from the previous pass with matching inputs:
+                    // internal geometry is already final; only its position
+                    // changes (translated after placement, never re-laid).
+                }
+                else
+                {
+                    LayoutBlock(child, box.Width, containingHeight, floatCtx);
+                }
             }
             else if (child.BoxType == BoxType.Table)
             {
-                ResolvePercentWidth(child, box.Width);
-                TableLayout.Layout(child, box.Width, floatCtx);
+                if (child.IsReusedSubtree)
+                {
+                    // Adopted table: columns and row geometry are unchanged.
+                }
+                else
+                {
+                    ResolvePercentWidth(child, box.Width);
+                    TableLayout.Layout(child, box.Width, floatCtx);
+                }
             }
             else if (child.BoxType == BoxType.Replaced)
             {

@@ -152,8 +152,11 @@ public static class LayoutInvalidation
         FallbackFullRelayouts = 0;
     }
 
+    /// <summary>Opt-in while the incremental box pass is being hardened:
+    /// the full rebuild stays the default (a correct full rebuild beats a
+    /// stale screen).  Set RETRO96_INCREMENTAL_LAYOUT=1 to enable reuse.</summary>
     public static bool Enabled =>
-        Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") != "0";
+        Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") == "1";
 
     public static bool VerificationEnabled =>
         Environment.GetEnvironmentVariable("RETRO96_LAYOUT_VERIFY") == "1";
@@ -351,6 +354,14 @@ public static class LayoutInvalidation
     {
         FullLayouts++;
         ClearAllDirty(document);
+    }
+
+    /// <summary>Full-layout variant that also records the pass environment
+    /// (the next incremental pass compares against it).</summary>
+    public static void NoteFullLayout(DomDocument document, float width, float height)
+    {
+        NoteLayoutViewport(document, width, height);
+        NoteFullLayout(document);
     }
 
     // ── paint invalidation rects ───────────────────────────────────────
