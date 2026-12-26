@@ -278,6 +278,18 @@ public class ComputedStyle
     /// properties (border-width: inherit pulls the parent's computed
     /// value); it is null for the root element, where 'inherit' resolves
     /// to the initial value the style already carries.</summary>
+    /// <summary>CSS expression() evaluator installed by the shell: takes the
+    /// expression body, returns its computed value (or null to leave the
+    /// property empty). The body runs in the page's JS interpreter — the
+    /// same sandbox limits (time cap, call depth, memory) apply.</summary>
+    public static Func<string, string?>? ExpressionEvaluator;
+
+    /// <summary>Evaluation budget for ONE resolve pass: era IE re-ran
+    /// expressions freely, which enabled the famous runaway loops; this
+    /// shell caps them (reset per resolve by StyleResolver).</summary>
+    public static int ExpressionsEvaluated;
+    public const int MaxExpressionsPerResolve = 250;
+
     public void Apply(CssDeclaration decl, float parentFontSize, float viewportWidth,
         FontWeightValue parentFontWeight = FontWeightValue.Normal,
         ComputedStyle? parentStyle = null)
@@ -286,6 +298,42 @@ public class ComputedStyle
 
         var property = decl.Property.ToLowerInvariant();
         var value = decl.Value.Trim();
+
+        // expression(...) — the IE5 dynamic-property idiom. Gated on
+        // scripting (a scripting-off browser ignores it), budgeted, and the
+        // evaluator runs in the page interpreter's sandbox.
+        if (value.StartsWith("expression", StringComparison.OrdinalIgnoreCase) &&
+            value.Length > 10 && value[10..].TrimStart().StartsWith("("))
+        {
+            if (BrowserRuntime.ScriptingEnabled &&
+                ExpressionEvaluator != null &&
+                ExpressionsEvaluated < MaxExpressionsPerResolve)
+            {
+                ExpressionsEvaluated++;
+                int open = value.IndexOf('(');
+                int close = value.LastIndexOf(')');
+                if (open >= 0 && close > open)
+                {
+                    string body = value[(open + 1)..close];
+                    try
+                    {
+                        var result = ExpressionEvaluator(body);
+                        if (result != null)
+                            value = result;
+                        else
+                            return;   // evaluator refused: property empty
+                    }
+                    catch
+                    {
+                        return;      // a broken expression empties the property
+                    }
+                }
+            }
+            else
+            {
+                return;              // scripting off / budget spent: ignore
+            }
+        }
         float lengthFontSize = FontSize;
 
         // CSS2 'inherit' on ANY property routes to the parent's computed

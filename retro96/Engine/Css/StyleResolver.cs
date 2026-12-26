@@ -273,6 +273,9 @@ public static class StyleResolver
         if (doc == null)
             return;
 
+        // One evaluation budget per resolve pass (CSS expression()).
+        ComputedStyle.ExpressionsEvaluated = 0;
+
         // Author rules from every <style> element (including <link
         // rel=stylesheet> sheets that the loader injected as <style> nodes).
         // CSS2: a <style media=…> attribute limits the sheet to the listed

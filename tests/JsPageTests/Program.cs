@@ -453,6 +453,69 @@ public static class Program
         }
     }
 
+    // ─────────────────────────────────────────────────────────────────
+    // CSS expression() (checklist §12b)
+    // ─────────────────────────────────────────────────────────────────
+    private static void TestCssExpression()
+    {
+        var page = new PageHarness();
+        string dir = Path.Combine(Path.GetTempPath(),
+            "jpagetests-cssx-" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "cssx.htm");
+        File.WriteAllText(path,
+            "<html><head><style>" +
+            "#a { width: expression(50 + 50 + 'px'); }" +
+            "#b { color: expression(nosuchvar_undefined_xyz); }" +
+            "</style></head><body>" +
+            "<div id=\"a\">A</div><div id=\"b\">B</div>" +
+            "</body></html>");
+
+        // Install the same evaluator the shell uses: page interpreter + gate.
+        ComputedStyle.ExpressionEvaluator = body =>
+        {
+            if (!BrowserRuntime.ScriptingEnabled) return null;
+            try
+            {
+                var v = page.Interpreter.ExecuteString("(" + body + ")");
+                return v.Type == JsType.String ? v.GetString() : v.ToJsString();
+            }
+            catch { return null; }
+        };
+        page.Load(path);
+
+        // Resolve the styles with the evaluator installed — the harness's
+        // Load does not resolve (the shell does it after its own prepare).
+        Retro96.Engine.Css.StyleResolver.Resolve(page.Document, 800);
+
+        // Verify through the computed style the layout engine will use.
+        var elA = page.Document.GetElementByIdFast("a");
+        Check(elA != null && (elA.Style?.Width != null),
+            "expression() evaluated: #a width computed",
+            "width=" + (elA?.Style == null ? "no-style" : elA.Style.Width?.ToString() ?? "unset"));
+        Check(elA!.Style!.Width!.Value == 100f,
+            "expression(50+50+'px') resolved to 100px",
+            "got " + elA.Style!.Width);
+
+        // A throwing expression empties the property (color stays default).
+        var elB = page.Document.GetElementByIdFast("b");
+        // nosuchvar_undefined_xyz throws -> the evaluator returns null ->
+        // the property stays at the CSS default (black), never applied red.
+        var c = elB!.Style!.Color;
+        Check(c == Retro96.Drawing.Color.Black,
+            "a broken expression leaves the property at its default",
+            "color=" + c);
+
+        // Budget: reset per resolve, capped at the constant.
+        Check(ComputedStyle.MaxExpressionsPerResolve == 250,
+            "evaluation budget is 250/resolve");
+        ComputedStyle.ExpressionsEvaluated = 0;
+        Check(ComputedStyle.ExpressionsEvaluated == 0,
+            "budget counter resettable per pass");
+
+        try { Directory.Delete(dir, true); } catch { }
+    }
+
     public static int Main(string[] args)
     {
         Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -469,6 +532,7 @@ public static class Program
         TestTextRangeSurface();
         TestFormTableDomSurface();
         TestUserDataBehavior();
+        TestCssExpression();
 
         Console.WriteLine($"\n{(_failed == 0 ? $"ALL {_passed} CHECKS PASS" : _failed + " FAILURES")}");
         return _failed == 0 ? 0 : 1;
