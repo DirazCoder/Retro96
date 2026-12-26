@@ -172,9 +172,11 @@ public class FontCache : IDisposable
             case "sans-serif":
                 return FontFamily.GenericSansSerif;
             case "helvetica":
-            case "verdana":
-            case "tahoma":
                 return FontFamily.GenericSansSerif;
+            case "verdana":
+                return TryOwnedFamily("Verdana") ?? FontFamily.GenericSansSerif;
+            case "tahoma":
+                return TryOwnedFamily("Tahoma") ?? FontFamily.GenericSansSerif;
             case "arial":
                 // The REAL Arial, not GenericSansSerif (MS Sans Serif on
                 // Windows — a bitmap-strike family whose drawn baseline

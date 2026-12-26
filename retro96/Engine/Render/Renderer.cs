@@ -3312,9 +3312,9 @@ public class Renderer : IDisposable
         float x2 = rect.X + rect.Width;
         int thick = Math.Max(1, (int)Math.Round(box.Height));
 
-        if (noshade)
+        if (noshade || ParseHtmlColor(elem.GetAttr("color") ?? string.Empty) != Color.Empty)
         {
-            // NOSHADE is a flat rule: paint the authored COLOR verbatim.
+            // NOSHADE and COLOR both give a flat rule in the authored colour.
             g.FillRectangle(FillPaintFor(color),
                 x1, rect.Y, rect.Width, thick);
             return;
@@ -3599,8 +3599,9 @@ public class Renderer : IDisposable
                 int maxChannel = Math.Max(baseColor.R, Math.Max(baseColor.G, baseColor.B));
                 if (maxChannel - minChannel > 24)
                 {
-                    outer = outerLight ? Tint(baseColor, 0.55f) : Shade(baseColor, 0.45f);
-                    inner = outerLight ? Shade(baseColor, 0.45f) : Tint(baseColor, 0.30f);
+                    // Two thirds keeps the dark band visible on dark pages.
+                    outer = outerLight ? baseColor : Shade(baseColor, 0.67f);
+                    inner = outerLight ? Shade(baseColor, 0.67f) : baseColor;
                 }
                 else
                 {
