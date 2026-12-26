@@ -511,18 +511,33 @@ public sealed class VbsParser
             Advance();
         }
 
+        // VBScript 5.0: 'Public Default' marks the class's default member
+        // (one Function, or Property Get with no args).
+        bool isDefault = false;
+        if (CheckKw("DEFAULT"))
+        {
+            if (!isPublic)
+                throw Syntax(VbsErrorNumbers.SyntaxError,
+                    "'Default' members must be Public", line, col);
+            isDefault = true;
+            Advance();
+        }
+
         if (CheckKw("SUB") || CheckKw("FUNCTION"))
         {
             bool isFunction = CheckKw("FUNCTION");
             // Methods/properties default to Public when the keyword is omitted
             // (fields default to Private — see below).
             var sub = (VbsSubStatement)ParseProcedure(Peek().Line, isFunction);
+            if (isDefault && !isFunction)
+                throw Syntax(VbsErrorNumbers.SyntaxError,
+                    "'Default' must mark a Function or Property Get", sub.Line, 1);
             return new VbsClassMethodDecl(sub.Line, sub.Name, sub.Params, sub.Body,
-                sub.IsFunction, sawVisibility ? isPublic : true);
+                sub.IsFunction, sawVisibility ? isPublic : true, isDefault);
         }
 
         if (CheckKw("PROPERTY"))
-            return ParsePropertyDecl(line, sawVisibility ? isPublic : true);
+            return ParsePropertyDecl(line, sawVisibility ? isPublic : true, isDefault);
 
         // Field declarations: `Public X, Y` / `Private A()` / `Dim A`.
         // A field without a visibility keyword is Private (VB6 module-level Dim).
@@ -538,7 +553,7 @@ public sealed class VbsParser
             "or Property procedures", line, col);
     }
 
-    private VbsClassPropertyDecl ParsePropertyDecl(int line, bool isPublic)
+    private VbsClassPropertyDecl ParsePropertyDecl(int line, bool isPublic, bool isDefault = false)
     {
         Advance();   // Property
 
@@ -579,7 +594,7 @@ public sealed class VbsParser
 
         // Property Get is function-like: the property name doubles as its
         // implicit return variable. Let/Set take the value as last parameter.
-        return new VbsClassPropertyDecl(line, name, kind, parameters, body, isPublic);
+        return new VbsClassPropertyDecl(line, name, kind, parameters, body, isPublic, isDefault);
     }
 
     /// <summary>Duplicate member detection (compile error 1041). Kind chars:
