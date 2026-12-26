@@ -42,7 +42,7 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
     private Regex Compile()
     {
         // VBScript 5.0 shipped the RegExp 1.0 engine. 5.5-era syntax
-        // (lazy quantifiers, non-capturing groups, lookahead, {n,m} repeats,
+        // (lazy quantifiers, non-capturing groups, lookahead,
         // (?...) constructs) must FAIL here exactly as it did in 5.0 —
         // .NET's Regex would happily accept it, so the pattern is gated
         // first. JavaScript uses its own engine (JsRegex) and is unaffected.
@@ -63,10 +63,10 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
     /// <summary>
     /// Rejects regular-expression syntax that the VBScript 5.0 (RegExp 1.0)
     /// engine did not support, with the era's error 5017. Accepted: literal
-    /// characters, ., *, +, ?, |, ( ), [ ], ^, $, \\ escapes and shorthand
+    /// characters, ., *, +, ?, |, ( ), [ ], {n,m}, ^, $, \\ escapes and shorthand
     /// (\\d \\D \\s \\S \\w \\W \\b \\B \\f \\n \\r \\t \\v), backreferences
     /// \\1..\\9, and hexadecimal \\xNN. Rejected as 5.5+: lazy quantifiers
-    /// (*? +? ??), {n,m} intervals, non-capturing groups (?:...), lookahead
+    /// (*? +? ?? {n,m}?), non-capturing groups (?:...), lookahead
     /// (?= (?!), negative classes via (?~...), inline options (?i) and every
     /// other (? sequence, \\A \\Z \\z \\G anchors, \\u escapes, named groups.
     /// The Multiline property is also 5.5 and is not implemented — reading
@@ -102,9 +102,8 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
             }
             if (c == '{')
             {
-                // {n,m} intervals are a 5.5 regex feature; literal '{' was
-                // allowed in 1.0 only when not a valid interval — reject
-                // intervals, accept a literal brace that doesn't parse as one.
+                // {n}, {n,} and {n,m} are 1.0 syntax; only the lazy form
+                // ({n,}?) is 5.5.
                 int j = i + 1, digits = 0;
                 while (j < pattern.Length && char.IsDigit(pattern[j])) { j++; digits++; }
                 if (digits > 0)
@@ -114,7 +113,7 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
                         j++;
                         while (j < pattern.Length && char.IsDigit(pattern[j])) { j++; }
                     }
-                    if (j < pattern.Length && pattern[j] == '}')
+                    if (j + 1 < pattern.Length && pattern[j] == '}' && pattern[j + 1] == '?')
                         throw RegExpSyntaxError();
                 }
                 continue;

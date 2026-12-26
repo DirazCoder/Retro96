@@ -2069,12 +2069,12 @@ public sealed class Vbs50Tests
     public void RegExpRejects55SyntaxWithSyntaxError5017()
     {
         // VBScript 5.0 shipped the RegExp 1.0 engine; lazy quantifiers,
-        // {n,m} intervals, non-capturing groups and lookahead arrived with
+        // non-capturing groups and lookahead arrived with
         // the 5.5 engine and must fail with error 5017 here.
         string[] patterns =
         {
             "a*?", "a+?", "a??",           // lazy quantifiers (5.5)
-            "a{2,4}", "a{2,}", "a{2}",     // {n,m} intervals (5.5)
+            "a{2,4}?", "a{2,}?",            // lazy intervals (5.5)
             "(?:ab)+",                      // non-capturing groups (5.5)
             "a(?=b)", "a(?!b)",            // lookahead (5.5)
             "(?i)abc",                      // inline options (5.5)
