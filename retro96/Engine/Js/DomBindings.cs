@@ -1466,7 +1466,7 @@ public static class DomBindings
                 mount.AppendChild(styleEl);
             else
                 doc.AppendChild(styleEl);
-            state?.RequestReflow("createStyleSheet");
+            state.RequestReflow("createStyleSheet");
             return JsValue.FromObject(WrapElement(styleEl, state));
         }));
 
@@ -2011,10 +2011,10 @@ public static class DomBindings
     private sealed class DocumentObject : JsObject
     {
         private DomDocument _doc;
-        private readonly BrowserCanvas _canvas;
+        private readonly BrowserCanvas? _canvas;
         private readonly DocumentBindingsState? _state;
 
-        public DocumentObject(DomDocument doc, BrowserCanvas canvas,
+        public DocumentObject(DomDocument doc, BrowserCanvas? canvas,
                               DocumentBindingsState? state = null)
         {
             _doc = doc;
@@ -2148,7 +2148,7 @@ public static class DomBindings
             {
                 case "title":
                     _doc.Title = value.ToJsString();
-                    _canvas.UpdateDocumentTitle(_doc.Title);
+                    _canvas?.UpdateDocumentTitle(_doc.Title);
                     return;
                 case "cookie":
                     if (!BrowserRuntime.CookiesEnabled) return;
@@ -2157,23 +2157,23 @@ public static class DomBindings
                     return;
                 case "bgColor":
                     Body?.SetAttr("bgcolor", value.ToJsString());
-                    _canvas.RequestRerender();
+                    _canvas?.RequestRerender();
                     return;
                 case "fgColor":
                     _doc.BodyTextColor = value.ToJsString();
-                    _canvas.RequestRerender();
+                    _canvas?.RequestRerender();
                     return;
                 case "linkColor":
                     _doc.BodyLinkColor = value.ToJsString();
-                    _canvas.RequestRerender();
+                    _canvas?.RequestRerender();
                     return;
                 case "vlinkColor":
                     _doc.BodyVLinkColor = value.ToJsString();
-                    _canvas.RequestRerender();
+                    _canvas?.RequestRerender();
                     return;
                 case "alinkColor":
                     _doc.BodyALinkColor = value.ToJsString();
-                    _canvas.RequestRerender();
+                    _canvas?.RequestRerender();
                     return;
                 default:
                     base.Set(name, value);

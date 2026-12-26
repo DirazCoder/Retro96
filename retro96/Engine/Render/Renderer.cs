@@ -2083,11 +2083,11 @@ public class Renderer : IDisposable
             if (len > 0) strokeWeight = len;
         }
 
-        var path = new SKPath();
+        using var builder = new SKPathBuilder();
         switch (el.TagName)
         {
             case "v:rect":
-                path.AddRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
+                builder.AddRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
                 break;
             case "v:roundrect":
             {
@@ -2104,11 +2104,11 @@ public class Renderer : IDisposable
                     arc = Math.Clamp(arc, 0f, .5f);
                 }
                 float r = Math.Min(rect.Width, rect.Height) * arc;
-                path.AddRoundRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height), r, r);
+                builder.AddRoundRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height), r, r);
                 break;
             }
             case "v:oval":
-                path.AddOval(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
+                builder.AddOval(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
                 break;
             case "v:line":
             {
@@ -2117,9 +2117,9 @@ public class Renderer : IDisposable
                 var size = VmlCoordSize(el);
                 var from = VmlPoint(el.GetAttr("from"), 0, 0, size);
                 var to = VmlPoint(el.GetAttr("to"), size.w, size.h, size);
-                path.MoveTo(rect.X + from.X * rect.Width / Math.Max(1, size.w),
+                builder.MoveTo(rect.X + from.X * rect.Width / Math.Max(1, size.w),
                             rect.Y + from.Y * rect.Height / Math.Max(1, size.h));
-                path.LineTo(rect.X + to.X * rect.Width / Math.Max(1, size.w),
+                builder.LineTo(rect.X + to.X * rect.Width / Math.Max(1, size.w),
                             rect.Y + to.Y * rect.Height / Math.Max(1, size.h));
                 break;
             }
@@ -2127,13 +2127,18 @@ public class Renderer : IDisposable
             case "v:group":
             {
                 var size = VmlCoordSize(el);
-                VmlAppendPath(path, el.GetAttr("path"), rect, size);
-                if (path.IsEmpty)
-                    path.AddRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
+                VmlAppendPath(builder, el.GetAttr("path"), rect, size);
                 break;
             }
         }
 
+        var path = builder.Detach();
+        if (path.IsEmpty && el.TagName is "v:shape" or "v:group")
+        {
+            path.Dispose();
+            builder.AddRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
+            path = builder.Detach();
+        }
         if (filled && fill.Alpha > 0)
         {
             using var fillPaint = new SKPaint { Style = SKPaintStyle.Fill, Color = fill, IsAntialias = true };
@@ -2182,7 +2187,7 @@ public class Renderer : IDisposable
     /// m x,y (move) l x,y (lineto; repeated pairs continue) x (close) c
     /// cx,cy ax,ay bx,by (cubic bezier) t (quadratic-ish, treated as line)
     /// r w,h rx,ry (rect from current point) e (end).</summary>
-    private static void VmlAppendPath(SKPath path, string? pathAttr, RectangleF rect,
+    private static void VmlAppendPath(SKPathBuilder builder, string? pathAttr, RectangleF rect,
                                       (float w, float h) size)
     {
         if (string.IsNullOrWhiteSpace(pathAttr)) return;
@@ -2206,7 +2211,7 @@ public class Renderer : IDisposable
                             float.TryParse(tokens[i + 2], out var my))
                         {
                             cur = Map(mx, my);
-                            path.MoveTo(cur.X, cur.Y);
+                            builder.MoveTo(cur.X, cur.Y);
                         }
                         i += 3;
                     }
@@ -2222,7 +2227,7 @@ public class Renderer : IDisposable
                            float.TryParse(tokens[i + 1], out var ly))
                     {
                         cur = Map(lx, ly);
-                        path.LineTo(cur.X, cur.Y);
+                        builder.LineTo(cur.X, cur.Y);
                         i += 2;
                     }
                     break;
@@ -2239,7 +2244,7 @@ public class Renderer : IDisposable
                             var c1 = Map(nums[0], nums[1]);
                             var c2 = Map(nums[2], nums[3]);
                             var e2 = Map(nums[4], nums[5]);
-                            path.CubicTo(c1.X, c1.Y, c2.X, c2.Y, e2.X, e2.Y);
+                            builder.CubicTo(c1.X, c1.Y, c2.X, c2.Y, e2.X, e2.Y);
                             cur = e2;
                         }
                         i += 7;
@@ -2247,7 +2252,7 @@ public class Renderer : IDisposable
                     else i++;
                     break;
                 case "x":
-                    path.Close();
+                    builder.Close();
                     i++;
                     break;
                 case "e":
