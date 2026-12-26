@@ -1562,12 +1562,15 @@ public class NamedBugHeadlessTests
             TestOrigin.Map("/frame-style.css",
                 _ => (200, "text/css", Encoding.ASCII.GetBytes(
                     "#styled-frame-text { color: #ff0000; }")));
+            TestOrigin.Map("/header-frame-style.css",
+                _ => (200, "text/css", Encoding.ASCII.GetBytes(
+                    "#header-styled-frame-text { color: #ff0000; }")));
             TestOrigin.Map("/header-styled-frame.html",
                 _ => (200, "text/html", Encoding.ASCII.GetBytes(
                     "<html><body><p id='header-styled-frame-text'>header styled frame</p>" +
                     "</body></html>")));
             TestOrigin.SetResponseHeader("/header-styled-frame.html", "Link",
-                "</frame-style.css>; rel=\"stylesheet\"");
+                "</header-frame-style.css>; rel=\"stylesheet\"");
             using (var stylesheetLoader = new ResourceLoader(cookies, http))
             {
                 var stylesheetFetchDiagnostics = new List<string>();
