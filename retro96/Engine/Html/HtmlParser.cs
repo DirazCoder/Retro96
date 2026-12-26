@@ -1216,6 +1216,18 @@ public static class HtmlParser
                 return "";
             }
 
+            // </form> closes only the form. Period pages end it inside a cell
+            // of a table opened after <form>, so popping down to it would
+            // close that table early and orphan the remaining rows.
+            if (tag.Name == "form")
+            {
+                for (int i = 0; i <= depthFromTop; i++)
+                    PopOne();
+                for (int i = depthFromTop - 1; i >= 0; i--)
+                    Push(snapshot[i]);
+                return "";
+            }
+
             string written = "";
 
             // Closing a <script>: execute it and collect document.write output.
