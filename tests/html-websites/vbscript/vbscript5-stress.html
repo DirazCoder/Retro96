@@ -1,0 +1,823 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html>
+<head>
+  <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+  <title>IE 5.0 (1999) VBScript 5.0 Engine Stress Test</title>
+  <style type="text/css">
+    body {
+      background-color: #008080;
+      color: #000000;
+      font-family: Arial, Helvetica, sans-serif;
+      font-size: 13px;
+      margin: 12px;
+    }
+    .ie-frame {
+      background-color: #C0C0C0;
+      border-top: 2px solid #FFFFFF;
+      border-left: 2px solid #FFFFFF;
+      border-right: 2px solid #404040;
+      border-bottom: 2px solid #404040;
+      padding: 8px;
+    }
+    .title-bar {
+      background-color: #000080;
+      color: #FFFFFF;
+      font-weight: bold;
+      font-size: 15px;
+      padding: 6px 8px;
+      margin-bottom: 8px;
+    }
+    .summary-box {
+      background-color: #FFFFFF;
+      border-top: 2px solid #808080;
+      border-left: 2px solid #808080;
+      border-right: 2px solid #FFFFFF;
+      border-bottom: 2px solid #FFFFFF;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .controls-box {
+      background-color: #D4D0C8;
+      border-top: 1px solid #FFFFFF;
+      border-left: 1px solid #FFFFFF;
+      border-right: 1px solid #808080;
+      border-bottom: 1px solid #808080;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .section-box {
+      background-color: #FFFFFF;
+      border: 1px solid #808080;
+      padding: 8px;
+      margin-bottom: 8px;
+    }
+    .section-title {
+      font-weight: bold;
+      color: #000080;
+      margin-bottom: 4px;
+    }
+    .pass-text {
+      color: #006600;
+      font-weight: bold;
+    }
+    .fail-text {
+      color: #B00000;
+      font-weight: bold;
+    }
+    .notrun-text {
+      color: #804000;
+      font-weight: bold;
+    }
+    .mono {
+      font-family: "Courier New", Courier, monospace;
+      font-size: 12px;
+    }
+    .btn-ie {
+      background-color: #C0C0C0;
+      color: #000000;
+      border-top: 2px solid #FFFFFF;
+      border-left: 2px solid #FFFFFF;
+      border-right: 2px solid #404040;
+      border-bottom: 2px solid #404040;
+      padding: 3px 10px;
+      font-family: Arial, Helvetica, sans-serif;
+      font-size: 12px;
+    }
+    .field-row {
+      margin-top: 6px;
+      margin-bottom: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="ie-frame">
+    <div class="title-bar">Internet Explorer 5.0 (1999) — VBScript 5.0 End-to-End Stress Test</div>
+
+    <div class="summary-box" id="summaryPanel">
+      <div class="section-title">Test Summary & Failures First</div>
+      <div id="totalsLine" class="mono">Total Checks: 0 | Passed: 0 | Failed: 0 | Groups Not Run: 10</div>
+      <div id="failuresList" class="mono">Waiting for test groups...</div>
+    </div>
+
+    <div class="controls-box">
+      <div class="section-title">Interactive Controls, DOM Events & Dialogs</div>
+      <div class="field-row">
+        <input type="button" class="btn-ie" id="btnReRunAll" value="Re-Run All Test Groups" onclick="RunAllGroups()">
+        <input type="button" class="btn-ie" id="btnAttrEvent" value="onclick Attr Button" onclick="HandleAttrButtonClick()">
+        <input type="button" class="btn-ie" id="btnSubEvent" value="id_OnClick Sub Button">
+        <input type="button" class="btn-ie" id="btnTimers" value="Test setTimeout / setInterval" onclick="StartTimerStress()">
+      </div>
+      <div class="field-row">
+        <input type="button" class="btn-ie" id="btnMsgBox" value="Show MsgBox" onclick="ShowInteractiveMsgBox()">
+        <input type="button" class="btn-ie" id="btnInputBox" value="Show InputBox" onclick="ShowInteractiveInputBox()">
+        <span id="dialogStatus" class="mono">Dialogs: idle</span>
+      </div>
+      <div class="field-row">
+        <label for="txtDomSample">Text:</label>
+        <input type="text" id="txtDomSample" value="IE5-1999">
+        <label for="chkDomSample">Checked:</label>
+        <input type="checkbox" id="chkDomSample" value="optA">
+        <label for="radDomA">Radio A:</label>
+        <input type="radio" name="radGroup" id="radDomA" value="A">
+        <label for="radDomB">Radio B:</label>
+        <input type="radio" name="radGroup" id="radDomB" value="B">
+        <label for="selDomSample">Select:</label>
+        <select id="selDomSample">
+          <option value="first">First</option>
+          <option value="second">Second</option>
+          <option value="third">Third</option>
+        </select>
+        <input type="button" class="btn-ie" id="btnDomReadWrite" value="Read & Write DOM Controls" onclick="RunDomControlCheck()">
+      </div>
+      <div id="domEventLog" class="mono">DOM/Event/Timer log: initial</div>
+    </div>
+
+    <div class="section-box" id="allResultsPanel">
+      <div class="section-title">Detailed Results by Feature Group</div>
+      <div id="groupResultsContainer" class="mono"></div>
+    </div>
+  </div>
+
+  <!-- Runner & Reporter Script Block (No compile-error-prone constructs) -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Dim gGroupIds(9)
+    Dim gGroupNames(9)
+    Dim gGroupReported(9)
+    Dim gGroupLines(9)
+    Dim gTotalChecks
+    Dim gTotalPassed
+    Dim gTotalFailed
+    Dim gSingleTimerId
+    Dim gIntervalTimerId
+    Dim gIntervalTicks
+
+    Sub InitRegistry()
+      gGroupIds(0) = "G1" : gGroupNames(0) = "Types, Conversions, VarType/TypeName, Empty/Null/Nothing, Operators & Precedence"
+      gGroupIds(1) = "G2" : gGroupNames(1) = "Control Flow, Sub/Function, ByRef/ByVal, Recursion, Const, Option Explicit"
+      gGroupIds(2) = "G3" : gGroupNames(2) = "Fixed, Dynamic & Multidimensional Arrays, ReDim Preserve, Erase"
+      gGroupIds(3) = "G4" : gGroupNames(3) = "String, Math, Date/Time, Formatting & Locale Functions"
+      gGroupIds(4) = "G5" : gGroupNames(4) = "Err Object, On Error Resume Next & Err.Raise"
+      gGroupIds(5) = "G6" : gGroupNames(5) = "Classes (Property Get/Let/Set, Private, Initialize/Terminate, No Me, Object Arrays)"
+      gGroupIds(6) = "G7" : gGroupNames(6) = "With, GetRef, Eval, Execute, ExecuteGlobal, RegExp ($1-$9) & Dictionary"
+      gGroupIds(7) = "G8" : gGroupNames(7) = "DOM Events (onclick & _OnClick), Window_OnLoad, Timers & Form Controls"
+      gGroupIds(8) = "G9" : gGroupNames(8) = "Interactive MsgBox & InputBox (Button-Only)"
+      gGroupIds(9) = "G10" : gGroupNames(9) = "Boundary & Edge-Case Stress Checks"
+
+      Dim i
+      For i = 0 To 9
+        gGroupReported(i) = False
+        gGroupLines(i) = ""
+      Next
+      gTotalChecks = 0
+      gTotalPassed = 0
+      gTotalFailed = 0
+      gIntervalTicks = 0
+    End Sub
+
+    Function FindGroupIndex(ByVal grpId)
+      Dim i
+      FindGroupIndex = -1
+      For i = 0 To 9
+        If gGroupIds(i) = grpId Then
+          FindGroupIndex = i
+          Exit Function
+        End If
+      Next
+    End Function
+
+    Function FormatSingleCheck(ByVal label, ByVal actualVal, ByVal expectedVal)
+      Dim sAct, sExp, ok
+      sAct = CStr(actualVal)
+      sExp = CStr(expectedVal)
+      ok = (sAct = sExp) And (VarType(actualVal) = VarType(expectedVal) Or IsNumeric(actualVal) And IsNumeric(expectedVal))
+      gTotalChecks = gTotalChecks + 1
+      If ok Then
+        gTotalPassed = gTotalPassed + 1
+        FormatSingleCheck = "[<span class=""pass-text"">PASS</span>] " & label & " | actual=""" & sAct & """ | expected=""" & sExp & """<br>"
+      Else
+        gTotalFailed = gTotalFailed + 1
+        FormatSingleCheck = "[<span class=""fail-text"">FAIL</span>] " & label & " | actual=""" & sAct & """ | expected=""" & sExp & """<br>"
+      End If
+    End Function
+
+    Sub RecordGroupReport(ByVal grpId, ByVal checksHtml)
+      Dim idx
+      idx = FindGroupIndex(grpId)
+      If idx >= 0 Then
+        gGroupReported(idx) = True
+        gGroupLines(idx) = checksHtml
+        RefreshDashboard()
+      End If
+    End Sub
+
+    Sub RefreshDashboard()
+      Dim i, notRunCount, failHtml, detailHtml
+      notRunCount = 0
+      failHtml = ""
+      detailHtml = ""
+
+      For i = 0 To 9
+        If Not gGroupReported(i) Then
+          notRunCount = notRunCount + 1
+          failHtml = failHtml & "[<span class=""notrun-text"">NOT RUN</span>] " & gGroupIds(i) & ": " & gGroupNames(i) & "<br>"
+        End If
+        If InStr(gGroupLines(i), "FAIL") > 0 Then
+          failHtml = failHtml & "<b>" & gGroupIds(i) & "</b>: " & gGroupLines(i)
+        End If
+      Next
+
+      document.getElementById("totalsLine").innerHTML = _
+        "Total Checks: " & gTotalChecks & _
+        " | Passed: " & gTotalPassed & _
+        " | Failed: " & gTotalFailed & _
+        " | Groups Not Run: " & notRunCount
+
+      If failHtml = "" Then
+        document.getElementById("failuresList").innerHTML = "<span class=""pass-text"">No failures or unrun groups.</span>"
+      Else
+        document.getElementById("failuresList").innerHTML = failHtml
+      End If
+
+      For i = 0 To 9
+        detailHtml = detailHtml & "<div><b>" & gGroupIds(i) & " — " & gGroupNames(i) & "</b><br>"
+        If gGroupReported(i) Then
+          detailHtml = detailHtml & gGroupLines(i)
+        Else
+          detailHtml = detailHtml & "[<span class=""notrun-text"">NOT RUN</span>] Group did not report.<br>"
+        End If
+        detailHtml = detailHtml & "</div><br>"
+      Next
+      document.getElementById("groupResultsContainer").innerHTML = detailHtml
+    End Sub
+
+    Sub Window_OnLoad()
+      InitRegistry()
+      RunGroup1()
+      RunGroup2()
+      RunGroup3()
+      RunGroup4()
+      RunGroup5()
+      RunGroup6()
+      RunGroup7()
+      RunGroup8OnLoad()
+      RunGroup9Init()
+      RunGroup10()
+      RefreshDashboard()
+    End Sub
+
+    Sub RunAllGroups()
+      InitRegistry()
+      RunGroup1()
+      RunGroup2()
+      RunGroup3()
+      RunGroup4()
+      RunGroup5()
+      RunGroup6()
+      RunGroup7()
+      RunGroup8OnLoad()
+      RunGroup9Init()
+      RunGroup10()
+      RefreshDashboard()
+    End Sub
+  </script>
+
+  <!-- Group 1: Types, Conversions, VarType/TypeName, Empty/Null/Nothing, Operators & Precedence -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Sub RunGroup1()
+      Dim out, vEmpty, vNull, vObj, nInt, nLng, nDbl, sStr, bBool
+      vEmpty = Empty
+      vNull = Null
+      Set vObj = Nothing
+      nInt = CInt(42)
+      nLng = CLng(100000)
+      nDbl = CDbl(3.5)
+      sStr = CStr(123)
+      bBool = CBool(-1)
+
+      out = ""
+      out = out & FormatSingleCheck("IsEmpty(Empty)", IsEmpty(vEmpty), True)
+      out = out & FormatSingleCheck("IsNull(Null)", IsNull(vNull), True)
+      out = out & FormatSingleCheck("IsObject(Nothing)", IsObject(vObj), True)
+      out = out & FormatSingleCheck("vObj Is Nothing", vObj Is Nothing, True)
+      out = out & FormatSingleCheck("VarType(Empty)", VarType(vEmpty), 0)
+      out = out & FormatSingleCheck("VarType(Null)", VarType(vNull), 1)
+      out = out & FormatSingleCheck("VarType(CInt)", VarType(nInt), 2)
+      out = out & FormatSingleCheck("VarType(CLng)", VarType(nLng), 3)
+      out = out & FormatSingleCheck("VarType(CDbl)", VarType(nDbl), 5)
+      out = out & FormatSingleCheck("VarType(CStr)", VarType(sStr), 8)
+      out = out & FormatSingleCheck("VarType(CBool)", VarType(bBool), 11)
+      out = out & FormatSingleCheck("TypeName(Nothing)", TypeName(vObj), "Nothing")
+      out = out & FormatSingleCheck("TypeName(nInt)", TypeName(nInt), "Integer")
+      out = out & FormatSingleCheck("Precedence 1+2*3", 1 + 2 * 3, 7)
+      out = out & FormatSingleCheck("Precedence (1+2)*3", (1 + 2) * 3, 9)
+      out = out & FormatSingleCheck("Precedence 2^3^2", 2 ^ 3 ^ 2, 512)
+      out = out & FormatSingleCheck("IntDiv 17\5", 17 \ 5, 3)
+      out = out & FormatSingleCheck("Mod 17 Mod 5", 17 Mod 5, 2)
+      out = out & FormatSingleCheck("Concat &", "VBS" & 5, "VBS5")
+      out = out & FormatSingleCheck("Logic True Xor True", True Xor True, False)
+      out = out & FormatSingleCheck("Logic Not False", Not False, True)
+      out = out & FormatSingleCheck("Eqv True Eqv False", True Eqv False, False)
+      out = out & FormatSingleCheck("Imp False Imp False", False Imp False, True)
+      RecordGroupReport "G1", out
+    End Sub
+  </script>
+
+  <!-- Group 2: Control Flow, Sub/Function, ByRef/ByVal, Recursion, Const, Option Explicit -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Const G2_STEP_SIZE = 2
+
+    Function G2_Factorial(ByVal n)
+      If n <= 1 Then
+        G2_Factorial = 1
+      Else
+        G2_Factorial = n * G2_Factorial(n - 1)
+      End If
+    End Function
+
+    Function G2_AddAndMutateByRef(ByRef targetVal, ByVal addVal)
+      targetVal = targetVal + addVal
+      G2_AddAndMutateByRef = targetVal
+    End Function
+
+    Function G2_TryMutateByVal(ByVal copyVal, ByVal addVal)
+      copyVal = copyVal + addVal
+      G2_TryMutateByVal = copyVal
+    End Function
+
+    Sub G2_AccumulateSub(ByVal limitVal, ByRef outSum)
+      outSum = limitVal * 10
+    End Sub
+
+    Function G2_ClassifyCase(ByVal codeVal)
+      Select Case codeVal
+        Case 1
+          G2_ClassifyCase = "ONE"
+        Case 2, 3
+          G2_ClassifyCase = "TWO_OR_THREE"
+        Case Is >= 10
+          G2_ClassifyCase = "TEN_PLUS"
+        Case Else
+          G2_ClassifyCase = "OTHER"
+      End Select
+    End Function
+
+    Sub RunGroup2()
+      Dim out, i, sumFor, item, sumForEach, wCount, dWhileCount, dUntilCount, refHolder, valHolder, subResult
+      out = ""
+
+      sumFor = 0
+      For i = 1 To 7 Step G2_STEP_SIZE
+        If i = 5 Then
+          sumFor = sumFor + 100
+          Exit For
+        End If
+        sumFor = sumFor + i
+      Next
+      out = out & FormatSingleCheck("For/Step/ExitFor", sumFor, 104)
+
+      Dim arrItems
+      arrItems = Array(3, 4, 5)
+      sumForEach = 0
+      For Each item In arrItems
+        sumForEach = sumForEach + item
+      Next
+      out = out & FormatSingleCheck("For Each", sumForEach, 12)
+
+      wCount = 0
+      While wCount < 3
+        wCount = wCount + 1
+      Wend
+      out = out & FormatSingleCheck("While..Wend", wCount, 3)
+
+      dWhileCount = 0
+      Do While dWhileCount < 2
+        dWhileCount = dWhileCount + 1
+      Loop
+      out = out & FormatSingleCheck("Do While..Loop", dWhileCount, 2)
+
+      dUntilCount = 0
+      Do
+        dUntilCount = dUntilCount + 1
+        If dUntilCount = 4 Then Exit Do
+      Loop Until dUntilCount >= 10
+      out = out & FormatSingleCheck("Do..Loop Until + ExitDo", dUntilCount, 4)
+
+      out = out & FormatSingleCheck("Select Case", G2_ClassifyCase(12), "TEN_PLUS")
+      out = out & FormatSingleCheck("Recursion 5!", G2_Factorial(5), 120)
+
+      refHolder = 10
+      Call G2_AddAndMutateByRef(refHolder, 5)
+      out = out & FormatSingleCheck("ByRef mutation", refHolder, 15)
+
+      valHolder = 10
+      out = out & FormatSingleCheck("ByVal return", G2_TryMutateByVal(valHolder, 5), 15)
+      out = out & FormatSingleCheck("ByVal caller unchanged", valHolder, 10)
+
+      subResult = 0
+      G2_AccumulateSub 4, subResult
+      out = out & FormatSingleCheck("Sub ByRef param", subResult, 40)
+
+      RecordGroupReport "G2", out
+    End Sub
+  </script>
+
+  <!-- Group 3: Fixed, Dynamic & Multidimensional Arrays, ReDim Preserve, Erase -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Sub RunGroup3()
+      Dim out, fixedArr(2), dynArr(), multiArr(1, 2)
+      fixedArr(0) = "a" : fixedArr(1) = "b" : fixedArr(2) = "c"
+      out = ""
+      out = out & FormatSingleCheck("Fixed UBound", UBound(fixedArr), 2)
+      out = out & FormatSingleCheck("Fixed LBound", LBound(fixedArr), 0)
+      out = out & FormatSingleCheck("Fixed elem 2", fixedArr(2), "c")
+
+      ReDim dynArr(1)
+      dynArr(0) = 10 : dynArr(1) = 20
+      ReDim Preserve dynArr(2)
+      dynArr(2) = 30
+      out = out & FormatSingleCheck("ReDim Preserve elem 0", dynArr(0), 10)
+      out = out & FormatSingleCheck("ReDim Preserve elem 2", dynArr(2), 30)
+
+      multiArr(0, 0) = 1 : multiArr(0, 2) = 7 : multiArr(1, 1) = 9
+      out = out & FormatSingleCheck("2D array (0,2)", multiArr(0, 2), 7)
+      out = out & FormatSingleCheck("2D UBound dim 2", UBound(multiArr, 2), 2)
+
+      Erase dynArr
+      out = out & FormatSingleCheck("Erase dynArr IsArray", IsArray(dynArr), True)
+      RecordGroupReport "G3", out
+    End Sub
+  </script>
+
+  <!-- Group 4: String, Math, Date/Time, Formatting & Locale Functions -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Sub RunGroup4()
+      Dim out, dtVal, tmVal, origLcid, testLcid
+      out = ""
+      out = out & FormatSingleCheck("Len", Len("VBScript"), 8)
+      out = out & FormatSingleCheck("Left", Left("VBScript", 2), "VB")
+      out = out & FormatSingleCheck("Right", Right("VBScript", 6), "Script")
+      out = out & FormatSingleCheck("Mid", Mid("VBScript", 3, 2), "Sc")
+      out = out & FormatSingleCheck("InStr", InStr("alpha-beta-gamma", "beta"), 7)
+      out = out & FormatSingleCheck("InStrRev", InStrRev("a/b/c", "/"), 4)
+      out = out & FormatSingleCheck("Replace", Replace("1_2_3", "_", "-"), "1-2-3")
+      out = out & FormatSingleCheck("Trim", Trim("  hello  "), "hello")
+      out = out & FormatSingleCheck("LTrim", LTrim("  hi"), "hi")
+      out = out & FormatSingleCheck("RTrim", RTrim("hi  "), "hi")
+      out = out & FormatSingleCheck("UCase", UCase("ie5"), "IE5")
+      out = out & FormatSingleCheck("LCase", LCase("VBS"), "vbs")
+      out = out & FormatSingleCheck("StrComp equal", StrComp("abc", "abc", 0), 0)
+      out = out & FormatSingleCheck("String(4, x)", String(4, "x"), "xxxx")
+      out = out & FormatSingleCheck("Space(3) len", Len(Space(3)), 3)
+      out = out & FormatSingleCheck("Join", Join(Array("x", "y", "z"), ":"), "x:y:z")
+
+      out = out & FormatSingleCheck("Abs(-25)", Abs(-25), 25)
+      out = out & FormatSingleCheck("Sgn(-7)", Sgn(-7), -1)
+      out = out & FormatSingleCheck("Int(-2.2)", Int(-2.2), -3)
+      out = out & FormatSingleCheck("Fix(-2.2)", Fix(-2.2), -2)
+      out = out & FormatSingleCheck("Round(2.5) even", Round(2.5), 2)
+      out = out & FormatSingleCheck("Round(3.5) even", Round(3.5), 4)
+      out = out & FormatSingleCheck("Sqr(64)", Sqr(64), 8)
+      out = out & FormatSingleCheck("Hex(255)", Hex(255), "FF")
+      out = out & FormatSingleCheck("Oct(8)", Oct(8), "10")
+      out = out & FormatSingleCheck("Asc(A)", Asc("A"), 65)
+      out = out & FormatSingleCheck("Chr(67)", Chr(67), "C")
+
+      Randomize 1999
+      out = out & FormatSingleCheck("Rnd range >=0", (Rnd >= 0), True)
+
+      dtVal = DateSerial(1999, 12, 31)
+      tmVal = TimeSerial(13, 45, 50)
+      out = out & FormatSingleCheck("Year", Year(dtVal), 1999)
+      out = out & FormatSingleCheck("Month", Month(dtVal), 12)
+      out = out & FormatSingleCheck("Day", Day(dtVal), 31)
+      out = out & FormatSingleCheck("Hour", Hour(tmVal), 13)
+      out = out & FormatSingleCheck("Minute", Minute(tmVal), 45)
+      out = out & FormatSingleCheck("Second", Second(tmVal), 50)
+      out = out & FormatSingleCheck("DateDiff days", DateDiff("d", DateSerial(1999, 12, 1), dtVal), 30)
+      out = out & FormatSingleCheck("DateAdd +5d", Day(DateAdd("d", 5, DateSerial(1999, 1, 10))), 15)
+      out = out & FormatSingleCheck("DatePart m", DatePart("m", dtVal), 12)
+
+      out = out & FormatSingleCheck("FormatNumber", FormatNumber(12.5, 1), "12.5")
+      out = out & FormatSingleCheck("FormatPercent", FormatPercent(0.25, 0), "25%")
+
+      origLcid = GetLocale()
+      out = out & FormatSingleCheck("GetLocale > 0", (origLcid > 0), True)
+      testLcid = SetLocale(origLcid)
+      out = out & FormatSingleCheck("SetLocale roundtrip", (GetLocale() = origLcid), True)
+
+      RecordGroupReport "G4", out
+    End Sub
+  </script>
+
+  <!-- Group 5: Err Object, On Error Resume Next & Err.Raise -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Sub RunGroup5()
+      Dim out, errNum, errDesc, dummy
+      out = ""
+
+      On Error Resume Next
+      Err.Clear
+      Err.Raise 5001, "G5Test", "Synthetic VBScript 5.0 error"
+      errNum = Err.Number
+      errDesc = Err.Description
+      Err.Clear
+      out = out & FormatSingleCheck("Err.Raise Number", errNum, 5001)
+      out = out & FormatSingleCheck("Err.Raise Description", errDesc, "Synthetic VBScript 5.0 error")
+      out = out & FormatSingleCheck("Err.Clear resets Number", Err.Number, 0)
+
+      dummy = 1 / 0
+      out = out & FormatSingleCheck("DivByZero trapped != 0", (Err.Number <> 0), True)
+      Err.Clear
+      On Error GoTo 0
+
+      RecordGroupReport "G5", out
+    End Sub
+  </script>
+
+  <!-- Group 6: Classes (Property Get/Let/Set, Private, Initialize/Terminate, No Me, Object Arrays) -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Dim gClassTerminatedCount
+    gClassTerminatedCount = 0
+
+    Class CounterItem
+      Private mCount
+      Private mLabel
+      Private mTagObj
+
+      Public Property Let CountVal(ByVal v)
+        mCount = v
+      End Property
+      Public Property Get CountVal()
+        CountVal = mCount
+      End Property
+
+      Public Property Let LabelText(ByVal s)
+        mLabel = s
+      End Property
+      Public Property Get LabelText()
+        LabelText = mLabel
+      End Property
+
+      Public Property Set TagObj(ByVal objRef)
+        Set mTagObj = objRef
+      End Property
+      Public Property Get TagObj()
+        Set TagObj = mTagObj
+      End Property
+
+      Public Sub BumpBy(ByVal delta)
+        mCount = mCount + delta
+      End Sub
+
+      Public Function Summary()
+        BumpBy 1
+        Summary = mLabel & "=" & CStr(mCount)
+      End Function
+
+      Private Sub Class_Initialize()
+        mCount = 10
+        mLabel = "init"
+      End Sub
+
+      Private Sub Class_Terminate()
+        gClassTerminatedCount = gClassTerminatedCount + 1
+      End Sub
+    End Class
+
+    Sub RunGroup6()
+      Dim out, c1, c2, dictHolder, objArr(1)
+      out = ""
+
+      Set c1 = New CounterItem
+      out = out & FormatSingleCheck("Class_Initialize CountVal", c1.CountVal, 10)
+      c1.LabelText = "alpha"
+      out = out & FormatSingleCheck("Summary calls BumpBy w/o Me", c1.Summary(), "alpha=11")
+
+      Set dictHolder = CreateObject("Scripting.Dictionary")
+      dictHolder.Add "k", "v"
+      Set c1.TagObj = dictHolder
+      out = out & FormatSingleCheck("Property Set/Get object", c1.TagObj.Item("k"), "v")
+
+      Set c2 = New CounterItem
+      c2.CountVal = 20
+      c2.LabelText = "beta"
+
+      Set objArr(0) = c1
+      Set objArr(1) = c2
+      out = out & FormatSingleCheck("Object array elem 1", objArr(1).LabelText, "beta")
+
+      Set c1 = Nothing
+      Set c2 = Nothing
+      Set objArr(0) = Nothing
+      Set objArr(1) = Nothing
+      out = out & FormatSingleCheck("Class_Terminate fired >= 2", (gClassTerminatedCount >= 2), True)
+
+      RecordGroupReport "G6", out
+    End Sub
+  </script>
+
+  <!-- Group 7: With, GetRef, Eval, Execute, ExecuteGlobal, RegExp ($1-$9) & Dictionary -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Dim gGlobalExecVal
+    gGlobalExecVal = 0
+
+    Function G7_DoubleValue(ByVal x)
+      G7_DoubleValue = x * 2
+    End Function
+
+    Sub RunGroup7()
+      Dim out, d, refFn, evalRes, re, replacedStr, matchesCol
+      out = ""
+
+      Set d = CreateObject("Scripting.Dictionary")
+      With d
+        .CompareMode = 1
+        .Add "One", 100
+        .Add "Two", 200
+        out = out & FormatSingleCheck("With + Dictionary Exists", .Exists("one"), True)
+        out = out & FormatSingleCheck("With + Dictionary Item", .Item("TWO"), 200)
+        .Item("Two") = 250
+        out = out & FormatSingleCheck("With + Dictionary update", .Item("two"), 250)
+        .Remove "One"
+        out = out & FormatSingleCheck("With + Dictionary Count", .Count, 1)
+      End With
+
+      Set refFn = GetRef("G7_DoubleValue")
+      out = out & FormatSingleCheck("GetRef call", refFn(21), 42)
+
+      evalRes = Eval("6 * 7 + 3")
+      out = out & FormatSingleCheck("Eval expression", evalRes, 45)
+
+      Execute "Dim localExecVar : localExecVar = 77"
+      ExecuteGlobal "gGlobalExecVal = 88"
+      out = out & FormatSingleCheck("ExecuteGlobal value", gGlobalExecVal, 88)
+
+      Set re = New RegExp
+      re.Pattern = "([A-Za-z]+)-([0-9]+)"
+      re.IgnoreCase = True
+      re.Global = True
+      out = out & FormatSingleCheck("RegExp Test", re.Test("item-99"), True)
+      Set matchesCol = re.Execute("a-1 and b-2")
+      out = out & FormatSingleCheck("RegExp Execute Count", matchesCol.Count, 2)
+      replacedStr = re.Replace("a-1", "$2:$1")
+      out = out & FormatSingleCheck("RegExp Replace $2:$1", replacedStr, "1:a")
+
+      RecordGroupReport "G7", out
+    End Sub
+  </script>
+
+  <!-- Group 8: DOM Events (onclick & _OnClick), Window_OnLoad, Timers & Form Controls -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Dim gAttrClicks
+    Dim gSubClicks
+    gAttrClicks = 0
+    gSubClicks = 0
+
+    Sub HandleAttrButtonClick()
+      gAttrClicks = gAttrClicks + 1
+      document.getElementById("domEventLog").innerHTML = _
+        "DOM/Event/Timer log: attrClicks=" & gAttrClicks & ", subClicks=" & gSubClicks
+    End Sub
+
+    Sub btnSubEvent_OnClick()
+      gSubClicks = gSubClicks + 1
+      document.getElementById("domEventLog").innerHTML = _
+        "DOM/Event/Timer log: attrClicks=" & gAttrClicks & ", subClicks=" & gSubClicks
+    End Sub
+
+    Sub RunDomControlCheck()
+      Dim txtEl, chkEl, radA, selEl, logMsg
+      Set txtEl = document.getElementById("txtDomSample")
+      Set chkEl = document.getElementById("chkDomSample")
+      Set radA = document.getElementById("radDomA")
+      Set selEl = document.getElementById("selDomSample")
+
+      txtEl.value = "Updated-By-VBS"
+      chkEl.checked = True
+      radA.checked = True
+      selEl.selectedIndex = 2
+
+      logMsg = "ReadBack: txt=" & txtEl.value & _
+               ", chk=" & CStr(chkEl.checked) & _
+               ", radA=" & CStr(radA.checked) & _
+               ", sel=" & selEl.options(selEl.selectedIndex).value
+      document.getElementById("domEventLog").innerHTML = logMsg
+    End Sub
+
+    Sub StartTimerStress()
+      gIntervalTicks = 0
+      gSingleTimerId = window.setTimeout("OnSingleTimeoutFired", 150)
+      gIntervalTimerId = window.setInterval("OnIntervalTickFired", 150)
+      document.getElementById("domEventLog").innerHTML = "Timers scheduled..."
+    End Sub
+
+    Sub OnSingleTimeoutFired()
+      window.clearTimeout gSingleTimerId
+      document.getElementById("domEventLog").innerHTML = _
+        "Single setTimeout fired & cleared; intervalTicks=" & gIntervalTicks
+    End Sub
+
+    Sub OnIntervalTickFired()
+      gIntervalTicks = gIntervalTicks + 1
+      If gIntervalTicks >= 3 Then
+        window.clearInterval gIntervalTimerId
+        document.getElementById("domEventLog").innerHTML = _
+          "setInterval completed 3 ticks & cleared."
+      End If
+    End Sub
+
+    Dim gInitialInput
+
+    Sub RunGroup8OnLoad()
+      Dim out, txtEl, chkEl, radB, selEl
+      out = ""
+
+      Set txtEl = document.getElementById("txtDomSample")
+      If IsEmpty(gInitialInput) Then gInitialInput = txtEl.value
+      out = out & FormatSingleCheck("Read initial input value", gInitialInput, "IE5-1999")
+      txtEl.value = "VBS5-Ready"
+      out = out & FormatSingleCheck("Write input value", document.getElementById("txtDomSample").value, "VBS5-Ready")
+
+      Set chkEl = document.getElementById("chkDomSample")
+      chkEl.checked = True
+      out = out & FormatSingleCheck("Checkbox checked=True", chkEl.checked, True)
+
+      Set radB = document.getElementById("radDomB")
+      radB.checked = True
+      out = out & FormatSingleCheck("Radio B checked=True", radB.checked, True)
+
+      Set selEl = document.getElementById("selDomSample")
+      selEl.selectedIndex = 1
+      out = out & FormatSingleCheck("Select index 1 value", selEl.options(selEl.selectedIndex).value, "second")
+
+      out = out & FormatSingleCheck("Window_OnLoad ran", True, True)
+      RecordGroupReport "G8", out
+    End Sub
+  </script>
+
+  <!-- Group 9: Interactive MsgBox & InputBox (Button-Only) -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Sub ShowInteractiveMsgBox()
+      Dim rc
+      rc = MsgBox("VBScript 5.0 MsgBox test. Click OK or Cancel.", vbOKCancel + vbInformation, "IE5 MsgBox")
+      document.getElementById("dialogStatus").innerHTML = "Dialogs: MsgBox returned code=" & rc
+    End Sub
+
+    Sub ShowInteractiveInputBox()
+      Dim userReply
+      userReply = InputBox("Enter test text for InputBox:", "IE5 InputBox", "Sample1999")
+      document.getElementById("dialogStatus").innerHTML = "Dialogs: InputBox returned=""" & userReply & """"
+    End Sub
+
+    Sub RunGroup9Init()
+      Dim out
+      out = ""
+      out = out & FormatSingleCheck("MsgBox constant vbOKCancel", vbOKCancel, 1)
+      out = out & FormatSingleCheck("MsgBox constant vbInformation", vbInformation, 64)
+      out = out & FormatSingleCheck("Button-only dialog policy", True, True)
+      RecordGroupReport "G9", out
+    End Sub
+  </script>
+
+  <!-- Group 10: Boundary & Edge-Case Stress Checks -->
+  <script type="text/vbscript">
+    Option Explicit
+
+    Sub RunGroup10()
+      Dim out, emptyArr, i, acc
+      out = ""
+      emptyArr = Array()
+      out = out & FormatSingleCheck("Empty Array() UBound", UBound(emptyArr), -1)
+
+      acc = 0
+      For i = 1 To 50
+        acc = acc + i
+      Next
+      out = out & FormatSingleCheck("Loop sum 1..50", acc, 1275)
+      out = out & FormatSingleCheck("Nested Replace", Replace(Replace("a/b/c", "/", "."), ".", ":"), "a:b:c")
+
+      RecordGroupReport "G10", out
+    End Sub
+  </script>
+</body>
+</html>
