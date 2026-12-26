@@ -7293,6 +7293,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return true;
         }
 
+        using var timing = Retro96.DebugLog.Time("reflow");
         float zoom = Math.Max(0.25f, _layoutZoom);
         var states = new (bool Vertical, bool Horizontal)[]
         {
@@ -7311,11 +7312,19 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             var vp = GetLayoutViewportSizeForScrollbarState(state.Vertical, state.Horizontal, zoom);
             if (vp.Width <= 0 || vp.Height <= 0) continue;
 
-            try { Engine.Css.StyleResolver.Resolve(_document, vp.Width); }
+            try
+            {
+                using (Retro96.DebugLog.Time("reflow-style"))
+                    Engine.Css.StyleResolver.Resolve(_document, vp.Width);
+            }
             catch { /* keep the document's current computed styles */ }
 
             LayoutBox candidate;
-            try { candidate = LayoutEngineApi.BuildLayoutTree(_document, vp.Width, vp.Height); }
+            try
+            {
+                using (Retro96.DebugLog.Time("reflow-layout"))
+                    candidate = LayoutEngineApi.BuildLayoutTree(_document, vp.Width, vp.Height);
+            }
             catch { continue; }
             stableIsLatest = false;
 
