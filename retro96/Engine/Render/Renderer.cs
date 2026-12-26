@@ -4907,14 +4907,16 @@ public class Renderer : IDisposable
         }
         else
         {
+            using (var well = CreateFillPaint(face))
+                g.FillRectangle(well, x, y, size, size);
             PaintSunkenRect(g, controlRect, 2, face);
             if (isChecked)
             {
                 using var checkPen = CreateStrokePaint(controlColor, 2f, antialias: false);
-                g.DrawLine(checkPen, x + size * 0.2f, y + size * 0.5f,
-                    x + size * 0.42f, y + size * 0.72f);
-                g.DrawLine(checkPen, x + size * 0.42f, y + size * 0.72f,
-                    x + size * 0.82f, y + size * 0.25f);
+                g.DrawLine(checkPen, x + size * 0.25f, y + size * 0.48f,
+                    x + size * 0.43f, y + size * 0.66f);
+                g.DrawLine(checkPen, x + size * 0.43f, y + size * 0.66f,
+                    x + size * 0.75f, y + size * 0.32f);
             }
         }
     }
