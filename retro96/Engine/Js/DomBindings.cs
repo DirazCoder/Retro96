@@ -825,6 +825,48 @@ public static class DomBindings
             return JsValue.Undefined;
         }));
 
+        // window.execScript(code [, language]) — IE4+. Executes code in the
+        // chosen engine: JScript/JavaScript through THIS interpreter,
+        // VBScript/VBS through the canvas's VBS session hook. Returns null
+        // (the real API returns Nothing in VBScript / undefined in JScript).
+        w.Set("execScript", Fn(scope, "execScript", (self, args) =>
+        {
+            string code = args.Length > 0 ? args[0].ToJsString() : "";
+            string language = args.Length > 1 ? args[1].ToJsString().ToLowerInvariant() : "jscript";
+            if (code.Length == 0) return JsValue.Null;
+            if (language is "vbscript" or "vbs")
+            {
+                var doc = state?.Document;
+                if (doc != null) canvas.RunVbsScript(doc, code, state?.Interpreter);
+                return JsValue.Null;
+            }
+            if (language is "javascript" or "jscript" or "ecmascript" or "")
+            {
+                state?.Interpreter?.ExecuteString(code);
+                return JsValue.Null;
+            }
+            return JsValue.Null;   // unknown language: ignored, as IE did
+        }));
+
+        // window.print() — routed to the shell; headless stubs no-op.
+        w.Set("print", Fn(scope, "print", (self, args) =>
+        {
+            canvas.PrintDocument();
+            return JsValue.Undefined;
+        }));
+
+        // window.blur()/focus() — move the shell window's input focus.
+        w.Set("blur", Fn(scope, "blur", (self, args) =>
+        {
+            canvas.WindowBlur();
+            return JsValue.Undefined;
+        }));
+        w.Set("focus", Fn(scope, "focus", (self, args) =>
+        {
+            canvas.WindowFocus();
+            return JsValue.Undefined;
+        }));
+
         // window.opener — null unless this window itself was opened by
         // script (the shell does not wire opener back into the DOM
         // bindings; documented limitation).
@@ -1356,6 +1398,38 @@ public static class DomBindings
 
         // createElement was not part of the IE3 DOM surface, and Navigator 4
         // exposed no DOM1 factory either.
+        // IE5 document.createStyleSheet([url[, index]]) — inserts LINK/STYLE
+        // and returns the element wrapper (the engine resolves styles at
+        // layout; a real styleSheet object surface isn't reachable).
+        d.Set("createStyleSheet", Fn(scope, "createStyleSheet", (self, args) =>
+        {
+            string? href = args.Length > 0 && args[0].Type == JsType.String && args[0].GetString().Length > 0
+                ? args[0].GetString() : null;
+            var styleEl = new DomElement(href != null ? "link" : "style");
+            if (href != null)
+            {
+                styleEl.SetAttr("rel", "stylesheet");
+                styleEl.SetAttr("href", href);
+            }
+            var head = doc.ElementDescendants().FirstOrDefault(e => e.TagName == "head");
+            var mount = head ?? doc.Children.OfType<DomElement>().FirstOrDefault();
+            if (mount != null)
+                mount.AppendChild(styleEl);
+            else
+                doc.AppendChild(styleEl);
+            state?.RequestReflow("createStyleSheet");
+            return JsValue.FromObject(WrapElement(styleEl, state));
+        }));
+
+        // IE5 elementFromPoint(x, y) — layout hit-test.
+        d.Set("elementFromPoint", Fn(scope, "elementFromPoint", (self, args) =>
+        {
+            float x = args.Length > 0 ? (float)args[0].ToNumber() : 0;
+            float y = args.Length > 1 ? (float)args[1].ToNumber() : 0;
+            var hit = canvas?.ElementFromPoint(doc, x, y);
+            return hit == null ? JsValue.Null : JsValue.FromObject(WrapElement(hit, state));
+        }));
+
         if (BrowserRuntime.SupportsGetElementById)
             d.Set("createElement", Fn(scope, "createElement", (self, args) =>
         {
@@ -2858,6 +2932,39 @@ public static class DomBindings
                     }, _scope, "detachEvent"));
                 if (string.Equals(name, "insertAdjacentText", StringComparison.OrdinalIgnoreCase))
                     return MakeInsertAdjacentTextFunction();
+
+                // click() — synthetic click dispatch (IE4+): fires the
+                // element's onclick chain through the interpreter.
+                if (string.Equals(name, "click", StringComparison.OrdinalIgnoreCase))
+                    return JsValue.FromFunction(new JsFunction((self, args) =>
+                    {
+                        _state?.Interpreter?.FireEvent(_element, "onclick");
+                        return JsValue.Undefined;
+                    }, _scope, "click"));
+
+                // setCapture()/releaseCapture() — IE5 mouse capture: the
+                // capture target receives all mouse events until release.
+                if (string.Equals(name, "setCapture", StringComparison.OrdinalIgnoreCase))
+                    return JsValue.FromFunction(new JsFunction((self, args) =>
+                    {
+                        var owner = _element.OwnerDocument();
+                        if (owner != null) owner.MouseCaptureElement = _element;
+                        return JsValue.Undefined;
+                    }, _scope, "setCapture"));
+                if (string.Equals(name, "releaseCapture", StringComparison.OrdinalIgnoreCase))
+                    return JsValue.FromFunction(new JsFunction((self, args) =>
+                    {
+                        var owner = _element.OwnerDocument();
+                        if (owner != null && ReferenceEquals(owner.MouseCaptureElement, _element))
+                            owner.MouseCaptureElement = null;
+                        return JsValue.Undefined;
+                    }, _scope, "releaseCapture"));
+
+                // runtimeStyle — IE5: a per-element writable style overlay;
+                // writes win over inline style until the property clears.
+                if (name == "runtimeStyle" && !Properties.ContainsKey("runtimeStyle"))
+                    Properties["runtimeStyle"] = JsValue.FromObject(
+                        new InlineStyleObject(_element, _canvas, _scope, _state));
                 if (name == "currentStyle" && !Properties.ContainsKey("currentStyle"))
                     Properties["currentStyle"] = JsValue.FromObject(new CurrentStyleObject(_element, _canvas));
                 if (name == "uniqueID" && _state != null)
