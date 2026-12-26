@@ -664,6 +664,17 @@ public static class LayoutEngine
             case "canvas":
                 return BoxType.Replaced;
 
+            // VML vector shapes (IE5, urn:schemas-microsoft-com:vml): the
+            // geometry comes from attributes + the style attr, painted by
+            // the renderer — replaced-box layout is exactly right.
+            case "v:rect":
+            case "v:roundrect":
+            case "v:oval":
+            case "v:line":
+            case "v:shape":
+            case "v:group":
+                return BoxType.Replaced;
+
             case "iframe":
                 return BoxType.Frame;
         }
