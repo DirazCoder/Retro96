@@ -10,9 +10,8 @@ namespace Retro96.Engine.Vbs;
 /// Global; methods Test(s), Replace(s, replacement) and Execute(s) →
 /// Matches collection of Match objects (Value / FirstIndex / Length).
 ///
-/// Era notes: Replace expands $1-style groups and also $&amp; and friends.
-/// Microsoft documents the latter as 5.5; accepting them is deliberate.
-/// SubMatches (5.5) is absent. FirstIndex is 0-based, as in the real engine.
+/// Era notes: Replace expands $1..$9 only; $&amp; and friends are 5.5 and stay
+/// literal. SubMatches (5.5) is absent. FirstIndex is 0-based, as in the real engine.
 ///
 /// Pages get an instance in two ways:
 ///   - `Set re = New RegExp` — the intrinsic construction this engine adds,
@@ -144,6 +143,14 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
         }
     }
 
+    // A $n with no matching group stays as typed.
+    private static string ExpandGroups(string replacement, Match match) =>
+        Regex.Replace(replacement, @"\$([1-9])", token =>
+        {
+            int group = token.Groups[1].Value[0] - '0';
+            return group < match.Groups.Count ? match.Groups[group].Value : token.Value;
+        });
+
     private static string ArgString(VbsVariant[] args, int i)
     {
         if (i >= args.Length)
@@ -195,7 +202,7 @@ public sealed class VbsRegExpObject : IVbsDispatchObject
             var re = Compile();
             // Count 1 unless Global, per the 5.0 docs.
             result = VbsVariant.Of(RunRegex(() => re.Replace(s,
-                m => Js.JsRegex.Substitute(repl, s, Js.JsRegex.FromNet(m, s)),
+                m => ExpandGroups(repl, m),
                 Global ? -1 : 1)));
             return true;
         }
