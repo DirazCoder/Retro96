@@ -4912,13 +4912,19 @@ public class Renderer : IDisposable
             PaintSunkenRect(g, controlRect, 2, face);
             if (isChecked)
             {
-                // the Windows 9x tick: seven 3px-tall columns on a 13px box
-                using var tick = CreateFillPaint(controlColor, antialias: false);
+                // a filled outline, so the diagonals stay smooth when zoomed
+                using var tick = CreateFillPaint(controlColor);
                 float unit = size / 13f;
-                ReadOnlySpan<int> tops = [2, 3, 4, 3, 2, 1, 0];
-                for (int column = 0; column < tops.Length; column++)
-                    g.FillRectangle(tick, x + (3 + column) * unit,
-                        y + (3 + tops[column]) * unit, unit, 3 * unit);
+                using var builder = new SKPathBuilder();
+                builder.MoveTo(x + 3f * unit, y + 5.5f * unit);
+                builder.LineTo(x + 5.25f * unit, y + 7.75f * unit);
+                builder.LineTo(x + 10f * unit, y + 3f * unit);
+                builder.LineTo(x + 10f * unit, y + 5.5f * unit);
+                builder.LineTo(x + 5.25f * unit, y + 10.25f * unit);
+                builder.LineTo(x + 3f * unit, y + 8f * unit);
+                builder.Close();
+                using var path = builder.Detach();
+                g.Canvas.DrawPath(path, tick);
             }
         }
     }
