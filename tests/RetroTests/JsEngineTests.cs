@@ -414,6 +414,25 @@ public class JsEngineTests
     }
 
     [Fact]
+    public void MonospaceClockTickSkipsDocumentReflow()
+    {
+        var page = new PageHarness();
+        page.LoadHtml("<html><body><div id='clock' style='font-family:Courier'>" +
+                      "12d 03h<br>41s</div></body></html>");
+        InlineLayout.SetFontCache(LayoutHarness.Fonts);
+        StyleResolver.Resolve(page.Document, 800);
+        page.Canvas.RootBox = LayoutEngine.BuildLayoutTree(page.Document, 800, 600);
+        page.Canvas.Log.Reflows = 0;
+
+        page.Eval("document.getElementById('clock').innerHTML = '12d 03h<br>42s';");
+
+        var clock = page.Document.ElementDescendants().Single(e => e.GetAttr("id") == "clock");
+        Check.That(page.Canvas.Log.Reflows == 0 && clock.InnerText.Contains("42s"),
+            "same-shape monospace text is patched in place",
+            page.Canvas.Log.Reflows.ToString());
+    }
+
+    [Fact]
     public void BlinkingInlineSpanSkipsDocumentReflow()
     {
         var page = new PageHarness();

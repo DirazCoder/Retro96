@@ -383,6 +383,69 @@ public sealed class DocumentBindingsState
         return !v.Contains(' ');
     }
 
+    /// <summary>Swaps the characters of a monospace text block in place when the
+    /// new content is the same shape: same text and br nodes, same spaces in the
+    /// same places. Nothing can move, so layout is left alone (ticking clocks).</summary>
+    public bool TryPatchMonospaceText(DomElement element, IReadOnlyList<DomNode> replacement)
+    {
+        if (_reflowPending || Interpreter is not { IsExecuting: true } ||
+            element.Style is not { TextTransform: TextTransform.None } style ||
+            element.LayoutBox is not { } root ||
+            element.Children.Count != replacement.Count ||
+            !style.FontFamily.Any(family =>
+                family.Contains("mono", StringComparison.OrdinalIgnoreCase) ||
+                family.Contains("courier", StringComparison.OrdinalIgnoreCase)))
+            return false;
+
+        var before = new System.Text.StringBuilder();
+        var after = new System.Text.StringBuilder();
+        var texts = new List<(DomText Shown, string Next)>();
+        for (int i = 0; i < replacement.Count; i++)
+        {
+            if (element.Children[i] is DomElement { TagName: "br" } &&
+                replacement[i] is DomElement { TagName: "br" })
+                continue;
+            if (element.Children[i] is not DomText shown || replacement[i] is not DomText next ||
+                shown.Data.Length != next.Data.Length)
+                return false;
+            for (int c = 0; c < next.Data.Length; c++)
+            {
+                char was = shown.Data[c], now = next.Data[c];
+                if (char.IsWhiteSpace(was) || char.IsWhiteSpace(now))
+                {
+                    if (was != now) return false;
+                    continue;
+                }
+                if (was > '~' || now > '~') return false;
+                before.Append(was);
+                after.Append(now);
+            }
+            texts.Add((shown, next.Data));
+        }
+
+        var boxes = new List<Retro96.Engine.Layout.LayoutBox>();
+        void Collect(Retro96.Engine.Layout.LayoutBox box)
+        {
+            if (ReferenceEquals(box.Element, element) && box.TextRun != null) boxes.Add(box);
+            foreach (var child in box.Children) Collect(child);
+        }
+        Collect(root);
+
+        // The painted runs must spell exactly the old text, or the mapping is a guess.
+        string painted = string.Concat(boxes.SelectMany(box => box.TextRun!)
+            .Where(c => !char.IsWhiteSpace(c)));
+        if (painted != before.ToString()) return false;
+
+        int index = 0;
+        foreach (var box in boxes)
+            box.TextRun = string.Concat(box.TextRun!.Select(c =>
+                char.IsWhiteSpace(c) ? c : after[index++]));
+        foreach (var (shown, next) in texts)
+            shown.Data = next;
+        Canvas?.RequestRerender();
+        return true;
+    }
+
     public bool TryUpdateFixedWidthText(DomElement element, DomText textNode, string newText)
     {
         if (_reflowPending || Interpreter is not { IsExecuting: true })
@@ -4367,6 +4430,9 @@ public static class DomBindings
                     oldText.Data = newText.Data;
                     return;
                 }
+
+                if (_state?.TryPatchMonospaceText(_element, source) == true)
+                    return;
 
                 foreach (var oldChild in _element.Children.ToList())
                     _element.RemoveChild(oldChild);
