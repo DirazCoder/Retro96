@@ -372,9 +372,10 @@ public sealed class Font : IDisposable
             BaselineSnap = legacyRaster,
             EmbeddedBitmaps = legacyRaster,
             ForceAutoHinting = legacyRaster,
-            // Whole-pixel advances drew 11px Courier at 7px per character
-            // instead of 6.6px, so lines ran wider than in other browsers.
+            // Hinted advances round to whole pixels (7px instead of 6.6px for
+            // 11px Courier), so lines run wider than in other browsers.
             Subpixel = true,
+            LinearMetrics = true,
         };
 
         // IE-era GDI text was noticeably darker than a modern grayscale
