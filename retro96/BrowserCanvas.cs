@@ -168,8 +168,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // <marquee>/<blink> and animated GIFs stay on the GPU fast path: cached
     // display lists are preserved and only animated content is replayed. The cadence
     // follows the refresh rate of the display hosting this control rather than
-    // being hard-coded to 60 Hz. WinForms timers are only a scheduling hint;
-    // the GL surface's normal presentation remains responsible for VSync.
+    // being hard-coded to 60 Hz. WinForms timers are only a scheduling hint, and
+    // presentation does not wait for VSync.
     private readonly Timer _animationTimer = new() { Interval = 16 };
     private double _animationFramePeriodMs = 1000.0 / 60.0;
     private long _animationNextDueTicks;
@@ -4169,13 +4169,15 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 var context = Context;
                 if (context != null)
-                    context.SwapInterval = 1;
+                    // No vsync wait: it blocks the UI thread, which also runs page scripts.
+                    // DWM composites a windowed surface, so this should not tear.
+                    context.SwapInterval = 0;
                 _vsyncConfigured = true;
             }
             catch (Exception ex)
             {
                 _vsyncConfigured = true;
-                Retro96.DebugLog.WriteException("Enable browser canvas VSync", ex);
+                Retro96.DebugLog.WriteException("Disable browser canvas VSync", ex);
             }
         }
 
@@ -14313,7 +14315,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         // Follow the refresh cadence of the monitor hosting the canvas for
         // marquee, blink repaint work, and animated GIF sampling. The
-        // timer itself is not VSync; SKGLControl's presentation handles that.
+        // timer is not locked to VSync.
         // Stopwatch pacing compensates for the integer WinForms timer interval
         // so 120/144/165 Hz displays do not accumulate long-term drift.
         string currentDisplay = string.Empty;
