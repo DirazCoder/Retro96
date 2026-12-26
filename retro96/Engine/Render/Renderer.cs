@@ -153,6 +153,8 @@ public class Renderer : IDisposable
     /// <summary>Set by the canvas at 100% zoom and above; below that, aliased
     /// 1px rules could disappear altogether.</summary>
     internal static bool CrispRects;
+    // Page pictures are recorded at 1x, so snapping needs the replay scale.
+    internal static float DeviceScale = 1f;
 
     /// <summary>Animation clock seam. Null (default) means the real
     /// wall clock; tests pin it so marquee phases are deterministic and
@@ -3593,6 +3595,15 @@ public class Renderer : IDisposable
         BorderStyleValue style, Color color, BorderSide side,
         float nearCornerWidth, float farCornerWidth)
     {
+        // At 150% a 1px line covers 1 or 2 device pixels depending on where it
+        // falls, so plain borders are snapped to a whole number of them.
+        if (CrispRects && DeviceScale != 1f && style == BorderStyleValue.Solid &&
+            nearCornerWidth == 0f && farCornerWidth == 0f)
+        {
+            FillSnappedSide(g, rect, w, color, side);
+            return;
+        }
+
         using var clip = new Region(GetBorderPolygon(
             rect, w, side, nearCornerWidth, farCornerWidth));
         int state = g.Save();
@@ -3650,6 +3661,26 @@ public class Renderer : IDisposable
         finally
         {
             g.Restore(state);
+        }
+    }
+
+    private static void FillSnappedSide(
+        SkiaRenderContext g, RectangleF rect, float w, Color color, BorderSide side)
+    {
+        float scale = DeviceScale;
+        float Snap(float v) => MathF.Round(v * scale) / scale;
+        float thickness = MathF.Max(1f, MathF.Floor(w * scale)) / scale;
+
+        using var brush = CreateFillPaint(color);
+        if (side is BorderSide.Top or BorderSide.Bottom)
+        {
+            float y = side == BorderSide.Top ? Snap(rect.Top) : Snap(rect.Bottom) - thickness;
+            g.FillRectangle(brush, Snap(rect.Left), y, Snap(rect.Right) - Snap(rect.Left), thickness);
+        }
+        else
+        {
+            float x = side == BorderSide.Left ? Snap(rect.Left) : Snap(rect.Right) - thickness;
+            g.FillRectangle(brush, x, Snap(rect.Top), thickness, Snap(rect.Bottom) - Snap(rect.Top));
         }
     }
 

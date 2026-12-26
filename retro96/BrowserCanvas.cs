@@ -3925,6 +3925,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private SKPicture? GetRootDisplayList(GRContext? gpuContext = null)
     {
         Renderer.CrispRects = EffectiveZoom >= 1f;
+        Renderer.DeviceScale = EffectiveZoom;
         if (_displayListsDirty || _rootDisplayList == null)
         {
             _rootDisplayList?.Dispose();
