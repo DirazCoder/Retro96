@@ -1157,7 +1157,7 @@ public static class VbsBuiltins
             string prompt = Need1(a).ToStringVariant();
             int buttons = (int)L(a, 1, 0);
             string title = a.Length > 2 ? S(a[2]) : "";
-            var result = ctx.Host.MsgBox(prompt, (VbsMsgBoxButtons)buttons, title);
+            var result = ctx.Host.MsgBox(prompt, (VbsMsgBoxButtons)(buttons & 7), title);
             return VbsVariant.Of((int)result);
         };
 
