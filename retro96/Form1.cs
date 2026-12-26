@@ -839,6 +839,26 @@ public partial class Form1 : Form
     private void ResolveDocumentStyles(DomDocument document, float viewportWidth = 800f)
     {
         document.TextSizeScale = _textSizeScale;
+        // CSS expression() bodies run in the page's live JS interpreter —
+        // the same engine that ran the page scripts, with its sandbox limits
+        // (time cap, call depth, memory). Null when no interpreter is live.
+        ComputedStyle.ExpressionEvaluator =
+            _jsInterpreter != null && BrowserRuntime.ScriptingEnabled
+                ? body =>
+                  {
+                      try
+                      {
+                          var v = _jsInterpreter.ExecuteString("(" + body + ")");
+                          return v.Type == Engine.Js.JsType.String
+                              ? v.GetString()
+                              : v.ToJsString();
+                      }
+                      catch
+                      {
+                          return null;
+                      }
+                  }
+                : null;
         StyleResolver.Resolve(document, viewportWidth);
     }
 
