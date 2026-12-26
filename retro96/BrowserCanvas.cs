@@ -4071,8 +4071,25 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     }
                 }
 
-                renderer.RenderAnimatedBoxToCanvas(canvas, box, document, _fontCache!, _imageCache!,
-                    hoveredElement, blinkVisible, focusedElement, gpuContext);
+                if (box.Element?.Style?.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
+                {
+                    // Painting straight to the GL framebuffer drops path-clipped
+                    // borders, so a scroll box goes through an offscreen surface.
+                    var bounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
+                        box.BorderRect.Width, box.BorderRect.Height);
+                    using var recorder = new SKPictureRecorder();
+                    renderer.RenderAnimatedBoxToCanvas(recorder.BeginRecording(bounds), box, document,
+                        _fontCache!, _imageCache!, hoveredElement, blinkVisible, focusedElement,
+                        gpuContext);
+                    using var picture = recorder.EndRecording();
+                    int boxState = canvas.Save();
+                    canvas.ClipRect(bounds);
+                    DrawPictureViaViewport(canvas, picture, gpuContext);
+                    canvas.RestoreToCount(boxState);
+                }
+                else
+                    renderer.RenderAnimatedBoxToCanvas(canvas, box, document, _fontCache!, _imageCache!,
+                        hoveredElement, blinkVisible, focusedElement, gpuContext);
             }
             catch (Exception ex)
             {
