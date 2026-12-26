@@ -262,6 +262,11 @@ public partial class Form1 : Form
     internal BrowserCanvas PluginCanvas => _canvas;
 
     internal string? PluginCurrentUrl => _currentPageUrl;
+
+    /// <summary>History surface for the VBS window object (history.length,
+    /// history.go(0) reload): the real navigation history.</summary>
+    public int HistoryCount => _history.Count;
+    public string? HistoryCurrent => _history.Current;
     internal bool PluginDevMode => _settings.PluginDevMode;
 
     internal string PluginCurrentTitle => Text;
@@ -2998,6 +3003,11 @@ public partial class Form1 : Form
             var baseUrl = ParsedUrl.Parse(url);
 
             var (document, interpreter, state) = PrepareScripting(baseUrl, html);
+            // document.referrer: the page that linked here (tracked by the
+            // navigation start; "" when the user opened this page directly).
+            // The HTTP-success path sets this too — this covers file:// pages
+            // and every other render entry.
+            state.Referrer = _referrerUrl ?? "";
 
             // Local pages (file:// base) load their <link rel=stylesheet>
             // stylesheets here — the fetcher's own file:// branch used to
