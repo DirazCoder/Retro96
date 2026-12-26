@@ -459,16 +459,16 @@ public sealed class CompositedPageCache : IDisposable
                         Dirty = true,
                         DebugName = Describe(element),
                     };
-                    _chunks.Insert(slot, chunk);
+                    _chunks.Insert(Math.Min(slot, _chunks.Count), chunk);
                 }
                 else
                 {
                     chunk.Owner = box;
                     int existing = _chunks.IndexOf(chunk);
-                    if (existing != slot)
+                    if (existing != slot && existing >= 0)
                     {
                         _chunks.RemoveAt(existing);
-                        _chunks.Insert(slot, chunk);
+                        _chunks.Insert(Math.Min(slot, _chunks.Count), chunk);
                     }
                 }
                 slot++;
