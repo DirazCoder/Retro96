@@ -497,8 +497,8 @@ public static class InlineLayout
                     }
                     else if (type is "checkbox" or "radio")
                     {
-                        width = 16f;
-                        height = 16f;
+                        width = 13f;
+                        height = 13f;
                     }
                     return true;
                 }
@@ -1689,7 +1689,12 @@ public static class InlineLayout
 
             bool isFormControl = el != null &&
                 el.TagName is "input" or "select" or "button" or "textarea";
-            ascent = isFormControl ? height * 0.68f : height;
+            // Checkboxes and radios sit on the text baseline; other controls
+            // hang below it so their inner text lines up with the line's.
+            bool isToggle = el is { TagName: "input" } &&
+                el.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant()
+                    is "checkbox" or "radio";
+            ascent = isFormControl && !isToggle ? height * 0.68f : height;
             return;
         }
 

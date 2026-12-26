@@ -1033,7 +1033,7 @@ public static class LayoutEngine
                     {
                         box.Width = t switch
                         {
-                            "checkbox" or "radio" => 16f,
+                            "checkbox" or "radio" => 13f,
                             "submit" or "reset" or "button" => 80f,
                             "image" => 32f,
                             _ => 150f

@@ -1371,6 +1371,15 @@ public static class StyleResolver
             case "select":
                 style.FontFamily = ["Arial", "Helvetica", "sans-serif"];
                 style.Display = DisplayValue.InlineBlock;
+                if (elem.TagName == "input")
+                {
+                    string type = elem.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant();
+                    if (type is "checkbox" or "radio")
+                    {
+                        style.MarginTop = style.MarginBottom = style.MarginRight = 3f;
+                        style.MarginLeft = type == "radio" ? 5f : 4f;
+                    }
+                }
                 break;
             case "textarea":
                 style.FontFamily = ["Courier New", "monospace"];
