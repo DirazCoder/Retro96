@@ -236,6 +236,18 @@ public static class LayoutEngine
                     previousByElement.TryAdd(child.Element, child);
 
             // Same shape as the full path: regenerate, normalise, lay out.
+            // Publishing starts from a clean slate so elements that stop
+            // generating boxes (display:none, non-visual) lose their stale
+            // references; the reuse cache (LaidBox) is separate and
+            // unaffected, so adoption still works.
+            foreach (var e in document.ElementDescendants())
+            {
+                if (!ReferenceEquals(e, body))
+                {
+                    e.Box = null;
+                    e.LayoutBox = null;
+                }
+            }
             bodyBox.Children.Clear();
             var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width, adopting: true);
             NormaliseAndAttach(rawChildren, bodyBox);

@@ -3225,19 +3225,40 @@ public class EngineRegressionTests
             "paragraph and body boxes are published too");
         var oldPBox = p.LayoutBox;
 
-        // Re-layout reassigns a FRESH box (no stale geometry for JS reads).
+        // Re-layout reassigns a FRESH box (no stale geometry for JS reads)
+        // when a mutation happened — and under incremental layout a clean
+        // tree legitimately keeps its boxes (that reuse IS the feature).
         var root2 = LayoutEngine.BuildLayoutTree(doc, 800, 600);
-        Check.That(p.LayoutBox != null && !ReferenceEquals(p.LayoutBox, oldPBox),
-            "a new layout pass publishes a fresh box");
-        Check.That(ReferenceEquals(LayoutHarness.BoxOf(root2, p), p.LayoutBox),
-            "the fresh reference matches the new tree");
+        if (Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") != "0")
+        {
+            Check.That(ReferenceEquals(p.LayoutBox, oldPBox),
+                "incremental: a clean pass keeps the existing box (reuse)");
+            Check.That(ReferenceEquals(LayoutHarness.BoxOf(root2, p), p.LayoutBox),
+                "the kept reference matches the returned tree");
+        }
+        else
+        {
+            Check.That(p.LayoutBox != null && !ReferenceEquals(p.LayoutBox, oldPBox),
+                "a new layout pass publishes a fresh box");
+            Check.That(ReferenceEquals(LayoutHarness.BoxOf(root2, p), p.LayoutBox),
+                "the fresh reference matches the new tree");
+        }
 
         // An element whose box is DROPPED (display:none) loses its reference
-        // instead of keeping stale geometry.
-        div.Style!.Display = DisplayValue.None;
-        LayoutEngine.BuildLayoutTree(doc, 800, 600);
+        // instead of keeping stale geometry.  The style mutation must be
+        // visible to the invalidation system, so write it through the DOM
+        // attribute (the supported mutation surface) rather than poking the
+        // shared ComputedStyle object in place.
+        div.SetAttr("style", "width:180px;display:none");
+        // A style-attribute write is consumed by the style resolver (the
+        // canvas always resolves before relayout); layout then drops the
+        // box.  Incremental mode restyles inside the pass itself.
+        StyleResolver.Resolve(doc, 800);
+        var root3 = LayoutEngine.BuildLayoutTree(doc, 800, 600);
         Check.That(div.LayoutBox == null && div.Box == null,
             "display:none clears the stale box reference");
+        Check.That(LayoutHarness.BoxOf(root3, div) == null,
+            "display:none removes the box from the tree");
         Check.Done();
     }
 

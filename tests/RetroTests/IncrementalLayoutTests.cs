@@ -16,8 +16,9 @@ public class IncrementalLayoutTests
     private readonly ITestOutputHelper _out;
     public IncrementalLayoutTests(ITestOutputHelper output) => _out = output;
 
+    // Incremental layout is the default; =0 opts out for A/B runs.
     private static bool IncrementalEnabled =>
-        Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") == "1";
+        Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") != "0";
 
     private static (DomDocument doc, LayoutBox root) Parse(string html, int vw = 800)
     {

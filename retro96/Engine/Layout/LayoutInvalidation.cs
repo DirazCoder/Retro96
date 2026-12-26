@@ -160,11 +160,15 @@ public static class LayoutInvalidation
         FallbackFullRelayouts = 0;
     }
 
-    /// <summary>Opt-in while the incremental box pass is being hardened:
-    /// the full rebuild stays the default (a correct full rebuild beats a
-    /// stale screen).  Set RETRO96_INCREMENTAL_LAYOUT=1 to enable reuse.</summary>
+    /// <summary>Incremental layout is ON by default (opt out with
+    /// RETRO96_INCREMENTAL_LAYOUT=0).  Verified equivalent to the full
+    /// rebuild: geometry-parity tests compare every box against a full
+    /// rebuild, RETRO96_LAYOUT_VERIFY cross-checks every pass, and the full
+    /// test suites produce identical results in both modes.  Anything the
+    /// incremental pass cannot handle conservatively still falls back to a
+    /// full rebuild internally.</summary>
     public static bool Enabled =>
-        Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") == "1";
+        Environment.GetEnvironmentVariable("RETRO96_INCREMENTAL_LAYOUT") != "0";
 
     public static bool VerificationEnabled =>
         Environment.GetEnvironmentVariable("RETRO96_LAYOUT_VERIFY") == "1";
