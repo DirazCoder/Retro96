@@ -26,6 +26,12 @@ internal sealed class VbsClass
     public VbsProcedure? Initialize { get; private set; }
     public VbsProcedure? Terminate { get; private set; }
 
+    /// <summary>The 'Public Default' member: a default Function (no-arg or
+    /// parameterised) or a default Property. Exactly one per class (era
+    /// rule); duplicates raise at build time.</summary>
+    public VbsClassMethod? DefaultMethod { get; private set; }
+    public VbsClassProperty? DefaultProperty { get; private set; }
+
     private VbsClass() { }
 
     public static VbsClass Build(VbsClassStatement decl)
@@ -74,7 +80,15 @@ internal sealed class VbsClass
                     {
                         if (cls.Properties.ContainsKey(m.Name) || !declaredNames.Add(m.Name))
                             Duplicate(m.Name, m.Line);
-                        cls.Methods[m.Name] = new VbsClassMethod(proc, m.IsPublic);
+                        var methodSlot = new VbsClassMethod(proc, m.IsPublic);
+                        cls.Methods[m.Name] = methodSlot;
+                        if (m.IsDefault)
+                        {
+                            if (cls.DefaultMethod != null || cls.DefaultProperty != null)
+                                throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError,
+                                    "A class can have only one Default member", m.Line, 1);
+                            cls.DefaultMethod = methodSlot;
+                        }
                     }
                     break;
                 }
@@ -95,6 +109,16 @@ internal sealed class VbsClass
                     var proc = new VbsProcedure(p.Name, p.Kind == VbsPropertyKind.Get,
                         p.Params.Select(pr => (pr.Name, pr.ByVal)).ToList(), p.Body.ToList());
                     var slot = new VbsClassMethod(proc, p.IsPublic);
+                    if (p.IsDefault)
+                    {
+                        if (p.Kind != VbsPropertyKind.Get)
+                            throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError,
+                                "'Default' must mark a Function or Property Get", p.Line, 1);
+                        if (cls.DefaultMethod != null || cls.DefaultProperty != null)
+                            throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError,
+                                "A class can have only one Default member", p.Line, 1);
+                        cls.DefaultProperty = prop;
+                    }
                     switch (p.Kind)
                     {
                         case VbsPropertyKind.Get:
@@ -294,6 +318,17 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsInvokeWithCells,
             result = _interpreter.InvokeMethod(m.Proc, args, this);
             return true;
         }
+        // The era's default-call idiom obj(args): the interpreter ALSO
+        // surfaces 'CALL'/'INDEX' probes through here with a member name;
+        // when no named member matches, the default member takes the call.
+        if (name.Equals("CALL", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("INDEX", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("[DEFAULT]", StringComparison.OrdinalIgnoreCase))
+        {
+            var plain = args.Select(a => a?.Value ?? VbsVariant.Empty).ToArray();
+            if (TryInvokeDefault(plain, out result))
+                return true;
+        }
         return false;
     }
 
@@ -314,10 +349,62 @@ public sealed class VbsClassInstance : IVbsDispatchObject, IVbsInvokeWithCells,
 
     // No default property (the 5.0 Default keyword is deliberately omitted)
     // and no enumeration.
-    public bool TryGetDefault(out VbsVariant value) { value = default; return false; }
-    public bool TrySetDefault(VbsVariant value) => false;
+    // ── 'Public Default' dispatch (VBScript 5.0) ─────────────────────────
+    // A default Function or Property Get answers implicit reads and calls;
+    // a same-named Property Let/Set answers implicit writes.
+
+    public bool TryGetDefault(out VbsVariant value)
+    {
+        // No-arg read: default Function/Get invoked with no arguments.
+        if (_class.DefaultMethod is { } fn && CanAccess(fn.IsPublic) &&
+            fn.Proc.Params.Count == 0)
+        {
+            value = _interpreter.InvokeMethod(fn.Proc, Array.Empty<VbsVariant>(), this);
+            return true;
+        }
+        if (_class.DefaultProperty?.Get is { } get &&
+            CanAccess(get.IsPublic) && get.Proc.Params.Count == 0)
+        {
+            value = _interpreter.InvokeMethod(get.Proc, Array.Empty<VbsVariant>(), this);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    public bool TrySetDefault(VbsVariant value)
+    {
+        // Implicit write: needs a Default Property Let whose (single)
+        // parameter takes the value.
+        if (_class.DefaultProperty?.Let is { } let &&
+            CanAccess(let.IsPublic) && let.Proc.Params.Count == 1)
+        {
+            _interpreter.InvokeMethod(let.Proc, new[] { value }, this);
+            return true;
+        }
+        return false;
+    }
+
     public bool TryInvokeDefault(VbsVariant[] args, out VbsVariant result)
-    { result = default; return false; }
+    {
+        // obj(args): the default member invoked with arguments. A default
+        // Function takes the args directly; a default Property Get takes
+        // them as its parameters (the indexed-default idiom, e.g. a collection
+        // class with Default Property Get Item(i)).
+        if (_class.DefaultMethod is { } fn && CanAccess(fn.IsPublic))
+        {
+            result = _interpreter.InvokeMethod(fn.Proc, args, this);
+            return true;
+        }
+        if (_class.DefaultProperty?.Get is { } get &&
+            CanAccess(get.IsPublic) && get.Proc.Params.Count == args.Length)
+        {
+            result = _interpreter.InvokeMethod(get.Proc, args, this);
+            return true;
+        }
+        result = default;
+        return false;
+    }
     public bool TryEnumerate(out IEnumerable<VbsVariant> items)
     { items = Array.Empty<VbsVariant>(); return false; }
 }

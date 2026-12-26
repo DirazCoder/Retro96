@@ -89,6 +89,14 @@ public readonly struct VbsVariant
         return obj != null && obj.TryGetDefault(out value);
     }
 
+    /// <summary>Plain-Let routing: true when the object accepted the value
+    /// through its Default Property Let (false = the caller assigns normally).</summary>
+    public bool TrySetDefaultMember(VbsVariant value)
+    {
+        if (Type != VbVarType.Object) return false;
+        return ((IVbsDispatchObject?)_box)?.TrySetDefault(value) ?? false;
+    }
+
     /// <summary>Numeric coercion for arithmetic. Empty->0, Boolean->-1/0,
     /// Date->OLE date, String->parsed number, Null->error 94, object->default.</summary>
     public double ToDoubleMath()

@@ -476,6 +476,12 @@ public sealed class VbsInterpreter
                 if (cell.Value.Type == VbVarType.Array && value.Type != VbVarType.Array)
                     throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch,
                         $"Type mismatch: '{n.Name}'");
+                // VBScript 5.0: a plain Let to a variable holding an OBJECT
+                // routes through the object's Default Property Let (it does
+                // NOT replace the object reference — Set does that).
+                if (cell.Value.Type == VbVarType.Object && value.Type != VbVarType.Object &&
+                    cell.Value.TrySetDefaultMember(value))
+                    return;
                 cell.Value = value;
                 return;
             }
@@ -982,6 +988,12 @@ public sealed class VbsInterpreter
                             return cellRes;
                         if (argCells.Length == 0 && obj.TryGetMember(n, out cellRes))
                             return cellRes;
+                        // VBScript 5.0: obj(args) with no matching member
+                        // routes through the class's Default member.
+                        if (obj.TryInvokeDefault(
+                                argCells.Select(a => a?.Value ?? VbsVariant.Empty).ToArray(),
+                                out var defRes))
+                            return defRes;
                         throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                             "Object doesn't support this property or method");
                     }

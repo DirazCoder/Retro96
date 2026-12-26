@@ -79,7 +79,8 @@ public abstract record VbsClassMemberDecl(int Line);
 public sealed record VbsClassFieldDecl(int Line, IReadOnlyList<VbsDimDecl> Fields, bool IsPublic) : VbsClassMemberDecl(Line);
 
 public sealed record VbsClassMethodDecl(int Line, string Name, IReadOnlyList<VbsParam> Params,
-    IReadOnlyList<VbsStmt> Body, bool IsFunction, bool IsPublic) : VbsClassMemberDecl(Line);
+    IReadOnlyList<VbsStmt> Body, bool IsFunction, bool IsPublic, bool IsDefault = false)
+    : VbsClassMemberDecl(Line);
 
 public enum VbsPropertyKind { Get, Let, Set }
 
@@ -87,7 +88,8 @@ public enum VbsPropertyKind { Get, Let, Set }
 /// name is its implicit return variable. For Let/Set the value being assigned is
 /// the LAST parameter. `Exit Property` leaves the accessor.</summary>
 public sealed record VbsClassPropertyDecl(int Line, string Name, VbsPropertyKind Kind,
-    IReadOnlyList<VbsParam> Params, IReadOnlyList<VbsStmt> Body, bool IsPublic) : VbsClassMemberDecl(Line);
+    IReadOnlyList<VbsParam> Params, IReadOnlyList<VbsStmt> Body, bool IsPublic,
+    bool IsDefault = false) : VbsClassMemberDecl(Line);
 
 public enum VbsExitKind { Sub, Function, Property, Do, For }
 public sealed record VbsExitStatement(int Line, VbsExitKind Kind) : VbsStmt(Line);
