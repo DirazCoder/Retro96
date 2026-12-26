@@ -2088,7 +2088,8 @@ internal static class JsJit
                 true);   // skipVisibility: access internals (Frame fields,
                         // internal helpers, interp state)
             var il = dm.GetILGenerator();
-            new Emitter(code, il).Compile();
+            using (Retro96.DebugLog.Time("jit-emit"))
+                new Emitter(code, il).Compile();
             if (_dumpDir is { } dir)
             {
                 try
@@ -2139,7 +2140,8 @@ internal static class JsJit
             {
                 try
                 {
-                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(entry);
+                    using (Retro96.DebugLog.Time("jit-native"))
+                        System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(entry);
                 }
                 catch (Exception vex)
                 {
