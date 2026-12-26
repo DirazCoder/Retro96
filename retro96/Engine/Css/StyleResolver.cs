@@ -318,20 +318,8 @@ public static class StyleResolver
         if (!CanResolveSubtrees(doc, viewportWidth))
             return false;
 
-        var before = previous == null ? new List<DomElement>() : HoveredElementAndAncestors(previous).ToList();
-        var after = current == null ? new List<DomElement>() : HoveredElementAndAncestors(current).ToList();
-
-        // Shared ancestors stay hovered. The outermost element on each side
-        // that isn't shared contains everything whose state flipped.
-        var roots = new[]
+        foreach (var root in HoverChangeRoots(previous, current))
         {
-            before.LastOrDefault(element => !after.Contains(element)),
-            after.LastOrDefault(element => !before.Contains(element))
-        };
-
-        foreach (var root in roots)
-        {
-            if (root == null) continue;
             if (!TryResolveElement(root, doc, viewportWidth)) return false;
             // Generated content is only filled in by a document resolve.
             if (root.ElementDescendants().Prepend(root).Any(element =>
@@ -340,6 +328,23 @@ public static class StyleResolver
                 return false;
         }
         return true;
+    }
+
+    /// <summary>The roots of the subtrees whose :hover state differs between
+    /// the two elements.</summary>
+    internal static List<DomElement> HoverChangeRoots(DomElement? previous, DomElement? current)
+    {
+        var before = previous == null ? new List<DomElement>() : HoveredElementAndAncestors(previous).ToList();
+        var after = current == null ? new List<DomElement>() : HoveredElementAndAncestors(current).ToList();
+
+        // Shared ancestors stay hovered. The outermost element on each side
+        // that isn't shared contains everything whose state flipped.
+        var roots = new List<DomElement>();
+        if (before.LastOrDefault(element => !after.Contains(element)) is { } left)
+            roots.Add(left);
+        if (after.LastOrDefault(element => !before.Contains(element)) is { } entered)
+            roots.Add(entered);
+        return roots;
     }
 
     /// <summary>True when restyling a subtree on its own gives the same result

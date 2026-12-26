@@ -9214,7 +9214,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             root = view.RootBox;
         }
         if (root == null ||
-            !PaintDiff.TryGetDirtyRects(doc, root, stylesBefore, out var dirty))
+            !PaintDiff.TryGetDirtyRects(root, stylesBefore, out var dirty))
             return false;
 
         if (view == null)
@@ -9293,9 +9293,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             // Focus rings and pressed controls paint from more than computed
             // style, so only a pure hover change is safe to redraw in part.
-            var stylesBefore = hoverStyleChanged && !activeChanged && !focusedChanged
-                ? PaintDiff.Snapshot(doc)
-                : null;
+            Dictionary<DomElement, int>? stylesBefore = null;
 
             if (hoveredChanged || activeChanged || focusedChanged)
             {
@@ -9310,6 +9308,18 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     styleViewportWidth = Math.Max(1f, frameKey.Width);
                 }
 
+                // A hover change that restyles only some subtrees only needs
+                // those compared.
+                bool scopedDiff = false;
+                if (hoverStyleChanged && !activeChanged && !focusedChanged)
+                {
+                    scopedDiff = StyleResolver.CanResolveSubtrees(doc, styleViewportWidth);
+                    stylesBefore = PaintDiff.Snapshot(scopedDiff
+                        ? StyleResolver.HoverChangeRoots(previousHovered, hovered)
+                            .SelectMany(root => root.ElementDescendants().Prepend(root))
+                        : doc.ElementDescendants());
+                }
+
                 try
                 {
                     // Dynamic interaction states change computed styles, not
@@ -9321,7 +9331,12 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                         if (activeChanged || focusedChanged ||
                             !StyleResolver.TryResolveHoverChange(
                                 doc, previousHovered, hovered, styleViewportWidth))
+                        {
+                            // A document resolve can reach past the subtrees
+                            // that were fingerprinted, so redraw everything.
+                            if (scopedDiff) stylesBefore = null;
                             StyleResolver.ResolveInteractionStyles(doc, styleViewportWidth);
+                        }
                     }
                 }
                 catch (Exception ex)

@@ -32,8 +32,10 @@ internal static class PaintDiff
         return Expression.Lambda<Func<ComputedStyle, object?>>(value, style).Compile();
     }
 
-    public static Dictionary<DomElement, int> Snapshot(DomDocument document) =>
-        document.ElementDescendants().ToDictionary(e => e, e => Fingerprint(e.Style));
+    /// <summary>Fingerprints the elements a restyle can touch; only these are
+    /// compared afterwards.</summary>
+    public static Dictionary<DomElement, int> Snapshot(IEnumerable<DomElement> elements) =>
+        elements.ToDictionary(e => e, e => Fingerprint(e.Style));
 
     private static int Fingerprint(ComputedStyle? style)
     {
@@ -60,14 +62,14 @@ internal static class PaintDiff
 
     /// <summary>Returns false when the change can't be bounded to a set of
     /// rectangles and the whole page has to be redrawn.</summary>
-    public static bool TryGetDirtyRects(DomDocument document, LayoutBox root,
+    public static bool TryGetDirtyRects(LayoutBox root,
         Dictionary<DomElement, int> before, out List<RectangleF> dirty)
     {
         dirty = [];
         var changed = new HashSet<DomElement>();
-        foreach (var element in document.ElementDescendants())
+        foreach (var (element, old) in before)
         {
-            if (before.TryGetValue(element, out int old) && old == Fingerprint(element.Style))
+            if (old == Fingerprint(element.Style))
                 continue;
             // Their backgrounds propagate to the whole canvas.
             if (element.TagName is "html" or "body")
