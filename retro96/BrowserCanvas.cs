@@ -1611,6 +1611,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                         ["document"] = page.DocumentObject,
                         ["window"] = new VbsWindowObject(this, page)
                     });
+                page.Js = _jsInterpreter;
                 succeeded = page.Session.TryRun(out error);
             }
             catch (VbsSyntaxException ex)
@@ -1777,6 +1778,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         public readonly StringBuilder WriteBuffer = new();
         public readonly VbsDocumentObject DocumentObject;
         public VbsSession? Session;
+        /// The page's JS interpreter — VBS timer callbacks ride its timer
+        /// queue (the shell UI timer pumps TickTimers for both engines).
+        public JsInterpreter? Js;
 
         public VbsPageState(DomDocument document, BrowserCanvas canvas)
         {
@@ -1938,15 +1942,50 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                         _canvas.ScrollBy((float)args[0].ToDoubleMath(), (float)args[1].ToDoubleMath());
                     return true;
                 case "settimeout":
-                case "cleartimeout":
                 case "setinterval":
+                {
+                    // Era pages used setTimeout from VBScript with a GetRef
+                    // (or a string of code). The callback rides the JS timer
+                    // queue: the shell's UI timer pumps TickTimers(), which
+                    // invokes the closure below, which calls back into the
+                    // VBS session. Both string and GetRef forms fire.
+                    bool repeat = name.Equals("setinterval", StringComparison.OrdinalIgnoreCase);
+                    if (_page.Session is not { } session) { result = VbsVariant.FromLong(0); return true; }
+                    string? procName = null;
+                    VbsGetRefObject? getRef = null;
+                    if (args.Length > 0)
+                    {
+                        if (args[0].Type == VbVarType.Object &&
+                            args[0].AsObject() is VbsGetRefObject gr)
+                            getRef = gr;
+                        else
+                            procName = args[0].ToStringVariant();
+                    }
+                    int delay = args.Length > 1 ? (int)args[1].ToDoubleMath() : 0;
+                    var canvas = _canvas;
+                    var page = _page;
+                    var callback = new JsFunction((_, _) =>
+                    {
+                        if (page.Session is not { } live) return JsValue.Undefined;
+                        if (getRef != null) { getRef.TryInvokeDefault(Array.Empty<VbsVariant>(), out _); }
+                        else if (procName != null)
+                        {
+                            // A string names a VBS procedure when one exists
+                            // (era idiom: setTimeout "myProc", 500); otherwise
+                            // it is a line of VBS code (setTimeout "x = 1+1").
+                            if (live.HasProcedure(procName)) live.Call(procName);
+                            else live.TryRun(procName, out _);
+                        }
+                        return JsValue.Undefined;
+                    }, canvas._jsInterpreter is { } jsInterp ? jsInterp.GlobalScope : new JsScope(), "vbs-timer");
+                    int id = canvas._jsInterpreter?.SetTimeout(JsValue.FromFunction(callback), delay, repeat) ?? 0;
+                    result = VbsVariant.FromLong(id);
+                    return true;
+                }
+                case "cleartimeout":
                 case "clearinterval":
-                    // Era pages used setTimeout from VBScript via GetRef +
-                    // the shell's timer loop; the headless page host has no
-                    // timer loop, so these accept-and-remember. Scripts see
-                    // a timer id returned and clearing works; the callback
-                    // never fires in this shell (documented).
-                    result = VbsVariant.FromLong(0);
+                    if (args.Length > 0)
+                        _canvas._jsInterpreter?.ClearTimer((int)args[0].ToDoubleMath());
                     return true;
             }
             return false;

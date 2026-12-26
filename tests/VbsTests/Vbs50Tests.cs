@@ -461,10 +461,48 @@ public sealed class Vbs50Tests
             {
                 case "settimeout":
                 case "setinterval":
-                    result = VbsVariant.FromLong(0);
+                {
+                    // Real timer queue, mirroring the shell's VbsWindowObject:
+                    // a GetRef argument is invoked through its procedure; a
+                    // string names a procedure when one exists, else runs as
+                    // a line of VBS code. The shell's UI timer pumps the queue
+                    // in the real browser; tests pump TickTimers() directly.
+                    bool repeat = name.Equals("setinterval", StringComparison.OrdinalIgnoreCase);
+                    VbsGetRefObject? getRef = null;
+                    string? code = null;
+                    if (args.Length > 0)
+                    {
+                        if (args[0].Type == VbVarType.Object &&
+                            args[0].AsObject() is VbsGetRefObject gr)
+                            getRef = gr;
+                        else
+                            code = args[0].ToStringVariant();
+                    }
+                    int delay = args.Length > 1 ? (int)args[1].ToDoubleMath() : 0;
+                    if (getRef == null && code == null)
+                    { result = VbsVariant.FromLong(0); return true; }
+                    var page = _page;
+                    var callback = new JsFunction((_, _) =>
+                    {
+                        if (page.VbsSession is { } live)
+                        {
+                            if (getRef != null) getRef.TryInvokeDefault(Array.Empty<VbsVariant>(), out _);
+                            else if (code != null)
+                            {
+                                if (live.HasProcedure(code)) live.Call(code);
+                                else live.TryRun(code, out _);
+                            }
+                        }
+                        return JsValue.Undefined;
+                    }, page.Interpreter.GlobalScope, "vbs-timer");
+                    int id = page.Interpreter.SetTimeout(JsValue.FromFunction(callback), delay, repeat);
+                    result = VbsVariant.FromLong(id);
                     return true;
+                }
                 case "cleartimeout":
                 case "clearinterval":
+                    if (args.Length > 0)
+                        _page.Interpreter.ClearTimer((int)args[0].ToDoubleMath());
                     return true;
                 case "execscript":
                 {
@@ -859,7 +897,7 @@ public sealed class Vbs50Tests
             "WScript.Echo InStr(navigator.userAgent, \"Mozilla\") > 0\n" +
             "Dim rc\n" +
             "rc = window.setTimeout(\"WScript.Echo 1\", 100)\n" +
-            "WScript.Echo rc = 0\n" +
+            "WScript.Echo rc > 0\n" +
             "window.execScript \"WScript.Echo 42\"\n" +
             "</script></head><body>\n" +
             "<input type=\"button\" id=\"btn1\" value=\"x\">\n" +
@@ -887,6 +925,54 @@ public sealed class Vbs50Tests
             "clicked",
             "INPUT"
         }, lines);
+    }
+
+    [Fact]
+    public void VbsTimersFireFromPageScript()
+    {
+        // setTimeout/setInterval callbacks must actually FIRE (checklist §11).
+        // The harness registers into the JS interpreter's real timer queue;
+        // pumping TickTimers() with the clock advanced runs the callbacks:
+        // a GetRef argument invokes its procedure, a string argument runs as
+        // a procedure name or a line of code. clear* removes the timer.
+        using var page = new VbsPageHarness();
+        page.LoadHtml(
+            "<html><head><script language=\"VBScript\">\n" +
+            "Sub fired_sub\n" +
+            "  WScript.Echo \"sub-ran\"\n" +
+            "End Sub\n" +
+            "Sub tick_now\n" +
+            "  WScript.Echo \"tick\"\n" +
+            "End Sub\n" +
+            "Sub clear_it\n" +
+            "  window.clearInterval(id2)\n" +
+            "End Sub\n" +
+            "Dim id1, id2\n" +
+            "id1 = window.setTimeout(GetRef(\"fired_sub\"), 50)\n" +
+            "id2 = window.setInterval(\"tick_now\", 50)\n" +
+            "WScript.Echo id1 > 0\n" +
+            "WScript.Echo id2 > 0\n" +
+            "</script></head><body></body></html>");
+        Assert.True(page.ScriptErrors.Count == 0,
+            "script errors: " + string.Join(" | ", page.ScriptErrors));
+
+        System.Threading.Thread.Sleep(120);
+        page.Interpreter.TickTimers();
+
+        string output = page.VbsOutput.ToString();
+        Assert.Contains("True", output.Split("\n", StringSplitOptions.TrimEntries));
+        Assert.Contains("sub-ran", output);                       // GetRef fired
+        Assert.Contains("tick", output);                          // string fired
+        int ticks = output.Split("tick", StringSplitOptions.RemoveEmptyEntries).Length - 1;
+        Assert.True(ticks >= 1, "interval fired at least once, ticks=" + ticks);
+
+        // clear the interval, pump again past its period, assert no new tick.
+        page.VbsSession!.Call("clear_it");
+        System.Threading.Thread.Sleep(120);
+        page.Interpreter.TickTimers();
+        string output2 = page.VbsOutput.ToString();
+        int ticks2 = output2.Split("tick", StringSplitOptions.RemoveEmptyEntries).Length - 1;
+        Assert.True(ticks2 == ticks, "clearInterval stopped the repeats: before=" + ticks + " after=" + ticks2);
     }
 
     [Fact]
