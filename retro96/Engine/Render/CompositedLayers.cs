@@ -161,6 +161,11 @@ public sealed class CompositedPageCache : IDisposable
     private static void DrawLayer(SKCanvas canvas, RasterLayer layer, float x, float y)
     {
         var raster = layer.Raster!;
+        // Land on whole device pixels. At fractional zoom a moving box otherwise
+        // falls between them and nearest sampling makes its edges and text wobble.
+        var matrix = canvas.TotalMatrix;
+        x = (MathF.Round(x * matrix.ScaleX + matrix.TransX) - matrix.TransX) / matrix.ScaleX;
+        y = (MathF.Round(y * matrix.ScaleY + matrix.TransY) - matrix.TransY) / matrix.ScaleY;
         canvas.DrawBitmap(raster,
             SKRect.Create(x, y, raster.Width / layer.Zoom, raster.Height / layer.Zoom),
             new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));

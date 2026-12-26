@@ -15363,7 +15363,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// and new positions. Declines if the scrollable size could change.</summary>
     public bool TryMoveWithoutReflow(DomElement element, LayoutBox box, float dx, float dy)
     {
-        if (_rootBox == null || IsTopLevelFrameset || IsGestureZoomActive ||
+        // Gesture zoom is fine here: tiles are keyed on the effective zoom, and
+        // declining would reflow the whole page on every mouse move of a drag.
+        if (_rootBox == null || IsTopLevelFrameset ||
             !ReferenceEquals(element.OwnerDocument(), _document))
             return false;
 
