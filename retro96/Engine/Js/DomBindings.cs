@@ -324,7 +324,10 @@ public sealed class DocumentBindingsState
             return Reject("document unavailable");
         if (element.Style == null)
             return Reject("computed style unavailable");
-        if (element.LayoutBox is not { } box)
+        // Inline elements have no box of their own, but visibility never affects
+        // layout, so a repaint is still enough for them (the blinking <span>).
+        var box = element.LayoutBox;
+        if (box == null && property != "visibility")
             return Reject("layout box unavailable");
         if (element.ElementChildren().Any())
             return Reject("element has element children");
@@ -332,7 +335,11 @@ public sealed class DocumentBindingsState
             return Reject("style attribute selector present");
 
         float viewportWidth = 0;
-        for (var current = box; current != null && viewportWidth <= 0; current = current.Parent)
+        var anchor = box;
+        for (var parent = element.Parent as DomElement; anchor == null && parent != null;
+             parent = parent.Parent as DomElement)
+            anchor = parent.LayoutBox;
+        for (var current = anchor; current != null && viewportWidth <= 0; current = current.Parent)
             viewportWidth = current.ViewportWidth;
         if (viewportWidth <= 0)
             return Reject("layout viewport unavailable");
@@ -343,7 +350,7 @@ public sealed class DocumentBindingsState
             return Reject("visibility collapse changes layout");
 
         // A positioned element only dirties its own area: keep the other tiles.
-        if (property == "visibility" &&
+        if (property == "visibility" && box != null &&
             element.Style?.Position is PositionValue.Absolute &&
             Canvas?.TryMoveWithoutReflow(element, box, 0f, 0f) == true)
             return true;

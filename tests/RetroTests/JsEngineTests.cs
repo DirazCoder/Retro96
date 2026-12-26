@@ -414,6 +414,25 @@ public class JsEngineTests
     }
 
     [Fact]
+    public void BlinkingInlineSpanSkipsDocumentReflow()
+    {
+        var page = new PageHarness();
+        page.LoadHtml("<html><body><div><span id='blink'>NEW!</span></div></body></html>");
+        InlineLayout.SetFontCache(LayoutHarness.Fonts);
+        StyleResolver.Resolve(page.Document, 800);
+        page.Canvas.RootBox = LayoutEngine.BuildLayoutTree(page.Document, 800, 600);
+        page.Canvas.Log.Reflows = 0;
+
+        page.Eval("document.getElementById('blink').style.visibility = 'hidden';");
+
+        var span = page.Document.ElementDescendants().Single(e => e.GetAttr("id") == "blink");
+        Check.That(page.Canvas.Log.Reflows == 0 &&
+                   span.Style?.Visibility == VisibilityValue.Hidden,
+            "hiding an inline span repaints without rebuilding layout",
+            page.Canvas.Log.Reflows.ToString());
+    }
+
+    [Fact]
     public void PaintOnlyStyleAnimationsSkipDocumentReflow()
     {
         var page = new PageHarness();
