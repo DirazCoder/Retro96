@@ -258,9 +258,13 @@ public static class LayoutEngine
             // Layout reads a positive height as authored, so last pass's height
             // would stick even after the content got shorter.
             bodyBox.Height = 0f;
-            var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width, adopting: true);
-            NormaliseAndAttach(rawChildren, bodyBox);
-            LayoutBlock(bodyBox, viewportWidth, viewportHeight);
+            using (Retro96.DebugLog.Time("inc-boxes"))
+            {
+                var rawChildren = GenerateBoxes(body, bodyBox, bodyBox.Width, adopting: true);
+                NormaliseAndAttach(rawChildren, bodyBox);
+            }
+            using (Retro96.DebugLog.Time("inc-layout"))
+                LayoutBlock(bodyBox, viewportWidth, viewportHeight);
 
             var liveBoxes = bodyBox.Descendants().ToHashSet();
             foreach (var (element, box) in previousLinks)

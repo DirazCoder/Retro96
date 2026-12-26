@@ -100,7 +100,8 @@ internal static class IncrementalLayout
 
         // 1 ─ incremental style: re-resolve styles for dirty elements (and
         //     descendants, because inheritance flows downward).
-        RestyleDirty(document, body, viewportWidth);
+        using (Retro96.DebugLog.Time("inc-restyle"))
+            RestyleDirty(document, body, viewportWidth);
 
         // 2 ─ incremental boxes: same code path as a full build, adoption
         //     inside GenerateBoxes, then translation of moved frozen boxes.
@@ -112,10 +113,12 @@ internal static class IncrementalLayout
         // 3 ─ root extent from the live (half-reused) tree, then the new
         //     reusable state is what this pass produced.
         LayoutEngine.ExpandRootPublic(previousRoot, viewportWidth, viewportHeight);
-        LayoutInvalidation.RecordLaidBoxes(document);
-
-        LayoutInvalidation.NoteLayoutViewport(document, viewportWidth, viewportHeight);
-        LayoutInvalidation.ClearAllDirty(document);
+        using (Retro96.DebugLog.Time("inc-record"))
+        {
+            LayoutInvalidation.RecordLaidBoxes(document);
+            LayoutInvalidation.NoteLayoutViewport(document, viewportWidth, viewportHeight);
+            LayoutInvalidation.ClearAllDirty(document);
+        }
 
         if (LayoutInvalidation.VerificationEnabled)
             VerifyAgainstFull(document, previousRoot, viewportWidth, viewportHeight);
