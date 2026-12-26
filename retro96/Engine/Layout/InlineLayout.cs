@@ -1591,11 +1591,15 @@ public static class InlineLayout
                     contentY = parentTextBottom - it.ContentHeight - it.LeadingTop;
                     break;
                 default:
-                    contentY = y + maxAscent - it.Asc - GetBaselineShift(it, lineH);
+                    // text snaps the shared baseline, not each run's top, so
+                    // fonts with different ascents stay level
+                    contentY = it.Box.TextRun != null
+                        ? MathF.Round(y + maxAscent - GetBaselineShift(it, lineH)) - it.Asc
+                        : y + maxAscent - it.Asc - GetBaselineShift(it, lineH);
                     break;
             }
 
-            if (!it.Atomic)
+            if (!it.Atomic && (it.VA != VAlignMode.Baseline || it.Box.TextRun == null))
                 contentY = MathF.Round(contentY);
 
             bool isFirstLetterFragment = box.StyleOverride is { } firstLetterStyle &&
@@ -1721,12 +1725,10 @@ public static class InlineLayout
                 };
                 leadingTop = (height - contentHeight) / 2f;
 
-                float cellH = font.FontFamily.GetLineSpacing(font.Style);
-                float ascentU = font.FontFamily.GetCellAscent(font.Style);
-                float naturalAscent = cellH > 0f
-                    ? font.GetHeight(_measureG) * (ascentU / cellH)
-                    : font.GetHeight(_measureG) * 0.8f;
-                ascent = naturalAscent + leadingTop;
+                // must match the painter, which only offsets by the leading
+                // when line-height is set
+                ascent = font.AscentPx +
+                    (style.LineHeightMode == LineHeightMode.Normal ? 0f : leadingTop);
                 return;
             }
 
