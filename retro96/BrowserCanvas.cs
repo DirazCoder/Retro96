@@ -10412,15 +10412,18 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         FrameView? hoverFrame = null;
         FrameHit frameHit = default;
 
-        if (TryHitFrame(mx, my, out frameHit))
+        using (Retro96.DebugLog.Time("hit-test"))
         {
-            hoverFrame = frameHit.View;
-            element = HitTestElement(hoverFrame.RootBox, frameHit.LocalX, frameHit.LocalY);
-            doc = hoverFrame.Document;
-        }
-        else
-        {
-            element = HitTestElement(_rootBox, mx, my);
+            if (TryHitFrame(mx, my, out frameHit))
+            {
+                hoverFrame = frameHit.View;
+                element = HitTestElement(hoverFrame.RootBox, frameHit.LocalX, frameHit.LocalY);
+                doc = hoverFrame.Document;
+            }
+            else
+            {
+                element = HitTestElement(_rootBox, mx, my);
+            }
         }
 
         bool overTextareaScrollbar = _focusedInput?.TagName == "textarea" &&
@@ -10451,8 +10454,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             int clientY = hoverFrame != null
                 ? (int)Math.Round(frameHit.ViewY)
                 : (int)Math.Round(e.Y / EffectiveZoom);
-            moveInterpreter.FireEvent(moveTarget, "onmousemove",
-                CreatePagedMouseEvent(moveInterpreter, "onmousemove", clientX, clientY, 0, hoverFrame));
+            using (Retro96.DebugLog.Time("js-mousemove"))
+            {
+                moveInterpreter.FireEvent(moveTarget, "onmousemove",
+                    CreatePagedMouseEvent(moveInterpreter, "onmousemove", clientX, clientY, 0, hoverFrame));
+            }
         }
 
         var hoverAnchor = element != null && element.TagName == "a"
@@ -10466,9 +10472,15 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool interactionRelayout = !fieldInteraction && !pressedLinkInteraction &&
             !selectionInteraction && !skipHoverRelayout &&
             !IsZoomInteractionStabilizing;
-        UpdateCssInteractionState(doc, element, doc.ActiveElement, doc.FocusedElement,
-            relayout: interactionRelayout);
-        UpdateCursorForHit(element, hoverFrame, frameHit, doc, overTextareaScrollbar, overSelectScrollbar, mx, my);
+        using (Retro96.DebugLog.Time("css-hover"))
+        {
+            UpdateCssInteractionState(doc, element, doc.ActiveElement, doc.FocusedElement,
+                relayout: interactionRelayout);
+        }
+        using (Retro96.DebugLog.Time("cursor"))
+        {
+            UpdateCursorForHit(element, hoverFrame, frameHit, doc, overTextareaScrollbar, overSelectScrollbar, mx, my);
+        }
 
         if (!ReferenceEquals(element, _lastHoveredElement) || !ReferenceEquals(hoverFrame, _lastHoveredFrame))
         {
@@ -10481,8 +10493,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (oldFrame != null)
                     TryGetFrameRelativeClientPoint(oldFrame, e.X / EffectiveZoom, e.Y / EffectiveZoom,
                         out oldClientX, out oldClientY);
-                oldJs?.FireEvent(_lastHoveredElement, "onmouseout",
-                    CreatePagedMouseEvent(oldJs, "onmouseout", oldClientX, oldClientY, 0, oldFrame));
+                using (Retro96.DebugLog.Time("js-mouseout"))
+                {
+                    oldJs?.FireEvent(_lastHoveredElement, "onmouseout",
+                        CreatePagedMouseEvent(oldJs, "onmouseout", oldClientX, oldClientY, 0, oldFrame));
+                }
                 bool hoverRelayout = !skipHoverRelayout &&
                     !IsZoomInteractionStabilizing &&
                     _selAnchor == null && _selFocus == null && !_selectAllPage;
@@ -10503,8 +10518,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     hoverClientX = (int)Math.Round(frameHit.ViewX);
                     hoverClientY = (int)Math.Round(frameHit.ViewY);
                 }
-                hoverJs?.FireEvent(element, "onmouseover",
-                    CreatePagedMouseEvent(hoverJs, "onmouseover", hoverClientX, hoverClientY, 0, hoverFrame));
+                using (Retro96.DebugLog.Time("js-mouseover"))
+                {
+                    hoverJs?.FireEvent(element, "onmouseover",
+                        CreatePagedMouseEvent(hoverJs, "onmouseover", hoverClientX, hoverClientY, 0, hoverFrame));
+                }
                 var status = hoverJs?.WindowObject?.Get("status");
                 if (status is JsValue { Type: JsType.String } statusS && statusS.GetString().Length > 0)
                     SetStatus(statusS.GetString());
