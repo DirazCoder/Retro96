@@ -1585,6 +1585,10 @@ public class JsInterpreter
         _timers.RemoveAll(t => t.Id == id);
     }
 
+    // TickCount64 moves in 15-16 ms steps, so a 16 ms timer can read 15 ms elapsed
+    // and wait a whole extra tick. The price is firing up to this much early.
+    private const int TimerSlackMs = 2;
+
     /// <summary>Tick due timers — called from the shell's UI timer.</summary>
     public void TickTimers()
     {
@@ -1603,13 +1607,13 @@ public class JsInterpreter
 
         var due = new List<ScheduledTimer>();
         foreach (var t in _timers)
-            if (now >= t.NextTick)
+            if (now + TimerSlackMs >= t.NextTick)
                 due.Add(t);
 
         foreach (var timer in due)
         {
             if (!_timers.Contains(timer)) continue; // cleared after due-list snapshot
-            if (now < timer.NextTick) continue;   // cleared/re-armed meanwhile
+            if (now + TimerSlackMs < timer.NextTick) continue;   // cleared/re-armed meanwhile
             if (_isExecuting) break;               // a timer callback below opened its own modal; stop for this tick
 
             // Run through CallFunction so SCRIPT functions work.

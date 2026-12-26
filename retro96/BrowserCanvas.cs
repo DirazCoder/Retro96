@@ -177,7 +177,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private string _animationDisplayDevice = string.Empty;
     private bool _vsyncConfigured;
     private readonly Timer _blinkTimer = new() { Interval = 500 };
-    private readonly Timer _jsTimer = new() { Interval = 16 };
+    // 10 ms is the WinForms minimum and fires every system tick; 16 or 17 rounds up to two ticks.
+    private readonly Timer _jsTimer = new() { Interval = 10 };
     private readonly Timer _resizeReflowTimer = new() { Interval = 150 };
     private readonly List<ToolStripDropDown> _contextMenus = new();
 
@@ -605,12 +606,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _animationFramePeriodMs = 1000.0 / refresh;
         int displayTickMs = Math.Max(1, (int)Math.Round(_animationFramePeriodMs));
         _animationTimer.Interval = displayTickMs;
-        // JS timers are still governed by each timer's own wall-clock due time;
-        // this only increases the shell's polling resolution so status-bar
-        // scrollers and other short-period legacy scripts are not quantized to
-        // a fixed 50 ms tick. The script timer never runs more often than its
-        // requested delay.
-        _jsTimer.Interval = displayTickMs;
         _animationNextDueTicks = 0;
     }
 
