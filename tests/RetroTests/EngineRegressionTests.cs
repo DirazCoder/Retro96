@@ -60,6 +60,62 @@ public class EngineRegressionTests
     }
 
     [Fact]
+    public void BlendTransFadesAndCompletes()
+    {
+        // blendTrans/revealTrans (IE4/5): the transition property parses
+        // (duration + kind), a running transition fades the subtree, and a
+        // COMPLETED transition paints normally (headless single-frame
+        // renders must never leave an element stuck faded).
+        var images = new ImageCache();
+        var loader = new ResourceLoader(new CookieStore());
+        string html =
+            "<html><body style='background-color:#ffffff'>" +
+            "<div id='fade' style='position:absolute;left:10px;top:10px;width:60px;height:30px;background-color:#ff0000;transition:blendTrans(duration=2)'></div>" +
+            "</body></html>";
+        var (doc, root) = LayoutHarness.Parse(html);
+        var bmp = LayoutHarness.Render(doc, root, images, loader);
+        var box = LayoutHarness.BoxOf(root, doc.ElementDescendants().First(e => e.GetAttr("id") == "fade"))!;
+        var midPixel = bmp.GetPixel((int)(box.ContentRect.Left + 30), (int)(box.ContentRect.Top + 15));
+
+        // Diagnostic: what did the transition parse into?
+        var diagStyle = doc.ElementDescendants().First(e => e.GetAttr("id") == "fade").Style;
+        Check.That(diagStyle != null && Math.Abs(diagStyle!.TransitionDuration - 2f) < 0.01f,
+            "DIAG transition parsed (duration=2)",
+            diagStyle == null ? "NULL STYLE" : "dur=" + diagStyle.TransitionDuration +
+            " reveal=" + diagStyle.TransitionIsReveal +
+            " filters=" + diagStyle.Filters.Count);
+        Check.That(doc.ActiveTransitions.Count > 0,
+            "DIAG transition started", "count=" + doc.ActiveTransitions.Count);
+        // First frame: the clock starts at 0 -> alpha ~0: the faded-out red
+        // div composites to the WHITE page background beneath it.
+        Check.That(midPixel.R > 200 && midPixel.G > 200 && midPixel.B > 200,
+            "blendTrans starts the fade invisible (background shows through)",
+            midPixel.ToString());
+
+        // Parsing: duration 2s, blend kind (not reveal).
+        var style = doc.ElementDescendants().First(e => e.GetAttr("id") == "fade").Style!;
+        Check.That(Math.Abs(style.TransitionDuration - 2f) < 0.01f,
+            "blendTrans(duration=2) parsed", style.TransitionDuration.ToString());
+        Check.That(!style.TransitionIsReveal, "blend kind recorded");
+
+        // Advance the clock past the duration and re-render: fully visible.
+        doc.TickTransitions(3000);
+        var bmp2 = LayoutHarness.Render(doc, root, images, loader);
+        var donePixel = bmp2.GetPixel((int)(box.ContentRect.Left + 30), (int)(box.ContentRect.Top + 15));
+        Check.That(donePixel.R > 200 && donePixel.G < 60,
+            "completed transition paints fully visible", donePixel.ToString());
+
+        // revealTrans parses with its kind flag.
+        var (doc3, _) = LayoutHarness.Parse(
+            "<html><body><div style='transition:revealTrans(duration=1,transition=12)'></div></body></html>");
+        var s3 = doc3.ElementDescendants().First(e => e.TagName == "div").Style!;
+        Check.That(s3.TransitionIsReveal && Math.Abs(s3.TransitionDuration - 1f) < 0.01f,
+            "revealTrans(duration=1,transition=12) parsed");
+
+        Check.Done();
+    }
+
+    [Fact]
     public void VmlShapesRenderWithNamespaceGate()
     {
         // VML (IE5): with xmlns:v declared, v:rect/v:oval/v:roundrect paint

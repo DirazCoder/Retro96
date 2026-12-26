@@ -231,6 +231,32 @@ public class DomDocument : DomNode
 
     internal void MarkStyleRulesChanged() => StyleRulesRevision++;
 
+    // ── blendTrans/revealTrans runtime state (IE4/5) ────────────────
+    // A transition runs from the moment the element becomes visible;
+    // progress advances with the shell's repaint clock. Entries are
+    // (startTimestamp ms, durationMs); elapsed >= duration -> done.
+    // RevealTrans uses the same alpha fade (documented approximation).
+    internal readonly Dictionary<DomElement, (double StartMs, double DurationMs)>
+        ActiveTransitions = new();
+    internal double TransitionClockMs { get; set; }
+
+    /// <summary>Advances the transition clock (the shell's repaint timer
+    /// calls this); prunes finished transitions so the final state paints
+    /// normally forever after.</summary>
+    public void TickTransitions(double deltaMs)
+    {
+        TransitionClockMs += deltaMs;
+        // Finished transitions are MARKED (duration 0), not removed: the
+        // renderer must see them as done — a re-created entry would restart
+        // the fade on every paint.
+        foreach (var key in ActiveTransitions.Keys.ToList())
+        {
+            var slot = ActiveTransitions[key];
+            if (TransitionClockMs - slot.StartMs >= slot.DurationMs)
+                ActiveTransitions[key] = (slot.StartMs, 0);
+        }
+    }
+
     // ── structure revision & id/name index (Blink-style) ─────────────
     // Every tree mutation (AppendChild/InsertBefore/RemoveChild and
     // id/name attribute writes through the JS bindings) bumps the
