@@ -4912,11 +4912,13 @@ public class Renderer : IDisposable
             PaintSunkenRect(g, controlRect, 2, face);
             if (isChecked)
             {
-                using var checkPen = CreateStrokePaint(controlColor, 2f, antialias: false);
-                g.DrawLine(checkPen, x + size * 0.25f, y + size * 0.48f,
-                    x + size * 0.43f, y + size * 0.66f);
-                g.DrawLine(checkPen, x + size * 0.43f, y + size * 0.66f,
-                    x + size * 0.75f, y + size * 0.32f);
+                // the Windows 9x tick: seven 3px-tall columns on a 13px box
+                using var tick = CreateFillPaint(controlColor, antialias: false);
+                float unit = size / 13f;
+                ReadOnlySpan<int> tops = [2, 3, 4, 3, 2, 1, 0];
+                for (int column = 0; column < tops.Length; column++)
+                    g.FillRectangle(tick, x + (3 + column) * unit,
+                        y + (3 + tops[column]) * unit, unit, 3 * unit);
             }
         }
     }
