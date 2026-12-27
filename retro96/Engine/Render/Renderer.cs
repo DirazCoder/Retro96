@@ -1505,6 +1505,23 @@ public class Renderer : IDisposable
         KeepBlockPictures = false;
     }
 
+    /// <summary>Drops only the pictures that reach into a repainted area and
+    /// lets the next recording reuse the rest.</summary>
+    internal void DropBlockPictures(IReadOnlyList<RectangleF> repainted)
+    {
+        foreach (var (box, block) in _blockPictures.ToArray())
+        {
+            var bounds = block.Picture.CullRect;
+            bounds.Offset(box.X - block.X, box.Y - block.Y);
+            if (!repainted.Any(area => bounds.IntersectsWith(
+                    SKRect.Create(area.X, area.Y, area.Width, area.Height))))
+                continue;
+            block.Picture.Dispose();
+            _blockPictures.Remove(box);
+        }
+        KeepBlockPictures = true;
+    }
+
     private bool TryPaintCachedBlock(SkiaRenderContext g, LayoutBox block, FontCache fonts,
         ImageCache images, DomElement? hoveredElement, bool blinkVisible,
         DomElement? focusedElement, bool skipAnimatedContent, bool skipAnimatedImages,

@@ -10651,7 +10651,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
             if (paintOnly) _rootCompositor?.MarkPaintOnly();
-            else _rootCompositor?.MarkContentStale();
+            else _rootCompositor?.MarkContentStale(dirty);
             DiscardRootTiles(dirty);
         }
         else

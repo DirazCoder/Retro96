@@ -633,11 +633,12 @@ public sealed class CompositedPageCache : IDisposable
 
     /// <summary>Forces every chunk to re-record on the next frame. The chunk
     /// keys stop partway through large pages, so a restyle can go unnoticed.
-    /// The caller must discard the tiles it changed.</summary>
-    public void MarkContentStale()
+    /// The caller must discard the tiles it changed, and pass those areas so
+    /// blocks outside them can be reused.</summary>
+    public void MarkContentStale(IReadOnlyList<RectangleF> repainted)
     {
         _contentStale = true;
-        _renderer.DropBlockPictures();
+        _renderer.DropBlockPictures(repainted);
     }
 
     private bool _paintOnly;
