@@ -92,6 +92,9 @@ public sealed class EngineThread : IDisposable
 
     private void Run()
     {
+        // await continuations posted by engine work resume HERE, in FIFO
+        // order, never on the thread pool.
+        EngineSynchronizationContext.Install(this);
         foreach (var action in _work.GetConsumingEnumerable())
             SafeRun(action);
     }
