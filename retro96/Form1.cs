@@ -1494,8 +1494,8 @@ public partial class Form1 : Form
                 // A render failure must surface as an era-style error page,
                 // not a dead canvas. Same contract as before the flip.
                 DebugLog.WriteException($"UpdatePage gen={myGeneration}", ex);
-                _ = RenderErrorAsync(ErrorPage.NetworkError(url.ToAbsolute(),
-                    $"Layout error: {ex.Message}"), myGeneration);
+                OnUiThread(() => _ = RenderErrorAsync(ErrorPage.NetworkError(url.ToAbsolute(),
+                    $"Layout error: {ex.Message}"), myGeneration));
             }
         });
 
@@ -2942,23 +2942,37 @@ public partial class Form1 : Form
             _history.Push(entry);
 
         _historyStore.Record(document.Title, url);
-        BuildHistoryMenu();
-        BuildBookmarksMenu();
-        UpdateNavigationButtons();
 
         _canvas.SetPage(document, rootBox, _jsInterpreter!, _fontCache, _imageCache);
         _canvas.ReRenderPage(_fontCache, _imageCache, _resourceLoader!);
 
-        Text = document.Title.Length > 0 ? document.Title : "Untitled";
-        _pluginManager?.RaiseTitleChanged(url, document.Title);
-        _txtUrl.Text = url;
-        _statusLabel.Text = "Done";
-        Cursor = Cursors.Default;
-        _btnStop.Enabled = false;
-        _isLoading = false;
-        _throbberBox.Invalidate();
-        _pluginManager?.RaisePageLoaded(url, PluginCurrentTitle);
-        _ = StartEmbeddedMidiAsync(document, ParsedUrl.Parse(url), _loadCts?.Token ?? CancellationToken.None, _navGeneration);
+        // This runs on the engine thread, which has no message loop: controls
+        // created or changed from here can hang the window.
+        long generation = _navGeneration;
+        var ct = _loadCts?.Token ?? CancellationToken.None;
+        string title = document.Title;
+        // Snapshot here: the DOM belongs to the engine thread.
+        var midiCandidates = document.ElementDescendants()
+            .Where(e => e.TagName is "bgsound" or "embed")
+            .Where(e => !string.IsNullOrWhiteSpace(e.GetAttr("src")))
+            .ToList();
+        OnUiThread(() =>
+        {
+            if (generation != _navGeneration) return;
+            BuildHistoryMenu();
+            BuildBookmarksMenu();
+            UpdateNavigationButtons();
+            Text = title.Length > 0 ? title : "Untitled";
+            _pluginManager?.RaiseTitleChanged(url, title);
+            _txtUrl.Text = url;
+            _statusLabel.Text = "Done";
+            Cursor = Cursors.Default;
+            _btnStop.Enabled = false;
+            _isLoading = false;
+            _throbberBox.Invalidate();
+            _pluginManager?.RaisePageLoaded(url, PluginCurrentTitle);
+            _ = StartEmbeddedMidiAsync(midiCandidates, ParsedUrl.Parse(url), ct, generation);
+        });
 
         int hash = url.IndexOf('#');
         if (hash >= 0 && hash + 1 < url.Length)
@@ -3179,8 +3193,8 @@ public partial class Form1 : Form
                     // See ProcessSuccessAsync: never let a render exception
                     // leave the canvas blank and unexplained.
                     DebugLog.WriteException($"RenderHtmlAsync/UpdatePage gen={myGeneration}", ex);
-                    _ = RenderErrorAsync(ErrorPage.NetworkError(url,
-                        $"Layout error: {ex.Message}"), myGeneration);
+                    OnUiThread(() => _ = RenderErrorAsync(ErrorPage.NetworkError(url,
+                        $"Layout error: {ex.Message}"), myGeneration));
                 }
             });
         }

@@ -84,7 +84,7 @@ public partial class Form1
         catch { }
     }
 
-    private async Task StartEmbeddedMidiAsync(DomDocument document, ParsedUrl baseUrl, CancellationToken ct, long generation)
+    private async Task StartEmbeddedMidiAsync(List<DomElement> candidates, ParsedUrl baseUrl, CancellationToken ct, long generation)
     {
         _midiPlayer.Stop();
         _embeddedMidiBytes = null;
@@ -95,10 +95,6 @@ public partial class Form1
         _midiUiSuppressed = false;
         BeginInvokeSafe(() => _canvas.ClearEmbeddedMidiControls());
 
-        var candidates = document.ElementDescendants()
-            .Where(e => e.TagName is "bgsound" or "embed")
-            .Where(e => !string.IsNullOrWhiteSpace(e.GetAttr("src")))
-            .ToList();
         var selected = candidates.FirstOrDefault(ShouldLegacyMidiAutostart)
                     ?? candidates.FirstOrDefault(e => e.TagName == "embed");
         if (selected == null) { UpdateMidiUi(); return; }
