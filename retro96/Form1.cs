@@ -2260,6 +2260,18 @@ public partial class Form1 : Form
                 MarginHeight = frameElem.GetAttrInt("marginheight", -1)
             };
 
+            // Without a subscriber, history.back()/go() inside the frame only
+            // moves the pointer and nothing loads.
+            view.History.NavigationRequested += url =>
+            {
+                string? postData = view.History.CurrentEntry?.PostData;
+                BeginInvoke(() =>
+                {
+                    _lastNavigatedFrame = view;
+                    _ = LoadFrameAsync(view, url, postData);
+                });
+            };
+
             // Per-frame scripting context, created BEFORE the load so
             // parse-time scripts (the document.write streaming pattern)
             // execute exactly like they do for the top-level document —
@@ -2348,14 +2360,16 @@ public partial class Form1 : Form
         var frameScope = new JsScope();
         JsRuntime.PopulateGlobalScope(frameScope);
 
+        Action<string> navigateFrame = navUrl => BeginInvoke(() =>
+        {
+            _lastNavigatedFrame = view;
+            _ = LoadFrameAsync(view, navUrl);
+        });
+
         var interpreter = new JsInterpreter(
             frameScope,
             null,
-            navUrl => BeginInvoke(() =>
-            {
-                _lastNavigatedFrame = view;
-                _ = LoadFrameAsync(view, navUrl);
-            }),
+            navigateFrame,
             msg => BeginInvoke(() => _statusLabel.Text = msg),
             BrowserRuntime.JavaScriptMaxExecutionMilliseconds,
             BrowserRuntime.JavaScriptMemoryLimitBytes,
@@ -2369,6 +2383,7 @@ public partial class Form1 : Form
         var state = new DocumentBindingsState
         {
             Interpreter = interpreter,
+            FrameNavigate = navigateFrame,
             Canvas = _canvas,
             TopWindowObject = view.TopWindowObject,
             ParentWindowObject = view.ParentWindowObject,

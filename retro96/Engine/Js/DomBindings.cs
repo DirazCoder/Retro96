@@ -31,6 +31,10 @@ public sealed class DocumentBindingsState
 
     public JsInterpreter? Interpreter;
 
+    /// <summary>Set for frame documents so location changes load into that
+    /// frame; null means the top-level page.</summary>
+    public Action<string>? FrameNavigate;
+
     /// <summary>
     /// Frame-content resolver installed by the shell: maps a frame/iframe
     /// element to the DOCUMENT loaded inside it, or null when the frame is
@@ -756,7 +760,7 @@ public static class DomBindings
         RegisterWindow(globalScope, document, history, canvas, state);
         RegisterNavigator(globalScope);
         RegisterScreen(globalScope, canvas);
-        RegisterLocation(globalScope, document, canvas);   // before document (document.location)
+        RegisterLocation(globalScope, document, canvas, state.FrameNavigate);   // before document (document.location)
         RegisterDocument(globalScope, document, canvas, state);
         RegisterHistory(globalScope, history);
         RegisterImageConstructor(globalScope, canvas, state);
@@ -1824,14 +1828,18 @@ public static class DomBindings
     // location
     // ─────────────────────────────────────────────────────────────────────
 
-    private static void RegisterLocation(JsScope scope, DomDocument doc, BrowserCanvas canvas)
+    private static void RegisterLocation(JsScope scope, DomDocument doc, BrowserCanvas canvas,
+                                         Action<string>? frameNavigate)
     {
         var url = doc.BaseUrl ?? ParsedUrl.Parse("about:blank");
 
-        var l = new LocationObject(doc, canvas);
+        Action<string> navigate = frameNavigate ?? (target => canvas.NavigateTo(target));
+        Action<string> replace = frameNavigate ?? (target => canvas.NavigateToReplace(target));
+
+        var l = new LocationObject(doc, navigate);
         // Seed the initial href directly into the property bag — do NOT go
         // through l.Set("href", ...), since that override treats every write
-        // as a script-driven navigation and calls canvas.NavigateTo(...).
+        // as a script-driven navigation.
         // Using Set here made every page load re-navigate to itself the
         // instant its `location` object was set up, causing an infinite
         // reload loop on every single page.
@@ -1854,7 +1862,7 @@ public static class DomBindings
             if (href.Type == JsType.String)
             {
                 Retro96.DebugLog.Write($"JS location.reload() -> '{href.GetString()}'");
-                canvas.NavigateTo(href.GetString());
+                navigate(href.GetString());
             }
             return JsValue.Undefined;
         }));
@@ -1865,7 +1873,7 @@ public static class DomBindings
             {
                 string target = args[0].ToJsString();
                 Retro96.DebugLog.Write($"JS location.replace() -> '{target}'");
-                canvas.NavigateToReplace(target);
+                replace(target);
             }
             return JsValue.Undefined;
         }));
@@ -2106,12 +2114,12 @@ public static class DomBindings
     private sealed class LocationObject : JsObject
     {
         private readonly DomDocument _doc;
-        private readonly BrowserCanvas _canvas;
+        private readonly Action<string> _navigate;
 
-        public LocationObject(DomDocument doc, BrowserCanvas canvas)
+        public LocationObject(DomDocument doc, Action<string> navigate)
         {
             _doc = doc;
-            _canvas = canvas;
+            _navigate = navigate;
         }
 
         public override JsValue Get(string name)
@@ -2133,7 +2141,7 @@ public static class DomBindings
             {
                 Properties["href"] = value;
                 Retro96.DebugLog.Write($"JS location.href SET -> '{value.GetString()}'");
-                _canvas.NavigateTo(value.GetString());
+                _navigate(value.GetString());
                 return;
             }
             base.Set(name, value);
