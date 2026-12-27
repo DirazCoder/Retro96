@@ -525,6 +525,7 @@ internal static class VbsCompiler
                 VarName = stmt.Variable,
                 Slot = SlotIndex(stmt.Variable),
                 Line = stmt.Line,
+                NextLine = stmt.NextLine,
             });
 
             // Control-cell resolution OUTSIDE the header region: an

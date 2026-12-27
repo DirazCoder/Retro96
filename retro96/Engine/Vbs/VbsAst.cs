@@ -44,7 +44,10 @@ public sealed record VbsSelectCase(IReadOnlyList<VbsSelectCaseItem> Items, IRead
 public sealed record VbsSelectCaseItem(VbsExpr Value, string? IsOperator, VbsExpr? ToHigh);
 
 public sealed record VbsForStatement(int Line, string Variable, VbsExpr From, VbsExpr To,
-    VbsExpr? Step, IReadOnlyList<VbsStmt> Body) : VbsStmt(Line);
+    VbsExpr? Step, IReadOnlyList<VbsStmt> Body) : VbsStmt(Line)
+{
+    public int NextLine { get; init; }
+}
 public sealed record VbsForEachStatement(int Line, string Variable, VbsExpr Collection,
     IReadOnlyList<VbsStmt> Body) : VbsStmt(Line);
 public sealed record VbsDoLoopStatement(int Line, VbsLoopTest? Top, VbsLoopTest? Bottom,

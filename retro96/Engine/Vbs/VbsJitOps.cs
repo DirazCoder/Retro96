@@ -332,7 +332,8 @@ internal static class VbsJitOps
             }
             throw notInitialized;
         }
-        state.Control!.Value = VbsOps.Add(state.Control.Value, state.Step);
+        state.Control!.Value = VbsOps.ForAdvance(
+            state.Control.Value, state.Step, f.Code.LoopSites[site].NextLine);
         return false;
     }
 

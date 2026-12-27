@@ -108,6 +108,10 @@ public sealed partial class VbsDifferentialTests : IDisposable
         "Dim s, n\ns = \"2\"\nn = 2\nSelect Case s\nCase n\nWScript.Echo \"soft\"\nCase 2\nWScript.Echo \"hard\"\nEnd Select",
         "Dim a, b\na = 2000000000\nb = a * a\nWScript.Echo TypeName(b) & \":\" & TypeName(a - (-a))",
 
+        "Dim a\na = -5.3 \\ 4\nWScript.Echo TypeName(a) & \":\" & TypeName(7.5 Mod 2) & \":\" & TypeName(True \\ 7)",
+        "On Error Resume Next\nDim a\na = \"123621030016.1\" Mod 5\nWScript.Echo Err.Number",
+        "Dim i\nFor i = 1 To 3\ni = \"f\"\nNext",
+
         // ── control flow ──────────────────────────────────────────────────
         "Dim i, s\ns = \"\"\nFor i = 1 To 10 Step 3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
         "Dim i, s\ns = \"\"\nFor i = 10 To 1 Step -3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",

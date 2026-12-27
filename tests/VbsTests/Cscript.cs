@@ -24,10 +24,10 @@ internal static class Cscript
     private static readonly Regex ErrorLine = new(
         @"\((\d+), \d+\) Microsoft VBScript (?:runtime|compilation) error: (.*)");
 
-    // The two engines name different things after "Type mismatch" (a variable
-    // on one side, its value on the other), so that suffix is not compared.
+    // The two engines name different things after these errors (a variable on
+    // one side, its value on the other), so that suffix is not compared.
     private static string Normalize(string description) =>
-        Regex.Replace(description.Trim(), @"^(Type mismatch): '.*'$", "$1");
+        Regex.Replace(description.Trim(), @"^(Type mismatch|Overflow): '.*'$", "$1");
 
     public static (string Output, string Err) Run(string source)
     {

@@ -65,6 +65,10 @@ public readonly struct VbsVariant
     public static VbsVariant FromArithmetic(long v) =>
         v is >= int.MinValue and <= int.MaxValue ? FromLong(v) : Of((double)v);
 
+    /// <summary>A Long subtype even when the value would fit an Integer.</summary>
+    internal static VbsVariant LongOf(long v) =>
+        v is >= int.MinValue and <= int.MaxValue ? new(VbVarType.Long, v, null) : FromLong(v);
+
     // ── Raw payload access (internal fast paths) ──────────────────────────
 
     /// <summary>Inline payload: integral value (Byte/Boolean/Integer/Long)
@@ -647,7 +651,8 @@ public static class VbsOps
         }
         if (b == 0)
             throw new VbsRuntimeException(VbsErrorNumbers.DivisionByZero, "Division by zero");
-        return FromLong(a / b);
+        CheckLongOperands(a, b);
+        return IntegralResult(a / b, l, r);
     }
 
     /// <summary>Mod — operands rounded to Long, remainder keeps the dividend's sign.</summary>
@@ -669,7 +674,32 @@ public static class VbsOps
         }
         if (b == 0)
             throw new VbsRuntimeException(VbsErrorNumbers.DivisionByZero, "Division by zero");
-        return FromLong(a % b);
+        CheckLongOperands(a, b);
+        return IntegralResult(a % b, l, r);
+    }
+
+    // \ and Mod work in 32 bits, whatever the operands were.
+    private static void CheckLongOperands(long a, long b)
+    {
+        if (a is < int.MinValue or > int.MaxValue || b is < int.MinValue or > int.MaxValue)
+            throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
+    }
+
+    // An operand that had to be converted makes the result a Long.
+    private static VbsVariant IntegralResult(long v, VbsVariant l, VbsVariant r) =>
+        NeedsConversion(l) || NeedsConversion(r) ? VbsVariant.LongOf(v) : FromLong(v);
+
+    private static bool NeedsConversion(VbsVariant v) => v.Type is VbVarType.Single
+        or VbVarType.Double or VbVarType.Currency or VbVarType.String or VbVarType.Date;
+
+    /// <summary>For loop increment. A failure is reported on the Next line.</summary>
+    internal static VbsVariant ForAdvance(VbsVariant value, VbsVariant step, int nextLine)
+    {
+        try { return Add(value, step); }
+        catch (VbsRuntimeException ex) when (ex.Line == 0)
+        {
+            throw new VbsRuntimeException(ex.Number, ex.Description, nextLine, ex.ErrSource);
+        }
     }
 
     public static VbsVariant Power(VbsVariant l, VbsVariant r)

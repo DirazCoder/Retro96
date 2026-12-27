@@ -896,7 +896,7 @@ public sealed partial class VbsInterpreter
             {
                 break;
             }
-            cell.Value = VbsOps.Add(cell.Value, step);
+            cell.Value = VbsOps.ForAdvance(cell.Value, step, stmt.NextLine);
         }
     }
 

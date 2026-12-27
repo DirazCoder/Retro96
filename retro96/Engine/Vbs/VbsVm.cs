@@ -783,7 +783,8 @@ internal sealed class VbsVm
                         }
                         throw notInitialized;
                     }
-                    state.Control!.Value = VbsOps.Add(state.Control.Value, state.Step);
+                    state.Control!.Value = VbsOps.ForAdvance(
+                        state.Control.Value, state.Step, f.Code.LoopSites[U16(code, pc)].NextLine);
                     break;
                 }
                 case VbsOp.ForEachInit:

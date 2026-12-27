@@ -842,9 +842,10 @@ public sealed class VbsParser
         _forDepth++;
         var forBody = ParseStatementList(() => CheckKw("NEXT"));
         _forDepth--;
+        int nextLine = Peek().Line;
         ExpectKw("NEXT", "Expected 'Next'");
         MaybeConsumeNextVar();
-        return new VbsForStatement(line, variable, from, to, step, forBody);
+        return new VbsForStatement(line, variable, from, to, step, forBody) { NextLine = nextLine };
     }
 
     /// <summary>`Next i` — consume (and ignore) the optional loop variable.</summary>

@@ -187,6 +187,7 @@ internal sealed class VbsLoopSiteInfo
     public string VarName = "";
     public int Slot = -1;
     public int Line;
+    public int NextLine;   // For loops only
 }
 
 /// <summary>Compiled procedure (or global body). Immutable once built;
