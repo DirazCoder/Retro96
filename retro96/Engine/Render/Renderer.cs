@@ -3798,9 +3798,10 @@ public class Renderer : IDisposable
             {
                 if (IsTinted(baseColor))
                 {
-                    // Two thirds keeps the dark band visible on dark pages.
-                    outer = outerLight ? baseColor : Shade(baseColor, 0.67f);
-                    inner = outerLight ? Shade(baseColor, 0.67f) : baseColor;
+                    // Same pair as inset/outset, so all four read as 3D.
+                    Color tint = Tint(baseColor, 0.55f), shadow = Shade(baseColor, 0.45f);
+                    outer = outerLight ? tint : shadow;
+                    inner = outerLight ? shadow : tint;
                 }
                 else
                 {
