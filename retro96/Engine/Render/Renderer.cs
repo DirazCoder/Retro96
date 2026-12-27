@@ -3740,6 +3740,11 @@ public class Renderer : IDisposable
         }
     }
 
+    // A coloured bevel keeps its hue on any background. The contrast fallback
+    // swaps in shades of the background, which hid e.g. yellow on pink.
+    private static bool IsTinted(Color c) =>
+        Math.Max(c.R, Math.Max(c.G, c.B)) - Math.Min(c.R, Math.Min(c.G, c.B)) > 24;
+
     private static void Paint3DBorder(SkiaRenderContext g, RectangleF rect,
         BorderStyleValue style, int w, Color baseColor, BorderSide side, Color background,
         float nearCornerWidth, float farCornerWidth)
@@ -3763,11 +3768,9 @@ public class Renderer : IDisposable
             if (style is BorderStyleValue.Inset or BorderStyleValue.Outset)
             {
                 Color shade = (raised == topLeft) ? light : darkDark;
-                if (NeedsStrongBevelOutline(background))
+                if (IsTinted(baseColor) || NeedsStrongBevelOutline(background))
                 {
-                    int minChannel = Math.Min(baseColor.R, Math.Min(baseColor.G, baseColor.B));
-                    int maxChannel = Math.Max(baseColor.R, Math.Max(baseColor.G, baseColor.B));
-                    shade = maxChannel - minChannel > 24
+                    shade = IsTinted(baseColor)
                         ? raised == topLeft ? Tint(baseColor, 0.55f) : Shade(baseColor, 0.45f)
                         : raised == topLeft ? BevelHighlightColor(background) : BevelShadowColor(background);
                 }
@@ -3787,11 +3790,9 @@ public class Renderer : IDisposable
             bool outerLight = raised == topLeft;
             Color outer = outerLight ? light : darkDark;
             Color inner = outerLight ? dark : midLight;
-            if (NeedsStrongBevelOutline(background))
+            if (IsTinted(baseColor) || NeedsStrongBevelOutline(background))
             {
-                int minChannel = Math.Min(baseColor.R, Math.Min(baseColor.G, baseColor.B));
-                int maxChannel = Math.Max(baseColor.R, Math.Max(baseColor.G, baseColor.B));
-                if (maxChannel - minChannel > 24)
+                if (IsTinted(baseColor))
                 {
                     // Two thirds keeps the dark band visible on dark pages.
                     outer = outerLight ? baseColor : Shade(baseColor, 0.67f);
