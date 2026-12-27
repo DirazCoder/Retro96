@@ -685,7 +685,22 @@ public sealed class VbsInterpreter
     {
         foreach (var branch in stmt.Branches)
         {
-            if (EvalExpr(branch.Condition, f).IsConditionTrue())
+            bool met;
+            try
+            {
+                met = EvalExpr(branch.Condition, f).IsConditionTrue();
+            }
+            catch (VbsRuntimeException ex)
+            {
+                // Verified against real VBScript (productiverage.com,
+                // rhino3d.com error-handling guide): a suppressed error in
+                // an If/ElseIf condition makes the condition count as MET
+                // — execution continues into that branch's body.
+                if (!f.ErrorResumeNext) throw;
+                UpdateErr(ex);
+                met = true;
+            }
+            if (met)
             {
                 ExecuteStatementList(branch.Body, f);
                 return;
@@ -738,13 +753,34 @@ public sealed class VbsInterpreter
     private void ExecFor(VbsForStatement stmt, VbsFrame f)
     {
         var cell = ResolveCellForWrite(stmt.Variable, f);
-        var from = EvalExpr(stmt.From, f);          // bounds evaluated ONCE
-        var to = EvalExpr(stmt.To, f);
-        var step = stmt.Step != null ? EvalExpr(stmt.Step, f) : VbsVariant.Of((short)1);
-        double stepNum = step.ToDoubleMath();
-        if (double.IsNaN(stepNum))
-            throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch", stmt.Line);
-        string cmp = stepNum >= 0 ? "<=" : ">=";
+        VbsVariant from, to, step;
+        string cmp;
+        try
+        {
+            from = EvalExpr(stmt.From, f);          // bounds evaluated ONCE
+            to = EvalExpr(stmt.To, f);
+            step = stmt.Step != null ? EvalExpr(stmt.Step, f) : VbsVariant.Of((short)1);
+            double stepNum = step.ToDoubleMath();
+            if (double.IsNaN(stepNum))
+                throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch", stmt.Line);
+            cmp = stepNum >= 0 ? "<=" : ">=";
+        }
+        catch (VbsRuntimeException ex)
+        {
+            // Verified against real VBScript (rhino3d.com error-handling
+            // guide): an error in the For header under Resume Next resumes
+            // INTO the loop body — it runs once with the control variable
+            // still unwritten, and the Next raises a suppressed error 92
+            // ("For loop not initialized") that exits the loop.
+            if (!f.ErrorResumeNext) throw;
+            UpdateErr(ex);
+            try { ExecuteStatementList(stmt.Body, f); }
+            catch (VbsExitLoopException exit) when (exit.Kind == VbsExitKind.For) { return; }
+            var notInitialized = new VbsRuntimeException(VbsErrorNumbers.ForLoopNotInitialized,
+                "For loop not initialized", stmt.Line);
+            if (f.ErrorResumeNext) { UpdateErr(notInitialized); return; }
+            throw notInitialized;   // the body turned Resume Next off
+        }
 
         cell.Value = from;
         while (true)
