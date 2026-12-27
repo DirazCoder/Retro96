@@ -533,6 +533,10 @@ public static class Program
         TestFormTableDomSurface();
         TestUserDataBehavior();
         TestCssExpression();
+        {
+            var (passed, failed) = EngineThreadIntegrationTests.Run();
+            _passed += passed; _failed += failed;
+        }
 
         Console.WriteLine($"\n{(_failed == 0 ? $"ALL {_passed} CHECKS PASS" : _failed + " FAILURES")}");
         return _failed == 0 ? 0 : 1;

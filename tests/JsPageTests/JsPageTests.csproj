@@ -17,6 +17,7 @@
   <ItemGroup>
     <!-- headless stubs (same approach as RetroTests) -->
     <Compile Include="Program.cs" />
+    <Compile Include="EngineThreadIntegrationTests.cs" />
     <Compile Include="DebugLogStub.cs" />
     <Compile Include="BrowserCanvasStub.cs" />
     <!-- engine sources (mirrors the RetroTests compile set) -->
@@ -43,6 +44,11 @@
     <Compile Include="../../retro96/Engine/Render/ImageDecoder.cs" />
     <Compile Include="../../retro96/Engine/Render/DataUriDecoder.cs" />
     <Compile Include="../../retro96/Engine/Render/Renderer.cs" />
+    <Compile Include="../../retro96/Engine/Render/PublishedFrame.cs" />
+    <Compile Include="../../retro96/Engine/Render/FramePublisher.cs" />
+    <Compile Include="../../retro96/Engine/Render/ScrollSync.cs" />
+    <Compile Include="../../retro96/Engine/Render/EngineInputQueue.cs" />
+    <Compile Include="../../retro96/Engine/Threading/EngineThread.cs" />
     <Compile Include="../../retro96/Engine/Render/GlyphSubstitution.cs" />
     <Compile Include="../../retro96/Engine/Render/TextareaOverlay.cs" />
     <Compile Include="../../retro96/Engine/Render/SelectionOverlay.cs" />
