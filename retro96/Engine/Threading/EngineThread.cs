@@ -57,6 +57,13 @@ public sealed class EngineThread : IDisposable
 
     public bool IsAlive => !_disposed && _thread.IsAlive;
 
+    /// <summary>Thread id of the engine thread. Dispatchers use this to
+    /// run nested engine work INLINE when the caller is already the
+    /// engine thread (re-entrancy preserves ordering: a posted batch that
+    /// calls SetPage then fires onload must not have SetPage deferred to
+    /// the NEXT queue item while onload runs first).</summary>
+    public int ManagedThreadId => _thread.ManagedThreadId;
+
     /// <summary>Queues work for the engine thread. Returns false once the
     /// thread is shutting down (the work will not run).</summary>
     public bool Post(Action work)

@@ -21,32 +21,52 @@ using System;
 public sealed class EngineDispatcher
 {
     private readonly Func<Action, bool> _post;
+    // Thread id whose nested calls run inline (re-entrancy). -1 = none.
+    private readonly int _inlineThreadId;
 
-    private EngineDispatcher(Func<Action, bool> post) => _post = post;
+    private EngineDispatcher(Func<Action, bool> post, int inlineThreadId)
+    {
+        _post = post;
+        _inlineThreadId = inlineThreadId;
+    }
 
     /// <summary>Inline dispatcher: work runs immediately on the caller
     /// (single-threaded semantics; the default everywhere except the
     /// shell).</summary>
-    public static EngineDispatcher Inline { get; } = new(_ => { _(); return true; });
+    public static EngineDispatcher Inline { get; } = new(_ => { _(); return true; }, -1);
 
     /// <summary>Engine-thread dispatcher: work is queued to the given
-    /// EngineThread.</summary>
+    /// EngineThread. Nested calls made ON the engine thread run inline so
+    /// a posted batch keeps its internal ordering (SetPage before onload,
+    /// install before use).</summary>
     public static EngineDispatcher ForEngine(EngineThread engine) =>
-        new(engine.Post);
+        new(engine.Post, engine.ManagedThreadId);
 
     /// <summary>True when work is deferred (engine-thread mode).</summary>
     public bool IsDeferred { get; private init; }
 
     public static EngineDispatcher DeferredForTesting(Func<Action, bool> post) =>
-        new(post) { IsDeferred = true };
+        new(post, -1) { IsDeferred = true };
 
-    private EngineDispatcher(Func<Action, bool> post, bool isDeferred)
+    private EngineDispatcher(Func<Action, bool> post, int inlineThreadId, bool isDeferred)
     {
         _post = post;
+        _inlineThreadId = inlineThreadId;
         IsDeferred = isDeferred;
     }
 
-    /// <summary>Runs work on the engine (or inline). Returns false when
-    /// the work will not run (engine shut down).</summary>
-    public bool Run(Action work) => _post(work);
+    /// <summary>Runs work on the engine (or inline). Re-entrant calls from
+    /// the engine thread itself execute immediately, preserving batch
+    /// ordering. Returns false when the work will not run (engine shut
+    /// down).</summary>
+    public bool Run(Action work)
+    {
+        if (_inlineThreadId >= 0 &&
+            Environment.CurrentManagedThreadId == _inlineThreadId)
+        {
+            work();
+            return true;
+        }
+        return _post(work);
+    }
 }
