@@ -1,0 +1,52 @@
+namespace Retro96.Engine.Threading;
+
+using System;
+
+/// <summary>
+/// Where engine work runs. The default is inline (same thread) — the
+/// headless tests and every existing code path keep their single-threaded
+/// behaviour and their ordering guarantees. The shell installs an
+/// EngineThread-backed dispatcher at startup: after that, everything
+/// routed through RunOnEngine executes on the engine thread, in FIFO
+/// order, and the UI thread only touches published frames.
+///
+/// This seam is what makes the flip reviewable: every engine entry point
+/// routes through ONE method, and the behavioural change is which
+/// delegate is installed — not a rewrite of each call site.
+///
+/// Post semantics: fire-and-forget, never blocks the UI thread. If the
+/// engine is shutting down the work is dropped (return false) — stale
+/// engine work after close must never run against a torn-down tab.
+/// </summary>
+public sealed class EngineDispatcher
+{
+    private readonly Func<Action, bool> _post;
+
+    private EngineDispatcher(Func<Action, bool> post) => _post = post;
+
+    /// <summary>Inline dispatcher: work runs immediately on the caller
+    /// (single-threaded semantics; the default everywhere except the
+    /// shell).</summary>
+    public static EngineDispatcher Inline { get; } = new(_ => { _(); return true; });
+
+    /// <summary>Engine-thread dispatcher: work is queued to the given
+    /// EngineThread.</summary>
+    public static EngineDispatcher ForEngine(EngineThread engine) =>
+        new(engine.Post);
+
+    /// <summary>True when work is deferred (engine-thread mode).</summary>
+    public bool IsDeferred { get; private init; }
+
+    public static EngineDispatcher DeferredForTesting(Func<Action, bool> post) =>
+        new(post) { IsDeferred = true };
+
+    private EngineDispatcher(Func<Action, bool> post, bool isDeferred)
+    {
+        _post = post;
+        IsDeferred = isDeferred;
+    }
+
+    /// <summary>Runs work on the engine (or inline). Returns false when
+    /// the work will not run (engine shut down).</summary>
+    public bool Run(Action work) => _post(work);
+}

@@ -169,6 +169,48 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // UI scrolls the last frame immediately and posts the offset; the
     // publisher adopts it so the next frame carries it.
     private readonly ScrollSync _scrollSync = new();
+    // Where engine work runs. Inline by default (headless tests,
+    // single-threaded ordering). The shell installs the EngineThread
+    // dispatcher after the handle exists — that flips every RunOnEngine
+    // call site onto the engine thread without rewriting them.
+    private Engine.Threading.EngineDispatcher _engineDispatcher =
+        Engine.Threading.EngineDispatcher.Inline;
+    private Engine.Threading.EngineThread? _engineThread;
+
+    /// <summary>Installs the real engine thread. Called once by the shell
+    /// (Form1) when the tab is created. After this, everything routed
+    /// through RunOnEngine executes on the engine thread.</summary>
+    public void AttachEngineThread(Engine.Threading.EngineThread engine)
+    {
+        ArgumentNullException.ThrowIfNull(engine);
+        if (!ReferenceEquals(_engineDispatcher, Engine.Threading.EngineDispatcher.Inline))
+            return;   // already attached; the first engine wins
+        _engineThread = engine;
+        _engineDispatcher = Engine.Threading.EngineDispatcher.ForEngine(engine);
+    }
+
+    /// <summary>Runs work on the engine thread (inline in headless mode).
+    /// The ONLY routing point for engine work; keep every new engine-side
+    /// entry going through this so the flip stays total.</summary>
+    internal bool RunOnEngine(Action work)
+    {
+        if (IsDisposed) return false;
+        return _engineDispatcher.Run(work);
+    }
+
+    /// <summary>Cooperative stop: cancels the page's scripts and shuts the
+    /// engine thread down. Call from tab close / navigation teardown.</summary>
+    public void ShutdownEngine()
+    {
+        _jsInterpreter?.RequestCancel();
+        foreach (var view in _frames.Values)
+            view.Interpreter?.RequestCancel();
+        _engineThread?.Dispose();
+        _engineThread = null;
+        _engineDispatcher = Engine.Threading.EngineDispatcher.Inline;
+        _publisher.Reset();
+        _scrollSync.Reset();
+    }
 
     // ── compositor (RETRO96_COMPOSITE_LAYERS, default on) ────────────
     // One persistent cache per canvas: chunks survive across frames and
@@ -1045,6 +1087,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         ArgumentNullException.ThrowIfNull(doc);
         ArgumentNullException.ThrowIfNull(rootBox);
+        // Installing a page is engine work. In inline mode (tests, and the
+        // shell until the flip) this runs immediately; once the engine
+        // thread is attached the shell posts the whole UpdatePage batch,
+        // so SetPage arrives already on the engine thread and the nested
+        // RunOnEngine executes inline there.
+        RunOnEngine(() => SetPageCore(doc, rootBox, js, fontCache, images));
+    }
+
+    private void SetPageCore(DomDocument doc, LayoutBox rootBox,
+                             JsInterpreter js, FontCache fontCache, ImageCache images)
+    {
 
         // Before the VBScript teardown, so window_onunload still has a session.
         // A source edit reuses the interpreter, so it is not an unload.
@@ -8331,12 +8384,24 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_rootBox == null || _document == null ||
             _fontCache == null || _imageCache == null || _resourceLoader == null)
             return;
+        // Reflow (and the page's onresize script) is engine work.
+        RunOnEngine(RunResizeReflow);
+    }
+
+    private void RunResizeReflow()
+    {
+        if (_rootBox == null || _document == null ||
+            _fontCache == null || _imageCache == null || _resourceLoader == null)
+            return;
 
         // window_onresize: the page saw a viewport resize (checklist §8).
         try { FireVbsWindowEvent(_document, "onresize"); }
         catch { /* a resize handler must never break the reflow */ }
 
         ReflowDocumentToStableViewport();
+        // The published frame now describes pre-reflow geometry.
+        _framePublishedForCurrentLists = false;
+        Invalidate();
     }
 
     private void RecenterScrollAxesIfContentFits()
@@ -15131,7 +15196,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _jsTimer.Stop();
             return;
         }
+        // The WinForms timer is a UI-side SCHEDULING HINT: the engine work
+        // (interpreter ticks, reflow flush, status read) runs on the engine
+        // thread via RunOnEngine; the UI thread only owns the timer itself.
+        RunOnEngine(RunJsTimerTick);
+    }
 
+    /// <summary>Engine-side body of the JS timer tick. Runs on the engine
+    /// thread once AttachEngineThread installed the dispatcher; inline in
+    /// headless mode, with identical ordering.</summary>
+    private void RunJsTimerTick()
+    {
         using var timing = Retro96.DebugLog.Time("js-tick");
 
         // A modal dialog inside a timer re-enters this tick; only the outer one flushes.
@@ -16205,7 +16280,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     _rerenderQueued = false;
                     if (IsDisposed) return;
                     if (_fontCache != null && _imageCache != null && _resourceLoader != null)
-                        ReRenderPage(_fontCache, _imageCache, _resourceLoader);
+                        RunOnEngine(() =>
+                        {
+                            ReRenderPage(_fontCache, _imageCache, _resourceLoader);
+                            _framePublishedForCurrentLists = false;
+                            BeginInvoke(Invalidate);
+                        });
                     else
                         Invalidate();
                 });
