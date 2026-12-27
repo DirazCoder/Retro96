@@ -2095,6 +2095,7 @@ public static class LayoutEngine
         float provY = currentY;
         box.X = provX;
         box.Y = provY;
+        ResolveBoxPercentages(box, containingWidth);
 
         if (box.BoxType == BoxType.Table)
         {
@@ -2124,7 +2125,21 @@ public static class LayoutEngine
                                   + box.MarginLeft + box.MarginRight
                                   + box.BorderLeft + box.BorderRight
                                   + box.PaddingLeft + box.PaddingRight;
+            // floatContainerW is the float's own size, so keep LayoutBlock from
+            // re-resolving percent margins and padding against it.
+            var margins = (box.MarginTopPercent, box.MarginRightPercent,
+                           box.MarginBottomPercent, box.MarginLeftPercent);
+            var paddings = (box.PaddingTopPercent, box.PaddingRightPercent,
+                            box.PaddingBottomPercent, box.PaddingLeftPercent);
+            (box.MarginTopPercent, box.MarginRightPercent,
+             box.MarginBottomPercent, box.MarginLeftPercent) = (null, null, null, null);
+            (box.PaddingTopPercent, box.PaddingRightPercent,
+             box.PaddingBottomPercent, box.PaddingLeftPercent) = (null, null, null, null);
             LayoutBlock(box, floatContainerW, containingHeight);
+            (box.MarginTopPercent, box.MarginRightPercent,
+             box.MarginBottomPercent, box.MarginLeftPercent) = margins;
+            (box.PaddingTopPercent, box.PaddingRightPercent,
+             box.PaddingBottomPercent, box.PaddingLeftPercent) = paddings;
         }
 
         float boxW = box.BorderLeft + box.BorderRight
