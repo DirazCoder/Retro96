@@ -463,6 +463,12 @@ public partial class Form1 : Form
         BrowserRuntime.Apply(_settings);
         InitializeComponent();
         InitializeBrowser();
+        // One dedicated engine thread per tab-window: DOM, JS, VBScript,
+        // style, layout, timers and display-list recording move off the UI
+        // thread. Same-window frames share it (they live in the canvas).
+        // STA + message loop; cooperative shutdown; no Thread.Abort.
+        var engine = new Engine.Threading.EngineThread("Retro96-Engine");
+        _canvas.AttachEngineThread(engine);
         _canvas.ZoomFactor = _settings.DefaultPageZoomPercent / 100f;
         InitializeBuiltInFeatures();
         _pluginManager = new PluginManager(this);
@@ -491,6 +497,11 @@ public partial class Form1 : Form
                 _settings.Save();
             }
             _loadCts?.Cancel();
+            // Cancel running scripts cooperatively and join the engine
+            // thread BEFORE disposing the caches/interpreters it may still
+            // be touching. RequestCancel unwinds within 32-64 nodes, so
+            // this join is prompt even mid-script.
+            _canvas.ShutdownEngine();
             if (_settings.DiscardPageStateOnClose)
             {
                 _canvas.ClearForNavigation();
@@ -2903,9 +2914,14 @@ public partial class Form1 : Form
     // Page display / history
     // ─────────────────────────────────────────────────────────────────────
 
-    private Size GetCanvasSize() =>
-        InvokeRequired ? (Size)Invoke(() => _canvas.GetLayoutViewportSize())
-                       : _canvas.GetLayoutViewportSize();
+    private Size GetCanvasSize()
+    {
+        // Thread-safe from the engine thread: ClientSize is a cross-thread
+        // READ (legal on WinForms), scrollbar visibility comes from the
+        // canvas's own state, and no synchronous Invoke back to the UI may
+        // happen here — the UI thread may be joining the engine at close.
+        return _canvas.GetLayoutViewportSizeThreadSafe();
+    }
 
     private void UpdatePage(DomDocument document, LayoutBox rootBox, string url,
                             HistoryEntry entry)

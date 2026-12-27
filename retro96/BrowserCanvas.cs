@@ -1814,19 +1814,75 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     public virtual void ShowAlert(string message)
     {
         if (!BrowserRuntime.JavaScriptDialogsEnabled) return;
-        MessageBox.Show(FindForm(), message, "Retro96", MessageBoxButtons.OK);
+        ShowDialogBlockingEngine(() =>
+            MessageBox.Show(FindForm(), message, "Retro96", MessageBoxButtons.OK));
     }
 
     public virtual bool ShowConfirm(string message)
     {
         if (!BrowserRuntime.JavaScriptDialogsEnabled) return false;
-        return MessageBox.Show(FindForm(), message, "Retro96", MessageBoxButtons.YesNo) == DialogResult.Yes;
+        return ShowDialogBlockingEngine(() =>
+            MessageBox.Show(FindForm(), message, "Retro96", MessageBoxButtons.YesNo) ==
+            DialogResult.Yes);
     }
 
     public virtual string? ShowPrompt(string message, string defaultValue)
     {
         if (!BrowserRuntime.JavaScriptDialogsEnabled) return null;
-        return PromptDialog.Show(FindForm(), message, defaultValue, "Retro96 — JavaScript prompt");
+        return ShowDialogBlockingEngine(() =>
+            PromptDialog.Show(FindForm(), message, defaultValue, "Retro96 — JavaScript prompt"));
+    }
+
+    /// <summary>Dialog bridge for scripts running on the ENGINE thread:
+    /// the dialog is shown by the UI (Control.InvokeAsync — fire-and-forget
+    /// from here), the SCRIPT blocks on a TaskCompletionSource until the
+    /// user answers, and the UI thread never waits on the engine. On the
+    /// UI thread (inline dispatcher mode) this runs the dialog directly —
+    /// a modal there is the era-correct behaviour and pumps the loop.
+    /// Subclasses (tests) override the dialog itself, not this plumbing.</summary>
+    private T ShowDialogBlockingEngine<T>(Func<T> showDialog)
+    {
+        // Inline mode (headless tests / pre-flip): direct call.
+        if (ReferenceEquals(_engineDispatcher, Engine.Threading.EngineDispatcher.Inline) ||
+            !IsHandleCreated || IsDisposed)
+        {
+            return showDialog();
+        }
+
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var posted = BeginInvoke(new Action(() =>
+        {
+            try { tcs.TrySetResult(showDialog()); }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+                Retro96.DebugLog.WriteException("Dialog bridge", ex);
+            }
+        }));
+        if (posted == null)
+        {
+            // Handle torn down under us: answer as if dismissed.
+            return showDialog();
+        }
+        // Block the SCRIPT (engine thread), never the UI. Cancellation is
+        // cooperative: a closing tab unwinds the interpreter, which does
+        // not run this wait's continuation — but the wait must also give up
+        // when the canvas dies, hence the disposal watch.
+        var waitTask = tcs.Task;
+        while (!waitTask.IsCompleted)
+        {
+            if (IsDisposed || !IsHandleCreated)
+            {
+                tcs.TrySetCanceled();
+                break;
+            }
+            waitTask.Wait(50);
+        }
+        try { return waitTask.Result; }
+        catch (AggregateException ax) when (ax.InnerException is OperationCanceledException)
+        {
+            return default!;
+        }
     }
 
     public void WriteLine(string text) =>
@@ -3732,6 +3788,34 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// <summary>CSS viewport used by layout zoom.
     /// This is deliberately different from the physical paint viewport so
     /// text wrapping/flow changes instead of scaling a screenshot. </summary>
+    /// <summary>Layout viewport readable from any thread. ClientSize is a
+    /// cross-thread READ (legal); the scrollbar flags are written by the
+    /// engine and read here without locking — worst case a paint uses the
+    /// previous visibility, corrected next publish. No synchronous UI
+    /// marshalling: the UI thread may be joining the engine at teardown.
+    /// </summary>
+    public System.Drawing.Size GetLayoutViewportSizeThreadSafe()
+    {
+        try
+        {
+            int w = Math.Max(1, ClientSize.Width);
+            int h = Math.Max(1, ClientSize.Height);
+            bool useTopLevelScrollbars = !IsTopLevelFrameset;
+            if (useTopLevelScrollbars && _showVerticalScrollbar)
+                w = Math.Max(0, w - (int)TopScrollbarExtent);
+            if (useTopLevelScrollbars && _showHorizontalScrollbar)
+                h = Math.Max(0, h - (int)TopScrollbarExtent);
+            float zoom = Math.Max(0.25f, _layoutZoom);
+            return new System.Drawing.Size(
+                Math.Max(1, (int)MathF.Floor(w / zoom)),
+                Math.Max(1, (int)MathF.Floor(h / zoom)));
+        }
+        catch
+        {
+            return new System.Drawing.Size(800, 600);
+        }
+    }
+
     public System.Drawing.Size GetLayoutViewportSize()
     {
         if (IsGestureZoomActive &&
