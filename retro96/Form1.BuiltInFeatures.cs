@@ -28,7 +28,7 @@ public partial class Form1
         BuildHelpMenu();
         InitializeFindZoomUi();
         _canvas.PluginContextMenuRequested += (menu, context) => _pluginManager?.PopulateContextMenu(menu, context);
-        _canvas.EmbeddedMidiControlRequested += HandleEmbeddedMidiControl;
+        _canvas.EmbeddedMidiControlRequested += action => OnUiThread(() => HandleEmbeddedMidiControl(action));
 
         int fileIndex = _toolbar.Items.IndexOf(_btnFile);
         if (fileIndex >= 0)

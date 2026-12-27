@@ -303,6 +303,32 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void SetCaptureFromBatch(bool capture) => Capture = capture;
 
+    // The same per-thread problem, for the other input state that engine
+    // batches use. The UI handlers snapshot the modifiers before posting.
+    private volatile Keys _inputModifiers;
+
+    private new Keys ModifierKeys => InvokeRequired ? _inputModifiers : Control.ModifierKeys;
+
+    private new Cursor Cursor
+    {
+        get => base.Cursor;
+        set
+        {
+            if (!InvokeRequired) { base.Cursor = value; return; }
+            if (!IsHandleCreated || IsDisposed) return;
+            try { BeginInvoke(() => base.Cursor = value); }
+            catch (InvalidOperationException) { /* handle torn down under us */ }
+        }
+    }
+
+    private new void Focus()
+    {
+        if (!InvokeRequired) { base.Focus(); return; }
+        if (!IsHandleCreated || IsDisposed) return;
+        try { BeginInvoke(() => base.Focus()); }
+        catch (InvalidOperationException) { /* handle torn down under us */ }
+    }
+
     /// <summary>Invalidate usable INSIDE engine batches: same-thread calls
     /// invalidate directly (the UI thread); engine-thread calls coalesce to
     /// one marshalled invalidate at batch end (RunOnEngine).</summary>
@@ -2062,8 +2088,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             64 => MessageBoxIcon.Information,
             _ => MessageBoxIcon.None
         };
-        var result = MessageBox.Show(FindForm(), prompt,
-            string.IsNullOrEmpty(title) ? "Retro96" : title, nativeButtons, icon);
+        var result = ShowDialogBlockingEngine(() => MessageBox.Show(FindForm(), prompt,
+            string.IsNullOrEmpty(title) ? "Retro96" : title, nativeButtons, icon));
         return result switch
         {
             DialogResult.OK => VbsMsgBoxResult.Ok,
@@ -10574,6 +10600,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        _inputModifiers = Control.ModifierKeys;
         NoteUserGesture();
         base.OnMouseDown(e);
 
@@ -11221,6 +11248,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
+        _inputModifiers = Control.ModifierKeys;
         using var timing = Retro96.DebugLog.Time("mousemove");
         base.OnMouseMove(e);
         // A pressed link owns the mouse gesture from down to up.  Do not run
@@ -11770,6 +11798,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        _inputModifiers = Control.ModifierKeys;
         base.OnMouseUp(e);
 
         // UI-owned capture releases first (scrollbar drags); the rest is
@@ -11976,6 +12005,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override void OnMouseDoubleClick(MouseEventArgs e)
     {
+        _inputModifiers = Control.ModifierKeys;
         base.OnMouseDoubleClick(e);
         if (_suppressNextMouseDoubleClick)
         {
