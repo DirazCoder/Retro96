@@ -33,7 +33,8 @@ public static class StyleResolver
         IReadOnlyList<HoverSelectorEntry> Selectors, long Revision,
         string MediaType, bool StylesDisabled, float ViewportWidth,
         IReadOnlyList<StateSelectorEntry> StateSelectors);
-    private sealed record StateSelectorEntry(CssSelector Selector, bool ReplacesFocusRing);
+    private sealed record StateSelectorEntry(
+        CssSelector Selector, bool ReplacesFocusRing, bool RequiresLayout);
     private sealed record AuthorRuleEntry(
         AuthorRuleIndex Index, long Revision, string MediaType,
         bool StylesDisabled, float ViewportWidth);
@@ -97,6 +98,17 @@ public static class StyleResolver
         if (element == null || !HoverRuleCache.TryGetValue(doc, out var entry)) return false;
         return HoveredElementAndAncestors(element).Any(node =>
             entry.StateSelectors.Any(rule => rule.Selector.StateCompoundFits(node, state)));
+    }
+
+    /// <summary>Whether a rule for that state on this element sets anything
+    /// that can move boxes.</summary>
+    internal static bool StateRequiresLayout(DomDocument doc, DomElement? element, string state)
+    {
+        EnsureAuthorRuleCache(doc, out _);
+        if (element == null || !HoverRuleCache.TryGetValue(doc, out var entry)) return false;
+        return HoveredElementAndAncestors(element).Any(node =>
+            entry.StateSelectors.Any(rule =>
+                rule.RequiresLayout && rule.Selector.StateCompoundFits(node, state)));
     }
 
     /// <summary>Whether an author :focus rule draws its own outline or border
@@ -202,7 +214,9 @@ public static class StyleResolver
                 .Select(selector => new StateSelectorEntry(
                     selector, rule.Declarations.Any(declaration =>
                         declaration.Property.StartsWith("outline", StringComparison.OrdinalIgnoreCase) ||
-                        declaration.Property.StartsWith("border", StringComparison.OrdinalIgnoreCase)))))
+                        declaration.Property.StartsWith("border", StringComparison.OrdinalIgnoreCase)),
+                    rule.Declarations.Any(declaration =>
+                        !IsPaintOnlyHoverProperty(declaration.Property)))))
             .ToArray();
         var entry = new HoverRuleEntry(
             selectors, doc.StyleRulesRevision, doc.MediaType,

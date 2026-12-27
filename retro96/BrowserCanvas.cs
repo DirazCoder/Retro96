@@ -10568,7 +10568,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _focusedInputFrame = frameView;
             _fieldValueAtFocus = GetFieldText(el);
             if (focusDoc != null)
-                UpdateCssInteractionState(focusDoc, focusDoc.HoveredElement, focusDoc.ActiveElement, el, relayout: false);
+                UpdateCssInteractionState(focusDoc, focusDoc.HoveredElement, focusDoc.ActiveElement, el);
             js?.FireEvent(el, "onfocus");   // FIX: clicking a field never fired onfocus
 
             // A textarea's scroll position is control-local state. Re-focusing
@@ -10619,7 +10619,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // but ordinary focus/blur must not preserve manual scrolling.
             _fieldScrollX = 0f;
             _fieldFindScrollXs.Remove(el);
-            InvalidateDisplayLists();
         }
         _focusedInput = null;
         _focusedInputFrame = null;
@@ -10645,7 +10644,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _lastFieldClickFrame = null;
         _fieldClickCount = 0;
 
-        RequestRerender();
+        var ownerDoc = ownerFrame?.Document ?? _document;
+        if (ownerFrame != null || ownerDoc == null)
+        {
+            // Also drops the cached picture that holds the old input viewport.
+            RequestRerender();
+            return;
+        }
+        if (!TryRepaintChangedAreas(ownerDoc, new Dictionary<DomElement, int>(), [el]))
+            InvalidateDisplayLists();
+        InvalidateFromBatch();
     }
 
     // ─────────────────────────────────────────────────────────────────────
@@ -10753,13 +10761,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                               StyleResolver.StateCanRestyle(doc, previousStateActive, "active")) ||
             focusedChanged && (StyleResolver.StateCanRestyle(doc, focused, "focus") ||
                                StyleResolver.StateCanRestyle(doc, previousStateFocused, "focus"));
-        relayout &= hoverLayoutChanged || stateCanRestyle;
+        // Checks the states that didn't change too: a press resolves styles
+        // without layout, and the release has to catch geometry up.
+        bool stateNeedsLayout = (activeChanged || focusedChanged) &&
+            (StyleResolver.StateRequiresLayout(doc, active, "active") ||
+             StyleResolver.StateRequiresLayout(doc, previousStateActive, "active") ||
+             StyleResolver.StateRequiresLayout(doc, focused, "focus") ||
+             StyleResolver.StateRequiresLayout(doc, previousStateFocused, "focus"));
+        relayout &= hoverLayoutChanged || stateNeedsLayout;
 
         // No :hover rule matched before or after this move, so nothing can
         // look different. Skip the whole-document style resolve.
         // Pressing a text field or plain content shows nothing without a
         // rule for it, and re-recording a large page is far from free.
-        if (!focusedChanged && !hoverStyleChanged && !stateCanRestyle &&
+        if (!relayout && !focusedChanged && !hoverStyleChanged && !stateCanRestyle &&
             !PaintsPressedState(previousStateActive) && !PaintsPressedState(active))
             return;
 
@@ -10982,6 +10997,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (!ReferenceEquals(_focusedInput, horizontalTextarea))
                 FocusControl(horizontalTextarea, 0, horizontalScrollbarFrame?.Interpreter,
                     horizontalScrollbarFrame);
+            // A :focus rule can relayout, which replaces the hit-tested box.
+            var focusedRoot = horizontalScrollbarFrame?.RootBox ?? _rootBox;
+            if (focusedRoot != null)
+                horizontalScrollbarBox =
+                    FindBoxForElement(focusedRoot, horizontalTextarea) ?? horizontalScrollbarBox;
             var geo = GetTextareaGeometry(horizontalTextarea, horizontalScrollbarBox,
                 horizontalScrollbarFrame);
             if (geo != null && TryGetTextareaHorizontalScrollbarMetrics(
@@ -11144,7 +11164,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     previousFocus.Interpreter?.FireEvent(previousFocus.Element, "onblur");
                 UpdateCssInteractionState(previousFocus.Document,
                     previousFocus.Document.HoveredElement,
-                    previousFocus.Document.ActiveElement, null, relayout: false);
+                    previousFocus.Document.ActiveElement, null);
             }
 
             var frameFocusedElement = frameView.Document.FocusedElement;
@@ -11157,7 +11177,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     frameView.Interpreter?.FireEvent(frameFocusedElement, "onblur");
                 UpdateCssInteractionState(frameView.Document,
                     frameView.Document.HoveredElement,
-                    frameView.Document.ActiveElement, null, relayout: false);
+                    frameView.Document.ActiveElement, null);
             }
 
             // Buttons and other form controls inside a frame get the same
@@ -15151,7 +15171,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 current.Interpreter?.FireEvent(current.Element, "onblur");
 
             UpdateCssInteractionState(current.Document, current.Document.HoveredElement,
-                current.Document.ActiveElement, null, relayout: false);
+                current.Document.ActiveElement, null);
         }
 
         _keyboardFocusFrame = targetFrame;
