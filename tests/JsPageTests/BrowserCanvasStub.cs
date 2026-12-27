@@ -76,6 +76,8 @@ public class BrowserCanvas
         DomDocument document,
         IReadOnlyList<KeyValuePair<DomElement, DocumentBindingsState.CompositedStyleSnapshot>> updates) =>
         false;
+    public bool TryPatchTextAndColors(DomDocument document, HashSet<DomElement> changed) =>
+        false;
     public bool TryUpdateFixedWidthText(
         DomElement element, DomText textNode, string newText, bool awaitingPromotion) =>
         false;
