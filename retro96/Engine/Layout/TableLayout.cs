@@ -214,8 +214,10 @@ public static class TableLayout
                     horizontalPadding, horizontalBorders);
                 if (expl.HasValue)
                 {
-                    minC = Math.Max(minC, expl.Value);
-                    prefC = minC;
+                    // In a table with its own width="", a spanning cell's width
+                    // is only a preference; content alone sets the minimum.
+                    prefC = Math.Max(minC, expl.Value);
+                    if (!tableWidthAttr.HasValue) minC = prefC;
                 }
 
                 int end = Math.Min(cell.ColEnd, colCount);
@@ -1884,7 +1886,8 @@ public static class TableLayout
                     ? CachedCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
                     : CachedCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
                 float? expl = ResolveCellWidth(entry.Box.Element, 0f, pad.Left + pad.Right, brd.Left + brd.Right);
-                if (expl.HasValue) cellW = Math.Max(cellW, expl.Value);
+                if (expl.HasValue && !(min && attrPx.HasValue))
+                    cellW = Math.Max(cellW, expl.Value);
 
                 float sum = 0f;
                 for (int c = entry.Col; c < end; c++) sum += colW[c];
