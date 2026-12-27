@@ -33,6 +33,7 @@ public sealed record VbsPunctToken(string Text, int Line, int Column)
     : VbsToken(VbsTokenKind.Punctuator, Line, Column)
 {
     public string Text { get; } = Text ?? throw new ArgumentNullException(nameof(Text));
+    public bool SpaceBefore { get; init; }
 }
 
 public static class VbsKeywords

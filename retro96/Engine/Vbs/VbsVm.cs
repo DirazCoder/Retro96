@@ -562,7 +562,7 @@ internal sealed class VbsVm
                 case VbsOp.Cmp:
                 {
                     var r = stack[--f.Sp];
-                    stack[f.Sp - 1] = VbsOps.Compare(stack[f.Sp - 1], r, CmpOps[code[pc]]);
+                    stack[f.Sp - 1] = VbsOps.CompareExpr(stack[f.Sp - 1], r, CmpOps[code[pc] & 7], code[pc] >> 3);
                     break;
                 }
                 case VbsOp.IsOp: { var r = stack[--f.Sp]; stack[f.Sp - 1] = VbsOps.IsOp(stack[f.Sp - 1], r); break; }

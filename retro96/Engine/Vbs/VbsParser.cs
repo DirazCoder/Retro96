@@ -173,6 +173,11 @@ public sealed class VbsParser
         return list;
     }
 
+    /// <summary>A '.' that continues the previous expression. Inside With,
+    /// `Echo .Name` passes .Name as an argument rather than reading Echo.Name.</summary>
+    private bool CheckMemberDot() =>
+        CheckPunct(".") && !(_withDepth > 0 && Peek() is VbsPunctToken { SpaceBefore: true });
+
     private VbsStmt ParseStatementCore()
     {
         int line = Peek().Line, col = Peek().Column;
@@ -452,7 +457,7 @@ public sealed class VbsParser
         int col = Peek().Column;
         Advance();   // leading '.'
         VbsExpr callee = new VbsWithMemberExpr(line, ExpectMemberName());
-        while (CheckPunct("."))
+        while (CheckMemberDot())
         {
             Advance();
             callee = new VbsMemberExpr(line, callee, ExpectMemberName());
@@ -895,7 +900,7 @@ public sealed class VbsParser
     {
         int col = Peek().Column;
         VbsExpr callee = new VbsNameExpr(line, ExpectIdentifierName());
-        while (CheckPunct("."))
+        while (CheckMemberDot())
         {
             Advance();
             callee = new VbsMemberExpr(line, callee, ExpectMemberName());
@@ -917,7 +922,7 @@ public sealed class VbsParser
         if (!CheckPunct("."))
             throw Syntax(VbsErrorNumbers.ExpectedStatement,
                 "Expected '.' after 'Me'", line, col);
-        while (CheckPunct("."))
+        while (CheckMemberDot())
         {
             Advance();
             callee = new VbsMemberExpr(line, callee, ExpectMemberName());
@@ -1216,7 +1221,7 @@ public sealed class VbsParser
         var e = ParsePrimary();
         while (true)
         {
-            if (CheckPunct("."))
+            if (CheckMemberDot())
             {
                 Advance();
                 e = new VbsMemberExpr(e.Line, e, ExpectMemberName());

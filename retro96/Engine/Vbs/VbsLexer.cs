@@ -285,9 +285,10 @@ public sealed class VbsLexer
             throw new VbsSyntaxException(VbsErrorNumbers.SyntaxError,
                 $"Invalid character '{c}'", line, col);
 
+        bool spaceBefore = _pos > 0 && char.IsWhiteSpace(_s[_pos - 1]);
         _pos += text.Length;
         _col += text.Length;
-        _tokens.Add(new VbsPunctToken(text, line, col));
+        _tokens.Add(new VbsPunctToken(text, line, col) { SpaceBefore = spaceBefore });
         _lineHasToken = true;
     }
 }

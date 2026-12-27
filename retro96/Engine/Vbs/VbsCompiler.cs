@@ -460,6 +460,7 @@ internal static class VbsCompiler
             foreach (var c in stmt.Cases)
             {
                 var itemJumps = new List<int>();
+                bool literalSubject = VbsAst.IsLiteral(stmt.Subject);
                 foreach (var item in c.Items)
                 {
                     int j;
@@ -467,17 +468,17 @@ internal static class VbsCompiler
                     {
                         Op2(VbsOp.Load, (ushort)subj); Push();
                         CompileExpr(item.Value);
-                        EmitCmp(item.IsOperator);
+                        EmitCmp(item.IsOperator, VbsAst.LiteralFlags(literalSubject, item.Value));
                         j = Jump(VbsOp.JmpTrue);
                     }
                     else if (item.ToHigh != null)
                     {
                         Op2(VbsOp.Load, (ushort)subj); Push();
                         CompileExpr(item.Value);
-                        EmitCmp(">=");
+                        EmitCmp(">=", VbsAst.LiteralFlags(literalSubject, item.Value));
                         Op2(VbsOp.Load, (ushort)subj); Push();
                         CompileExpr(item.ToHigh);
-                        EmitCmp("<=");
+                        EmitCmp("<=", VbsAst.LiteralFlags(literalSubject, item.ToHigh));
                         Op(VbsOp.AndOp); Pop();
                         j = Jump(VbsOp.JmpTrue);
                     }
@@ -485,7 +486,7 @@ internal static class VbsCompiler
                     {
                         Op2(VbsOp.Load, (ushort)subj); Push();
                         CompileExpr(item.Value);
-                        EmitCmp("=");
+                        EmitCmp("=", VbsAst.LiteralFlags(literalSubject, item.Value));
                         j = Jump(VbsOp.JmpTrue);
                     }
                     itemJumps.Add(j);
@@ -509,9 +510,10 @@ internal static class VbsCompiler
         private static readonly Dictionary<string, byte> CmpOpcodes = new(StringComparer.Ordinal)
         { ["="] = 0, ["<>"] = 1, ["<"] = 2, ["<="] = 3, [">"] = 4, [">="] = 5 };
 
-        private void EmitCmp(string op)
+        // operand byte: low 3 bits = operator, upper bits = literal flags
+        private void EmitCmp(string op, int literals)
         {
-            Op1(VbsOp.Cmp, CmpOpcodes[op]);
+            Op1(VbsOp.Cmp, (byte)(CmpOpcodes[op] | literals << 3));
             Pop();
         }
 
@@ -801,7 +803,7 @@ internal static class VbsCompiler
             CompileExpr(b.Right);
             if (CmpOpcodes.TryGetValue(b.Operator, out byte cmpOp))
             {
-                Op1(VbsOp.Cmp, cmpOp);
+                Op1(VbsOp.Cmp, (byte)(cmpOp | VbsAst.LiteralFlags(VbsAst.IsLiteral(b.Left), b.Right) << 3));
             }
             else
             {

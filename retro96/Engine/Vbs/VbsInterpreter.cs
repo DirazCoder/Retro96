@@ -817,7 +817,7 @@ public sealed partial class VbsInterpreter
         {
             foreach (var item in c.Items)
             {
-                if (CaseMatches(subject, item, f))
+                if (CaseMatches(subject, VbsAst.IsLiteral(stmt.Subject), item, f))
                 {
                     ExecuteStatementList(c.Body, f);
                     return;
@@ -828,25 +828,25 @@ public sealed partial class VbsInterpreter
             ExecuteStatementList(stmt.ElseBody, f);
     }
 
-    private bool CaseMatches(VbsVariant subject, VbsSelectCaseItem item, VbsFrame f)
+    private bool CaseMatches(VbsVariant subject, bool literalSubject, VbsSelectCaseItem item, VbsFrame f)
     {
         if (item.IsOperator != null)
         {
             var v = EvalExpr(item.Value, f);
-            var r = VbsOps.Compare(subject, v, item.IsOperator);
+            var r = VbsOps.CompareExpr(subject, v, item.IsOperator, VbsAst.LiteralFlags(literalSubject, item.Value));
             return r.Type == VbVarType.Boolean && r.AsBoolean();
         }
         if (item.ToHigh != null)
         {
             var lo = EvalExpr(item.Value, f);
             var hi = EvalExpr(item.ToHigh, f);
-            var a = VbsOps.Compare(subject, lo, ">=");
-            var b = VbsOps.Compare(subject, hi, "<=");
+            var a = VbsOps.CompareExpr(subject, lo, ">=", VbsAst.LiteralFlags(literalSubject, item.Value));
+            var b = VbsOps.CompareExpr(subject, hi, "<=", VbsAst.LiteralFlags(literalSubject, item.ToHigh));
             return a.Type == VbVarType.Boolean && a.AsBoolean() &&
                    b.Type == VbVarType.Boolean && b.AsBoolean();
         }
         var plain = EvalExpr(item.Value, f);
-        var eq = VbsOps.Compare(subject, plain, "=");
+        var eq = VbsOps.CompareExpr(subject, plain, "=", VbsAst.LiteralFlags(literalSubject, item.Value));
         return eq.Type == VbVarType.Boolean && eq.AsBoolean();
     }
 
@@ -1048,7 +1048,8 @@ public sealed partial class VbsInterpreter
                     "&" => VbsOps.Concat(l, r),
                     "Is" => VbsOps.IsOp(l, r),
                     "=" or "<>" or "<" or "<=" or ">" or ">=" =>
-                        VbsOps.Compare(l, r, b.Operator),
+                        VbsOps.CompareExpr(l, r, b.Operator,
+                            VbsAst.LiteralFlags(VbsAst.IsLiteral(b.Left), b.Right)),
                     "And" => VbsOps.AndOp(l, r),
                     "Or" => VbsOps.OrOp(l, r),
                     "Xor" => VbsOps.XorOp(l, r),

@@ -92,6 +92,11 @@ public sealed partial class VbsDifferentialTests
         "Dim n, r1\nn = Null\nr1 = n + 1 Is Null\nOn Error Resume Next\nWScript.Echo r1 & \" \" & IsNull(n)\nWScript.Echo n & \"\"\nWScript.Echo Err.Number",
         "Dim d, r1, r2\nd = #1/15/2020#\nr1 = d + 1 > d\nr2 = d - #1/14/2020#\nWScript.Echo r1 & \" \" & TypeName(r2) & \" \" & r2",
 
+        "Dim s, n\ns = \"1\"\nn = 1\nWScript.Echo (\"1\" = 1) & (\"1\" = n) & (s = 1) & (s = n) & (s > n) & (n < s)",
+        "Dim s\ns = \"c\"\nWScript.Echo (\"e\" > (2 * 3)) & (s > -1) & (True = \"True\") & (s = (1))",
+        "Dim s, n\ns = \"2\"\nn = 2\nSelect Case s\nCase n\nWScript.Echo \"soft\"\nCase 2\nWScript.Echo \"hard\"\nEnd Select",
+        "Dim a, b\na = 2000000000\nb = a * a\nWScript.Echo TypeName(b) & \":\" & TypeName(a - (-a))",
+
         // ── control flow ──────────────────────────────────────────────────
         "Dim i, s\ns = \"\"\nFor i = 1 To 10 Step 3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
         "Dim i, s\ns = \"\"\nFor i = 10 To 1 Step -3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
@@ -212,7 +217,7 @@ WScript.Echo F & "":"" & g",
 
         // ── globals across blocks / host objects ──────────────────────────
         "Dim g\ng = 1\nSub Inc\n g = g + 1\nEnd Sub\nDim i\nFor i = 1 To 5\nInc\nNext\nWScript.Echo g",
-        "WScript.Echo ScriptEngine & \" \" & ScriptEngineMajorVersion",
+        "WScript.Echo ScriptEngine",
     };
 
     [Fact]

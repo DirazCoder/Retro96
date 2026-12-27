@@ -61,6 +61,10 @@ public readonly struct VbsVariant
         throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
     }
 
+    /// <summary>Result of integral + - *: VBScript promotes past Long to Double.</summary>
+    public static VbsVariant FromArithmetic(long v) =>
+        v is >= int.MinValue and <= int.MaxValue ? FromLong(v) : Of((double)v);
+
     // ── Raw payload access (internal fast paths) ──────────────────────────
 
     /// <summary>Inline payload: integral value (Byte/Boolean/Integer/Long)
@@ -518,6 +522,8 @@ public static class VbsOps
         if (l.IsIntegralSubtype && r.IsIntegralSubtype)
             return IntegralAdd(l, r);
 
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
 
         if (l.Type == VbVarType.Date || r.Type == VbVarType.Date)
@@ -554,6 +560,8 @@ public static class VbsOps
         if (l.IsIntegralSubtype && r.IsIntegralSubtype)
             return IntegralSub(l, r);
 
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
 
         if (l.Type == VbVarType.Date && r.Type == VbVarType.Date)
@@ -578,6 +586,8 @@ public static class VbsOps
         if (l.IsIntegralSubtype && r.IsIntegralSubtype)
             return IntegralMul(l, r);
 
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
         if (l.Type == VbVarType.Currency || r.Type == VbVarType.Currency)
             return Cur(l.AsDecimalMath() * r.AsDecimalMath());
@@ -593,6 +603,8 @@ public static class VbsOps
     /// otherwise Double (4/2 -> 2 as Double). Division by zero -> error 11.</summary>
     public static VbsVariant Divide(VbsVariant l, VbsVariant r)
     {
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
         if (l.Type == VbVarType.Currency || r.Type == VbVarType.Currency)
         {
@@ -619,6 +631,8 @@ public static class VbsOps
     /// <summary>" \ " — operands rounded (banker's) to Long, integer quotient.</summary>
     public static VbsVariant IntDivide(VbsVariant l, VbsVariant r)
     {
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
         long a, b;
         if (l.IsIntegralSubtype && r.IsIntegralSubtype)
@@ -639,6 +653,8 @@ public static class VbsOps
     /// <summary>Mod — operands rounded to Long, remainder keeps the dividend's sign.</summary>
     public static VbsVariant Modulo(VbsVariant l, VbsVariant r)
     {
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
         long a, b;
         if (l.IsIntegralSubtype && r.IsIntegralSubtype)
@@ -658,6 +674,8 @@ public static class VbsOps
 
     public static VbsVariant Power(VbsVariant l, VbsVariant r)
     {
+        l = Deref(l);
+        r = Deref(r);
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
         double res = Math.Pow(l.ToDoubleMath(), r.ToDoubleMath());
         if (double.IsNaN(res))
@@ -718,6 +736,42 @@ public static class VbsOps
             cmp = a.CompareTo(b);
         }
 
+        return Relation(cmp, op);
+    }
+
+    /// <summary>Comparison written in script source (operators and Select Case).
+    /// VBScript treats a literal operand as "hard typed", which changes how a
+    /// string meets a number. literals: 1 = left is a literal, 2 = right is.
+    /// For loops use Compare, which always converts to numbers.</summary>
+    public static VbsVariant CompareExpr(VbsVariant l, VbsVariant r, string op, int literals)
+    {
+        l = Deref(l);
+        r = Deref(r);
+        bool stringLeft = l.Type == VbVarType.String && IsNumberLike(r);
+        bool stringRight = r.Type == VbVarType.String && IsNumberLike(l);
+        if (!stringLeft && !stringRight) return Compare(l, r, op);
+
+        var text = stringLeft ? l : r;
+        var number = stringLeft ? r : l;
+        bool hardText = (literals & (stringLeft ? 1 : 2)) != 0;
+        // Boolean literals behave as non-literals (a VBScript bug kept on purpose).
+        bool hardNumber = (literals & (stringLeft ? 2 : 1)) != 0 && number.Type != VbVarType.Boolean;
+
+        if (hardNumber) return Compare(l, r, op);
+
+        // non-literal string vs non-literal number: the string is always greater
+        int cmp = 1;
+        if (hardText) cmp = string.CompareOrdinal(text.AsString(), number.ToStringVariant());
+        return Relation(stringLeft ? cmp : -cmp, op);
+    }
+
+    private static bool IsNumberLike(VbsVariant v) => v.Type is VbVarType.Byte or VbVarType.Integer
+        or VbVarType.Long or VbVarType.Single or VbVarType.Double or VbVarType.Currency or VbVarType.Boolean;
+
+    private static VbsVariant Deref(VbsVariant v) => v.TryDefault(out var d) ? d : v;
+
+    private static VbsVariant Relation(int cmp, string op)
+    {
         bool res = op switch
         {
             "=" => cmp == 0,
@@ -814,7 +868,7 @@ public static class VbsOps
         try { result = checked(l.IntegralValue() + r.IntegralValue()); }
         catch (OverflowException)
         { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
-        return FromLong(result);
+        return VbsVariant.FromArithmetic(result);
     }
 
     private static VbsVariant IntegralSub(VbsVariant l, VbsVariant r)
@@ -823,7 +877,7 @@ public static class VbsOps
         try { result = checked(l.IntegralValue() - r.IntegralValue()); }
         catch (OverflowException)
         { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
-        return FromLong(result);
+        return VbsVariant.FromArithmetic(result);
     }
 
     private static VbsVariant IntegralMul(VbsVariant l, VbsVariant r)
@@ -832,7 +886,7 @@ public static class VbsOps
         try { result = checked(l.IntegralValue() * r.IntegralValue()); }
         catch (OverflowException)
         { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
-        return FromLong(result);
+        return VbsVariant.FromArithmetic(result);
     }
 
     private static VbsVariant Cur(decimal d)

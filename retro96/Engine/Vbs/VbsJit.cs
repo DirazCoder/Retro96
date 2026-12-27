@@ -177,6 +177,8 @@ internal static class VbsJit
             nameof(VbsVariant.Of), new[] { typeof(bool) })!;
         private static readonly MethodInfo MiFromLong = typeof(VbsVariant).GetMethod(
             nameof(VbsVariant.FromLong))!;
+        private static readonly MethodInfo MiFromArithmetic = typeof(VbsVariant).GetMethod(
+            nameof(VbsVariant.FromArithmetic))!;
         private static readonly MethodInfo MiIsCond = typeof(VbsVariant).GetMethod(
             nameof(VbsVariant.IsConditionTrue))!;
         private static readonly MethodInfo MiIsIntegral = typeof(VbsVariant).GetProperty(
@@ -1062,7 +1064,7 @@ internal static class VbsJit
                 VbsOp.Sub => OpCodes.Sub_Ovf,
                 _ => OpCodes.Mul_Ovf,
             });
-            _il.Emit(OpCodes.Call, MiFromLong);   // may throw VbsRuntimeException — fine
+            _il.Emit(OpCodes.Call, MiFromArithmetic);
             _il.Emit(OpCodes.Stloc, _v1);
             var fastDone = _il.DefineLabel();
             _il.Emit(OpCodes.Leave, fastDone);
@@ -1178,7 +1180,7 @@ internal static class VbsJit
             _il.Emit(OpCodes.Call, MiMathIntegral);
             _il.Emit(OpCodes.Ldloca, _vr);
             _il.Emit(OpCodes.Call, MiMathIntegral);
-            EmitCmpBranches(cmpOp, out var fastTrue, out var fastFalse);
+            EmitCmpBranches((byte)(cmpOp & 7), out var fastTrue, out var fastFalse);
 
             _il.MarkLabel(fastTrue);
             _il.Emit(OpCodes.Ldc_I4_1);
@@ -1195,8 +1197,9 @@ internal static class VbsJit
             _il.MarkLabel(slow);
             _il.Emit(OpCodes.Ldloc, _vl);
             _il.Emit(OpCodes.Ldloc, _vr);
-            _il.Emit(OpCodes.Ldstr, CmpNames[cmpOp]);
-            _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.Compare))!);
+            _il.Emit(OpCodes.Ldstr, CmpNames[cmpOp & 7]);
+            _il.Emit(OpCodes.Ldc_I4, cmpOp >> 3);
+            _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.CompareExpr))!);
             _il.Emit(OpCodes.Stloc, _v1);
 
             _il.MarkLabel(done);

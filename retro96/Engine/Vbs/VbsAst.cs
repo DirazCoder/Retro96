@@ -126,3 +126,13 @@ public sealed record VbsInvokeExpr(int Line, VbsExpr Target, IReadOnlyList<VbsEx
 
 public sealed record VbsUnaryExpr(int Line, string Operator, VbsExpr Operand) : VbsExpr(Line);
 public sealed record VbsBinaryExpr(int Line, string Operator, VbsExpr Left, VbsExpr Right) : VbsExpr(Line);
+
+internal static class VbsAst
+{
+    // parentheses don't stop a literal being one; unary minus does
+    public static bool IsLiteral(VbsExpr? e) =>
+        e is VbsLiteralExpr || e is VbsParenExpr p && IsLiteral(p.Inner);
+
+    public static int LiteralFlags(bool leftLiteral, VbsExpr? right) =>
+        (leftLiteral ? 1 : 0) | (IsLiteral(right) ? 2 : 0);
+}
