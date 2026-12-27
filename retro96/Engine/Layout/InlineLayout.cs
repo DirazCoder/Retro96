@@ -467,7 +467,7 @@ public static class InlineLayout
                             height = font.GetHeight(_measureG);
                         }
                         else
-                            width = Math.Max(60f, labelWidth + 24f);
+                            width = labelWidth + 24f;
                     }
                     else if (type is "text" or "password")
                     {
@@ -519,7 +519,7 @@ public static class InlineLayout
                     }
                     else
                     {
-                        width = Math.Max(60f, contentWidth + 24f);
+                        width = contentWidth + 24f;
                         if (contentHeight > 0f)
                             height = Math.Max(height, contentHeight + 10f);
                     }
