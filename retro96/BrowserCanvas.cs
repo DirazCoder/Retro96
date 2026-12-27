@@ -9142,6 +9142,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         };
 
         LayoutBox? stableRoot = null;
+        // The stable candidate's content bounds, without the viewport minimum.
+        (float Width, float Height) stableContent = default;
         bool stableV = false, stableH = false;
         int stableWidth = 0, stableHeight = 0;
         int stableScore = int.MaxValue;
@@ -9174,9 +9176,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             catch { continue; }
             stableIsLatest = false;
 
-            (float Width, float Height) extent;
+            (float Width, float Height) content;
             using (Retro96.DebugLog.Time("reflow-extent"))
-                extent = GetDocumentContentExtent(candidate, vp.Width, vp.Height);
+                content = GetDocumentContentExtent(candidate, 0f, 0f);
+            var extent = (Width: Math.Max(content.Width, vp.Width),
+                          Height: Math.Max(content.Height, vp.Height));
             var expected = SolveScrollbarVisibility(
                 extent.Width * zoom, extent.Height * zoom,
                 ClientSize.Width, ClientSize.Height);
@@ -9198,6 +9202,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (score < stableScore)
             {
                 stableRoot = candidate;
+                stableContent = content;
                 stableV = state.Vertical;
                 stableH = state.Horizontal;
                 stableWidth = vp.Width;
@@ -9265,6 +9270,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _lastLayoutHeight = finalHeight;
         using (Retro96.DebugLog.Time("reflow-apply"))
             ApplyRelayout(document, finalRoot);
+        // Same tree the probe measured, so don't walk it again. A rebuilt
+        // one has to be measured fresh.
+        if (ReferenceEquals(finalRoot, stableRoot))
+        {
+            _documentContentExtent = new SizeF(stableContent.Width, stableContent.Height);
+            _documentContentExtentDirty = false;
+        }
         using (Retro96.DebugLog.Time("reflow-scrollbars"))
             UpdateScrollBars(scheduleReflow: false, recomputeVisibility: false);
         if (float.IsFinite(keepScrollX)) _scrollOffset.X = Math.Max(0f, keepScrollX);
