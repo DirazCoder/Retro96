@@ -1258,20 +1258,29 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var run = runs[0];
         if (run.TextRun == text) return true;
 
-        // A neighbour on the same line would have to move with it.
-        if (boxes.Any(box => !ReferenceEquals(box, run) &&
-                (!string.IsNullOrWhiteSpace(box.TextRun) || box.BoxType == BoxType.Replaced) &&
-                box.Y < run.Y + run.Height && box.Y + box.Height > run.Y))
-            return PatchBail("shares its line", element);
-
         var runStyle = run.StyleOverride ?? style;
         if (runStyle.TextTransform != TextTransform.None ||
             Math.Abs(InlineLayout.MeasureTextWidth(run.TextRun!, runStyle) - run.Width) > 1f)
             return PatchBail("old width does not match", element);
         float width = InlineLayout.MeasureTextWidth(text, runStyle);
-        if (width > container.Width) return PatchBail("new text does not fit", element);
-
         var align = (container.StyleOverride ?? container.Element.Style)?.TextAlign;
+        // A new width only moves neighbours that follow the run on its line, or
+        // any neighbour on that line when the line is centred or right-aligned.
+        bool shifts = align is TextAlign.Center or TextAlign.Right;
+        if (Math.Abs(width - run.Width) > 0.5f)
+        {
+            var neighbour = boxes.FirstOrDefault(box => !ReferenceEquals(box, run) &&
+                (!string.IsNullOrWhiteSpace(box.TextRun) || box.BoxType == BoxType.Replaced) &&
+                box.Y < run.Y + run.Height && box.Y + box.Height > run.Y &&
+                (shifts || box.X >= run.X + run.Width - 0.5f));
+            if (neighbour != null)
+                return PatchBail($"shares its line with '{neighbour.TextRun}' at " +
+                    $"{neighbour.X:F0},{neighbour.Y:F0} h{neighbour.Height:F0}, " +
+                    $"run at {run.X:F0},{run.Y:F0} w{run.Width:F0} h{run.Height:F0}", element);
+        }
+        if (width > container.Width || (!shifts && run.X + width > container.X + container.Width))
+            return PatchBail("new text does not fit", element);
+
         if (align == TextAlign.Center) run.X += (run.Width - width) / 2f;
         else if (align == TextAlign.Right) run.X += run.Width - width;
         run.TextRun = text;
