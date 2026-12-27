@@ -1243,7 +1243,6 @@ public static class StyleResolver
                 break;
             case "li":
                 style.Display = DisplayValue.ListItem;
-                style.MarginBottom = 2f;
                 break;
             case "dl":
                 style.Display = DisplayValue.Block;

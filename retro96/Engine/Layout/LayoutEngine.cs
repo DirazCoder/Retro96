@@ -705,7 +705,7 @@ public static class LayoutEngine
         if (rawBoxes.Count == 0)
             return;
 
-        bool hasBlock = rawBoxes.Any(b => IsBlockLevel(b));
+        bool hasBlock = rawBoxes.Any(b => IsBlockLevel(b) && !b.IsAbsolutelyPositioned);
         bool hasInline = rawBoxes.Any(b => !IsBlockLevel(b));
 
         if (!hasBlock || !hasInline)
@@ -725,7 +725,13 @@ public static class LayoutEngine
 
         foreach (var b in rawBoxes)
         {
-            if (IsBlockLevel(b))
+            // Out of flow, so it must not break the line it sits in.
+            if (b.IsAbsolutelyPositioned)
+            {
+                parent.Children.Add(b);
+                b.Parent = parent;
+            }
+            else if (IsBlockLevel(b))
             {
                 if (inlineRun.Count > 0)
                 {
@@ -1233,8 +1239,7 @@ public static class LayoutEngine
                 s.Display = DisplayValue.Block;
                 s.MarginLeft = 40; s.MarginTop = 8; s.MarginBottom = 8; break;
             case "li":
-                s.Display = DisplayValue.ListItem;
-                s.MarginBottom = 2; break;
+                s.Display = DisplayValue.ListItem; break;
             case "dl":
                 s.Display = DisplayValue.Block;
                 s.MarginTop = 8; s.MarginBottom = 8; break;
@@ -1951,7 +1956,8 @@ public static class LayoutEngine
 
             var positionedContainingBlock = st?.Position == PositionValue.Fixed
                 ? FindViewportContainingBlock(box)
-                : FindPositionedContainingBlock(box);
+                : FindPositionedInlineAncestor(box, child)
+                    ?? FindPositionedContainingBlock(box);
             bool hasLeft = st?.Left.HasValue == true || st?.LeftPercent.HasValue == true;
             bool hasRight = st?.Right.HasValue == true || st?.RightPercent.HasValue == true;
             if (child.Width <= 0f && st?.Width == null && st?.WidthPercent == null &&
@@ -2199,6 +2205,56 @@ public static class LayoutEngine
             current = current.Parent;
         }
         return root;
+    }
+
+    // Inline elements are flattened into text fragments and have no box of
+    // their own, so a positioned <span> is rebuilt from what it covers.
+    private static LayoutBox? FindPositionedInlineAncestor(LayoutBox container, LayoutBox child)
+    {
+        var owner = container;
+        while (owner.Element == null && owner.Parent != null)
+            owner = owner.Parent;
+
+        for (var ancestor = child.Element?.Parent as DomElement;
+             ancestor != null && ancestor != owner.Element;
+             ancestor = ancestor.Parent as DomElement)
+        {
+            if (ancestor.Style?.Position is not (PositionValue.Relative or PositionValue.Absolute))
+                continue;
+
+            RectangleF? covered = null;
+            foreach (var box in container.Descendants())
+            {
+                if (!IsInFlowContentOf(box, ancestor, container))
+                    continue;
+                var next = box.BorderRect;
+                covered = covered is { } soFar
+                    ? RectangleF.FromLTRB(
+                        Math.Min(soFar.Left, next.Left), Math.Min(soFar.Top, next.Top),
+                        Math.Max(soFar.Right, next.Right), Math.Max(soFar.Bottom, next.Bottom))
+                    : next;
+            }
+
+            if (covered is { } rect)
+                return new LayoutBox(ancestor, BoxType.Block)
+                {
+                    X = rect.X, Y = rect.Y, Width = rect.Width, Height = rect.Height
+                };
+        }
+
+        return null;
+    }
+
+    private static bool IsInFlowContentOf(LayoutBox box, DomElement element, LayoutBox container)
+    {
+        for (var current = box; current != null && current != container; current = current.Parent)
+            if (current.IsAbsolutelyPositioned)
+                return false;
+
+        for (DomNode? node = box.Element; node != null; node = node.Parent)
+            if (node == element)
+                return true;
+        return false;
     }
 
     private static LayoutBox FindViewportContainingBlock(LayoutBox from)
