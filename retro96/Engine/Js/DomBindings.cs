@@ -3719,6 +3719,9 @@ public static class DomBindings
             if (name == "className")
                 return JsValue.From(_element.GetAttr("class") ?? "");
 
+            if (name is "colSpan" or "rowSpan" && _element.TagName is "td" or "th")
+                return JsValue.From(Math.Max(1, _element.GetAttrInt(name.ToLowerInvariant(), 1)));
+
             // ── userData behavior (IE5 persistence, checklist §12) ──────
             // addBehavior('#default#userData') marks the element; load/save
             // read/persist the per-origin store; get/setAttribute mirror the
@@ -4513,6 +4516,16 @@ public static class DomBindings
             if (BrowserRuntime.IsInternetExplorer3 &&
                 name is "innerHTML" or "innerText" or "outerHTML" or "outerText")
                 return;
+
+            // Table layout reads the attributes, so the DOM properties must write them.
+            if (name is "colSpan" or "rowSpan" && _element.TagName is "td" or "th")
+            {
+                _element.SetAttr(name.ToLowerInvariant(), value.ToJsString());
+                if (_state != null) _state.MarkStyleDirty(_element);
+                else _element.NeedsStyleRecalc = true;
+                RequestReflow();
+                return;
+            }
 
             if (name == "className")
             {
