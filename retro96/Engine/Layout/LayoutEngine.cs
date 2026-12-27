@@ -525,7 +525,8 @@ public static class LayoutEngine
                             result.Add(new LayoutBox(element, BoxType.Inline)
                             {
                                 TextRun = Render.GlyphSubstitution.MapGlyphs(data),
-                                Parent = parentBox
+                                Parent = parentBox,
+                                StyleOverride = textNode.BaseFontStyle
                             });
                         }
                         break;

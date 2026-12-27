@@ -1005,8 +1005,24 @@ public static class StyleResolver
             ApplyPseudoStyle(style, pseudoNormalDecls, pseudoImportantDecls,
                 "after", viewportWidth, s => style.GeneratedAfter = s);
 
+            int sizeAtStart = activeBaseFontSize;
             foreach (var child in elem.Children)
+            {
                 ResolveNode(child, style, authorRules, doc, viewportWidth, ref activeBaseFontSize);
+                if (child is not DomText text) continue;
+
+                // Elements after the tag get the new size on their own style;
+                // loose text shares this element's style, so it needs a copy.
+                text.BaseFontStyle = null;
+                if (activeBaseFontSize != sizeAtStart &&
+                    elem.TagName is not ("h1" or "h2" or "h3" or "h4" or "h5" or "h6" or
+                                         "pre" or "listing" or "xmp" or "plaintext"))
+                {
+                    var sized = style.Clone();
+                    sized.FontSize = ComputedStyle.FontScaleToPx(activeBaseFontSize);
+                    text.BaseFontStyle = sized;
+                }
+            }
         }
         else
         {

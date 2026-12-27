@@ -621,6 +621,10 @@ public class DomElement : DomNode
 
 public class DomText : DomNode
 {
+    // Set by the style resolver when a <basefont> earlier in the same parent
+    // changed the size; otherwise this text uses its parent's style.
+    public ComputedStyle? BaseFontStyle { get; set; }
+
     private string _data = "";
     public string Data
     {
