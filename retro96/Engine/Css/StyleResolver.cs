@@ -31,7 +31,8 @@ public static class StyleResolver
     private sealed record HoverSelectorEntry(CssSelector Selector, bool RequiresLayout);
     private sealed record HoverRuleEntry(
         IReadOnlyList<HoverSelectorEntry> Selectors, long Revision,
-        string MediaType, bool StylesDisabled, float ViewportWidth);
+        string MediaType, bool StylesDisabled, float ViewportWidth,
+        bool HasActiveOrFocus);
     private sealed record AuthorRuleEntry(
         AuthorRuleIndex Index, long Revision, string MediaType,
         bool StylesDisabled, float ViewportWidth);
@@ -85,6 +86,14 @@ public static class StyleResolver
         }
 
         return false;
+    }
+
+    /// <summary>Whether pressing or focusing an element can change any
+    /// computed style in this document.</summary>
+    internal static bool HasActiveOrFocusRule(DomDocument doc)
+    {
+        EnsureAuthorRuleCache(doc, out _);
+        return HoverRuleCache.TryGetValue(doc, out var entry) && entry.HasActiveOrFocus;
     }
 
     internal static bool HasAnyHoverRule(DomDocument doc)
@@ -158,9 +167,14 @@ public static class StyleResolver
                     selector, rule.Declarations.Any(declaration =>
                         !IsPaintOnlyHoverProperty(declaration.Property)))))
             .ToArray();
+        bool hasActiveOrFocus = rules.Any(rule => rule.Selectors.Any(selector =>
+            selector.Parts.Any(part =>
+                part.Kind == PartType.PseudoClass &&
+                (part.Value?.Equals("active", StringComparison.OrdinalIgnoreCase) == true ||
+                 part.Value?.Equals("focus", StringComparison.OrdinalIgnoreCase) == true))));
         var entry = new HoverRuleEntry(
             selectors, doc.StyleRulesRevision, doc.MediaType,
-            doc.AuthorStylesDisabled, viewportWidth);
+            doc.AuthorStylesDisabled, viewportWidth, hasActiveOrFocus);
         lock (HoverRuleCacheLock)
         {
             HoverRuleCache.Remove(doc);

@@ -9454,7 +9454,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             StyleResolver.HasLayoutAffectingHoverRule(doc);
         bool hoverStyleChanged = previousHoverStyleMatched || currentHoverStyleMatched;
         bool hoverLayoutChanged = previousHoverLayoutAffecting || currentHoverLayoutAffecting;
-        relayout &= hoverLayoutChanged || activeChanged || focusedChanged;
+        // A click always changes :active and :focus. Without a rule that uses
+        // them, restyling the whole document would change nothing.
+        bool stateCanRestyle = (activeChanged || focusedChanged) &&
+            StyleResolver.HasActiveOrFocusRule(doc);
+        relayout &= hoverLayoutChanged || stateCanRestyle;
 
         // No :hover rule matched before or after this move, so nothing can
         // look different. Skip the whole-document style resolve.
@@ -9472,7 +9476,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // style, so only a pure hover change is safe to redraw in part.
             Dictionary<DomElement, int>? stylesBefore = null;
 
-            if (hoveredChanged || activeChanged || focusedChanged)
+            if (stateCanRestyle || hoverStyleChanged)
             {
                 float styleViewportWidth = 800f;
                 if (ReferenceEquals(doc, _document))
@@ -9505,7 +9509,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     // painting.
                     using (Retro96.DebugLog.Time("hover-style"))
                     {
-                        if (activeChanged || focusedChanged ||
+                        if (stateCanRestyle ||
                             !StyleResolver.TryResolveHoverChange(
                                 doc, previousHovered, hovered, styleViewportWidth))
                         {
