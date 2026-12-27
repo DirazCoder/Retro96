@@ -207,7 +207,7 @@ internal sealed class VbsProcCode
 
     // ── JIT tier state (phase 3) ────────────────────────────────────────
     public long HotCount;         // calls + loop back-edges
-    public object? JitEntry;      // compiled entry delegate (VbsJitEntry)
+    public VbsJitEntry? JitEntry;
     public bool JitTried;
     public string? JitRefusal;
 }

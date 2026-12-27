@@ -124,6 +124,48 @@ internal sealed class VbsVm
         RunLoop(f);
     }
 
+    /// <summary>JIT entry: the procedure is hot; run its frame on the
+    /// compiled entry with the same exception dispatch as the VM.</summary>
+    internal void RunFrameJit(VbsProcCode code, VbsFrame frame, VbsJitEntry entry)
+    {
+        var f = TakeFrame(code, frame);
+        RunJitLoop(f, entry);
+    }
+
+    /// <summary>OSR transfer target, set by a VM loop back-edge that
+    /// crossed the hot threshold.</summary>
+    private VbsJitEntry? _jitTransfer;
+
+    /// <summary>Runs the frame on a compiled entry. Exceptions dispatch
+    /// through the same handler-region table the VM uses and re-enter the
+    /// compiled code at the handler pc (the entry switch) — the frame's
+    /// own arrays hold all state, so resumption is exact. Mirrors
+    /// RunLoop.</summary>
+    private void RunJitLoop(VbsVmFrame f, VbsJitEntry entry)
+    {
+        System.Threading.Interlocked.Increment(ref VbsJit.StatCompiledRuns);
+        while (true)
+        {
+            try
+            {
+                entry(_interp, f);
+                UnwindWith(f);
+                ReleaseFrame(f);
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (!DispatchException(f, ex))
+                {
+                    UnwindWith(f);
+                    ReleaseFrame(f);
+                    throw;
+                }
+                // handler entered — re-enter the compiled code at the new pc
+            }
+        }
+    }
+
     // ── frame pool ───────────────────────────────────────────────────────
     // Thread-static: no lock on the call path. A pooled frame keeps its
     // stack arrays across calls (grown when a larger procedure needs more
@@ -187,6 +229,16 @@ internal sealed class VbsVm
             try
             {
                 ExecuteLoop(f);
+                var transfer = _jitTransfer;
+                if (transfer != null)
+                {
+                    // OSR: a loop back-edge crossed the threshold; the frame
+                    // continues in compiled code from the loop head.
+                    _jitTransfer = null;
+                    System.Threading.Interlocked.Increment(ref VbsJit.StatOsr);
+                    RunJitLoop(f, transfer);
+                    return;
+                }
                 UnwindWith(f);
                 ReleaseFrame(f);
                 return;
@@ -642,6 +694,18 @@ internal sealed class VbsVm
                     break;
                 case VbsOp.LoopBackedge:
                     _interp.Tick();
+                    if (VbsTierOptions.JitEnabled)
+                    {
+                        // hot loop: OSR — compile (or take the cached entry)
+                        // and transfer the live frame at the head.
+                        var entry = f.Code.JitEntry ?? _interp.BumpHot(f.Code);
+                        if (entry != null)
+                        {
+                            f.Pc = I32(code, pc);
+                            _jitTransfer = entry;
+                            return;
+                        }
+                    }
                     next = I32(code, pc);
                     break;
                 case VbsOp.ExitProc:

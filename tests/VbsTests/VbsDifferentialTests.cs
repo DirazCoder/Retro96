@@ -25,8 +25,11 @@ public sealed class VbsDifferentialTests
         VbsExecutionTier tier, string source)
     {
         var host = new RecordingHost();
+        var savedTier = VbsTierOptions.ExecutionTier;
         VbsTierOptions.ExecutionTier = tier;
         VbsTierOptions.JitHotThreshold = 1;
+        try
+        {
         var script = VbsEngine.Compile(source);
         using var session = new VbsSession(script, host,
             new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
@@ -39,8 +42,13 @@ public sealed class VbsDifferentialTests
         {
             err = $"{ex.Number}|{ex.Description}|{ex.ErrSource}|{ex.Line}";
         }
-        session.Terminate();
-        return (string.Join("\n", host.Lines), err, "");
+            session.Terminate();
+            return (string.Join("\n", host.Lines), err, "");
+        }
+        finally
+        {
+            VbsTierOptions.ExecutionTier = savedTier;
+        }
     }
 
     private static void AssertSame(string source)
@@ -49,9 +57,15 @@ public sealed class VbsDifferentialTests
         var bytecode = Execute(VbsExecutionTier.Bytecode, source);
         if (baseline != bytecode)
             throw new Xunit.Sdk.XunitException(
-                $"tier divergence for:\n{source}\n" +
+                $"tier divergence (bytecode) for:\n{source}\n" +
                 $"interpreter: out=[{baseline.Output}] err=[{baseline.Err}]\n" +
                 $"bytecode:    out=[{bytecode.Output}] err=[{bytecode.Err}]");
+        var jit = Execute(VbsExecutionTier.Jit, source);
+        if (baseline != jit)
+            throw new Xunit.Sdk.XunitException(
+                $"tier divergence (jit) for:\n{source}\n" +
+                $"interpreter: out=[{baseline.Output}] err=[{baseline.Err}]\n" +
+                $"jit:         out=[{jit.Output}] err=[{jit.Err}]");
     }
 
     private static readonly string[] Cases =
@@ -233,6 +247,35 @@ WScript.Echo F & "":"" & g",
         Assert.True(VbsCompileStats.StatCompiled >= 1,
             $"nothing compiled: compiles={VbsCompileStats.StatCompiles} compiled={VbsCompileStats.StatCompiled} " +
             $"refused={VbsCompileStats.StatRefused} [{string.Join("; ", VbsCompileStats.Refusals.Keys)}]");
+    }
+
+    [Fact]
+    public void JitTierCompilesAndRuns()
+    {
+        VbsTierOptions.ExecutionTier = VbsExecutionTier.Jit;
+        VbsTierOptions.JitHotThreshold = 1;
+        VbsJit.ResetStats();
+        var host = new RecordingHost();
+        using var session = VbsSession.Create(
+            @"Function F(x)
+  Dim i, t
+  t = 0
+  For i = 1 To 100
+    t = t + F2(x, i)
+  Next
+  F = t
+End Function
+Function F2(a, b)
+  F2 = a * b + 1
+End Function
+WScript.Echo F(3)",
+            host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+        session.Run();
+        Assert.True(VbsJit.StatCompiled >= 1,
+            $"JIT compiled nothing: compiles={VbsJit.StatCompiles} compiled={VbsJit.StatCompiled} " +
+            $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns}");
+        Assert.True(VbsJit.StatCompiledRuns >= 1, "JIT never ran");
+        Assert.Contains("15250", host.Lines);   // F(3) = sum(3i+1) i=1..100
     }
 
     [Fact]

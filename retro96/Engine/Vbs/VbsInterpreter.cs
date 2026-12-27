@@ -413,20 +413,62 @@ public sealed partial class VbsInterpreter
             _frameKitPool.Pop();   // bound the pool
     }
 
-    /// <summary>Runs a procedure body on the active tier: the bytecode VM
-    /// when enabled and the procedure compiled, else the AST walker.
-    /// Near-empty bodies stay on the AST — the VM frame machinery costs
-    /// more than an empty statement list, so the faster tier wins.</summary>
+    /// <summary>Runs a procedure body on the active tier: the JIT when
+    /// enabled and hot (calls + loop back-edges against the threshold),
+    /// else the bytecode VM when enabled and compilable, else the AST
+    /// walker. Near-empty bodies stay on the AST — the VM frame machinery
+    /// costs more than an empty statement list, so the faster tier wins.</summary>
     private void RunProcedureBody(VbsProcedure proc, VbsFrame frame)
     {
         if (VbsTierOptions.BytecodeEnabled && GetCompiledCode(proc) is { } code &&
             code.Code.Length > 8)
         {
+            if (VbsTierOptions.JitEnabled && BumpHot(code) is { } entry)
+            {
+                Vm.RunFrameJit(code, frame, entry);
+                return;
+            }
             Vm.RunFrame(code, frame);
             return;
         }
         ExecuteStatementList(proc.Body, frame);
     }
+
+    // ── JIT tier plumbing (phase 3) ─────────────────────────────────────
+
+    /// <summary>Per-engine JIT compile budget: a hostile page cannot grow
+    /// an unbounded pool of compiled methods, and a flood of one-shot
+    /// functions (Execute loops) cannot burn minutes of pure
+    /// compilation.</summary>
+    internal const int JitCompileBudget = 8192;
+    private int _jitCompilesUsed;
+
+    /// <summary>Counts an entry (call or loop back-edge); compiles once
+    /// the code is hot. Returns the compiled entry, or null while cold /
+    /// after a refusal (never retried). The steady state is a couple of
+    /// field reads.</summary>
+    internal VbsJitEntry? BumpHot(VbsProcCode code)
+    {
+        if (code.JitEntry is { } compiled) return compiled;
+        if (code.JitTried) return null;
+        if (_jitCompilesUsed >= JitCompileBudget)
+        {
+            code.JitTried = true;
+            code.JitRefusal = "compile budget exhausted — one-shot flood protection";
+            System.Threading.Interlocked.Increment(ref VbsJit.StatRefused);
+            VbsCompileStats.RecordRefusal(code.DebugName, code.JitRefusal);
+            return null;
+        }
+        long n = ++code.HotCount;
+        if (n < VbsTierOptions.JitHotThreshold) return null;
+        var entry = VbsJit.GetOrCompile(code);
+        if (entry != null) _jitCompilesUsed++;
+        return entry;
+    }
+
+    /// <summary>Tick entry for compiled code (the IL cannot call the
+    /// private Tick directly).</summary>
+    internal void TickFromJit() => Tick();
 
     /// <summary>Bytecode for a procedure, compiled once and cached on the
     /// VbsProcedure (per session — never shared across documents). Null
