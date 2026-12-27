@@ -3942,9 +3942,25 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             // Nearest, not linear: blending during fractional scroll leaves
             // hairline fringes around legacy table-cell backgrounds.
-            canvas.DrawImage(tile,
-                SKRect.Create(left / zoom, top / zoom, tile.Width / zoom, tile.Height / zoom),
-                new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+            var sampling = new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None);
+            var matrix = canvas.TotalMatrix;
+            if (Math.Abs(matrix.ScaleX - zoom) < 0.001f && Math.Abs(matrix.ScaleY - zoom) < 0.001f &&
+                matrix.SkewX == 0f && matrix.SkewY == 0f)
+            {
+                // Copy 1:1 onto whole device pixels. A fractional offset makes
+                // nearest sampling drop or double rows and columns of text.
+                int state = canvas.Save();
+                canvas.ResetMatrix();
+                canvas.DrawImage(tile,
+                    MathF.Round(matrix.TransX) + left, MathF.Round(matrix.TransY) + top, sampling);
+                canvas.RestoreToCount(state);
+            }
+            else
+            {
+                canvas.DrawImage(tile,
+                    SKRect.Create(left / zoom, top / zoom, tile.Width / zoom, tile.Height / zoom),
+                    sampling);
+            }
         }
         return true;
     }
