@@ -1204,7 +1204,19 @@ public static class InlineLayout
     // Atomic boxes (images, controls) may wrap on either side without a space.
     private static bool CanBreakBetween(in MeasuredItem previous, in MeasuredItem next) =>
         next.BreakBefore || previous.Atomic || next.Atomic ||
-        previous.Box.TextRun is [.., ' '] || next.Box.TextRun is [' ', ..];
+        previous.Box.TextRun is [.., ' '] || next.Box.TextRun is [' ', ..] ||
+        previous.Box.TextRun is [.., var letter, '-'] && char.IsLetter(letter) &&
+        next.Box.TextRun is [var first, ..] && char.IsLetter(first);
+
+    // Index just past the next hyphen that sits between two letters, or -1.
+    // "-5", "--" and a leading or trailing hyphen are not break points.
+    private static int HyphenBreak(string text, int start)
+    {
+        for (int i = Math.Max(start, 1); i < text.Length - 1; i++)
+            if (text[i] == '-' && char.IsLetter(text[i - 1]) && char.IsLetter(text[i + 1]))
+                return i + 1;
+        return -1;
+    }
 
     private static string ReverseTextElements(string text)
     {
@@ -1370,7 +1382,7 @@ public static class InlineLayout
             return preFrags;
         }
 
-        if (ws == WhiteSpaceValue.Nowrap || text.IndexOf(' ') < 0)
+        if (ws == WhiteSpaceValue.Nowrap || (text.IndexOf(' ') < 0 && HyphenBreak(text, 0) < 0))
             return new List<LayoutBox> { box };
 
         var parent = box.Parent;
@@ -1385,14 +1397,17 @@ public static class InlineLayout
             int sp = text.IndexOf(' ', i);
             int end = sp < 0 ? n : sp;
 
-            if (end > i)
+            while (end > i)
             {
+                int cut = HyphenBreak(text, i);
+                if (cut < 0 || cut >= end) cut = end;
                 frags.Add(new LayoutBox(box.Element, BoxType.Inline)
                 {
-                    TextRun = text[i..end],
+                    TextRun = text[i..cut],
                     Parent = parent!,
                     StyleOverride = box.StyleOverride
                 });
+                i = cut;
             }
             if (sp < 0) break;
 
