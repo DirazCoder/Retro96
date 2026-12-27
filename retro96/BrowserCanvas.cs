@@ -180,6 +180,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // 10 ms is the WinForms minimum and fires every system tick; 16 or 17 rounds up to two ticks.
     private readonly Timer _jsTimer = new() { Interval = 10 };
     private readonly Timer _resizeReflowTimer = new() { Interval = 150 };
+    // Runs while a Ctrl+wheel/pinch gesture is still producing zoom changes.
+    private readonly Timer _zoomRasterTimer = new() { Interval = 150 };
+    private int _zoomWheelDelta;
     private readonly List<ToolStripDropDown> _contextMenus = new();
 
     private const int DeviceCapsVRefresh = 116;
@@ -537,6 +540,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _blinkTimer.Tick += OnBlinkTick;
         _jsTimer.Tick += OnJsTimerTick;
         _resizeReflowTimer.Tick += OnResizeReflowTick;
+        _zoomRasterTimer.Tick += (_, _) =>
+        {
+            _zoomRasterTimer.Stop();
+            Invalidate();
+        };
         _imageRepaintTimer.Tick += (_, _) =>
         {
             _imageRepaintTimer.Stop();
@@ -625,6 +633,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _blinkTimer.Dispose();
             _jsTimer.Dispose();
             _resizeReflowTimer.Dispose();
+            _zoomRasterTimer.Dispose();
             _imageRepaintTimer.Dispose();
             _caretTimer.Dispose();
             _fieldDragAutoScrollTimer.Dispose();
@@ -1087,6 +1096,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         _scrollOffset = PointF.Empty;
         _gestureZoom = 1f;
+        _zoomWheelDelta = 0;
         _gesturePanX = 0f;
         _gesturePanY = 0f;
         _lastGesturePoint = System.Drawing.Point.Empty;
@@ -3885,12 +3895,17 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float width,
         float height,
         float zoom,
+        bool reuseTileZoom,
         ref RasterizedDisplayList? rasterized)
     {
         using var timing = Retro96.DebugLog.Time("raster-tiles");
         if (gpuContext == null)
             return false;
 
+        // Mid-gesture, stretch the tiles we already have: re-rasterizing the
+        // whole viewport for every intermediate zoom level stalls the UI.
+        if (reuseTileZoom && rasterized != null)
+            zoom = rasterized.Zoom;
         if (rasterized == null || rasterized.Zoom != zoom)
         {
             rasterized?.Dispose();
@@ -4351,7 +4366,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     // GL framebuffer drops the path-clipped borders.
                     if (!DrawRasterizedDisplayList(canvas, picture, currentGpuContext,
                             _rootDisplayListSize.Width, _rootDisplayListSize.Height,
-                            zoom, ref _rootRasterizedDisplayList))
+                            zoom, _zoomRasterTimer.Enabled, ref _rootRasterizedDisplayList))
                         DrawPictureViaViewport(canvas, picture, currentGpuContext);
                 }
                 if (_rootBox != null)
@@ -4525,7 +4540,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     if (_frameDisplayListSizes.TryGetValue(view, out var pictureSize) &&
                         DrawRasterizedDisplayList(canvas, picture, gpuContext,
                             pictureSize.Width, pictureSize.Height, EffectiveZoom,
-                            ref rasterized))
+                            _zoomRasterTimer.Enabled, ref rasterized))
                     {
                         _frameRasterizedDisplayLists[view] = rasterized!;
                     }
@@ -7530,22 +7545,20 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // therefore a no-op; it cannot freely zoom the page below the control zoom.
         if ((ModifierKeys & Keys.Control) == Keys.Control)
         {
-            float baseline = Math.Max(0.25f, _layoutZoom);
-            float current = Math.Max(0.25f, EffectiveZoom);
-            if (e.Delta > 0)
-            {
-                float target = Math.Min(4f, NextZoomStep(current, 1));
-                if (target > current + 0.0005f)
-                    ZoomAtPoint(target, e.Location);
-            }
-            else if (e.Delta < 0 && current > baseline + 0.0005f)
-            {
-                // Undo gesture zoom one discrete step at a time, never below
-                // the committed/control zoom baseline.
-                float stepped = NextZoomStep(current, -1);
-                float target = Math.Max(baseline, stepped);
+            // Touchpad pinches arrive as many small deltas, so only a full
+            // notch moves one step on the zoom ladder.
+            if (Math.Sign(e.Delta) != Math.Sign(_zoomWheelDelta))
+                _zoomWheelDelta = 0;
+            _zoomWheelDelta += e.Delta;
+            int notches = _zoomWheelDelta / 120;
+            _zoomWheelDelta %= 120;
+
+            // ZoomAtPoint clamps to the committed layout zoom and the maximum.
+            float target = Math.Max(0.25f, EffectiveZoom);
+            for (int i = 0; i < Math.Abs(notches); i++)
+                target = NextZoomStep(target, Math.Sign(notches));
+            if (notches != 0)
                 ZoomAtPoint(target, e.Location);
-            }
             return;
         }
 
@@ -14890,6 +14903,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float target = Math.Clamp(float.IsFinite(value) ? value : current, baseline, 4f);
         if (Math.Abs(target - current) <= 0.0005f) return;
 
+        _zoomRasterTimer.Stop();
+        _zoomRasterTimer.Start();
         CloseMenusOnScroll();
         float docX = _scrollOffset.X + clientPoint.X / Math.Max(0.0001f, current);
         float docY = _scrollOffset.Y + clientPoint.Y / Math.Max(0.0001f, current);
