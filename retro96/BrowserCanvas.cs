@@ -148,6 +148,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _documentContentExtentDirty = true;
     private IntPtr _displayListGpuContextHandle;
     private Renderer? _animationRenderer;
+    // Transitional: per-frame-view tile caches used to be keyed by FrameView;
+    // frame layers arrive per publish now, so this is a single reuse slot
+    // until the per-box raster cache lands with the engine thread.
+    private RasterizedDisplayList? _frameRasterizedPlaceholder;
 
     // ── published-frame protocol (engine → UI) ───────────────────────
     // The UI thread paints ONLY from the last published frame; it never
@@ -742,6 +746,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
         _rootRasterizedDisplayList = null;
+        _frameRasterizedPlaceholder?.Dispose();
+        _frameRasterizedPlaceholder = null;
         _rootCompositor?.Dispose();
         _rootCompositor = null;
         _compositorRenderer = null;
@@ -832,6 +838,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
         _rootRasterizedDisplayList = null;
+        _frameRasterizedPlaceholder?.Dispose();
+        _frameRasterizedPlaceholder = null;
         // Navigation/wholesale relayout: every chunk and layer from the old
         // page is invalid.
         _rootCompositor?.Reset();
@@ -860,6 +868,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _tooManyLayers = null;
         _displayListsDirty = true;
         _documentContentExtentDirty = true;
+        // The published frame now describes stale pictures: the next
+        // paint-visible point must re-snapshot and republish.
+        _framePublishedForCurrentLists = false;
     }
 
     private static List<LayoutBox> CollectDynamicEmbeddedContent(LayoutBox root)
@@ -3941,10 +3952,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             // Root picture: recorded without a GPU context. The UI's own
             // GRContext promotes image textures at paint time (the draw path
             // caches per context), so recording GPU-free keeps the picture
-            // valid across GPU-context recreation.
-            var rootPicture = GetRootDisplayList(null);
-            if (rootPicture == null)
+            // valid across GPU-context recreation. Pressed-control bevels and
+            // legacy table borders used to be painted live over the tiles;
+            // they are engine state, so they are wrapped into the published
+            // picture instead.
+            var rootDisplayList = GetRootDisplayList(null);
+            if (rootDisplayList == null)
                 return;
+            var rootPicture = WrapRootPictureWithOverlayBorders(rootDisplayList);
             builder.SetRoot(SharedPicture.Adopt(rootPicture), new SKSize(
                 _rootDisplayListSize.Width, _rootDisplayListSize.Height));
 
@@ -4023,6 +4038,29 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             0f, 0f, _lastHoveredElement, _blinkVisible,
             _focusedInputFrame == null ? _focusedInput : null,
             gpuContext, _rootFixedBoxes);
+        return recorder.EndRecording();
+    }
+
+    /// <summary>Wraps the cached root display list in a fresh recording
+    /// that also carries the native control bevels (pressed state) and the
+    /// legacy table border pass — engine state that the old paint applied
+    /// live over the tiles. The wrapper picture is what gets published.</summary>
+    private SKPicture WrapRootPictureWithOverlayBorders(SKPicture rootDisplayList)
+    {
+        var size = _rootDisplayListSize;
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(
+            SKRect.Create(0f, 0f, Math.Max(1f, size.Width), Math.Max(1f, size.Height)), useRTree: true);
+        canvas.DrawPicture(rootDisplayList);
+        if (_rootBox != null)
+        {
+            var overlays = GetOverlayBoxes(_rootBox);
+            Renderer.PaintLegacyTableBorders(canvas, _rootBox, overlays);
+            Renderer.PaintNativeControlBorders(canvas, _rootBox, _pressedControl,
+                redrawAuthoredBorders: IsGestureZoomActive,
+                focusedElement: _focusedInputFrame == null ? _focusedInput : null,
+                overlayBoxes: overlays);
+        }
         return recorder.EndRecording();
     }
 
@@ -4215,6 +4253,36 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         canvas.DrawImage(image, bounds.Left, bounds.Top,
             new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
         canvas.RestoreToCount(state);
+    }
+
+    /// <summary>Root-picture tile blit for the published-frame path: the
+    /// raster cache is the canvas's own field (UI-side state).</summary>
+    private bool DrawRasterizedDisplayListCore(
+        SKCanvas canvas,
+        SKPicture picture,
+        GRContext? gpuContext,
+        float width,
+        float height,
+        float zoom,
+        bool reuseTileZoom)
+    {
+        // Route through the shared implementation with our instance cache.
+        var rasterized = _rootRasterizedDisplayList;
+        bool result = DrawRasterizedDisplayList(canvas, picture, gpuContext,
+            width, height, zoom, reuseTileZoom, ref rasterized);
+        _rootRasterizedDisplayList = rasterized;
+        return result;
+    }
+
+    /// <summary>Per-frame-view tile blit for the published-frame path.
+    /// The frame views come and go with publications, so the raster cache is
+    /// keyed by the box the layer was recorded for.</summary>
+    private bool DrawRasterizedFrameDisplayList(
+        SKCanvas canvas, SharedPicture picture, GRContext? gpuContext,
+        float width, float height, float zoom, bool reuseTileZoom)
+    {
+        return DrawRasterizedDisplayList(canvas, picture.Picture, gpuContext,
+            width, height, zoom, reuseTileZoom, ref _frameRasterizedPlaceholder);
     }
 
     private static bool DrawRasterizedDisplayList(
@@ -4653,12 +4721,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var canvas = e.Surface.Canvas;
         _paintFrameCount++;
         var currentGpuContext = GRContext;
-        IntPtr currentGpuHandle = currentGpuContext?.Handle ?? IntPtr.Zero;
-        if (_displayListGpuContextHandle != currentGpuHandle)
-        {
-            _displayListGpuContextHandle = currentGpuHandle;
-            InvalidateDisplayLists();
-        }
+
         int clientW = Math.Max(1, ClientSize.Width);
         int clientH = Math.Max(1, ClientSize.Height);
         int viewportW = Math.Max(1, GetViewportSize().Width);
@@ -4669,180 +4732,198 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float scrollX = PaintScrollX;
         float scrollY = PaintScrollY;
 
-        // The page itself owns the content background. Fixed-size framesets can
-        // legitimately occupy less than the physical viewport when zoomed out;
-        // clearing to the Win95 workspace grey made that unused area look like a
-        // broken second canvas. The renderer then paints the document's actual
-        // background over the content region.
         canvas.Clear(SKColors.White);
 
-        // One stable transform covers the entire browser content frame. The
-        // scroll offset is just a translation on top of it, so a wheel event
-        // does not cause any rasterization/layout work.
-        var animationRendererForPaint = GetAnimationRenderer();
-        int globalState = canvas.Save();
+        // The frame protocol: the paint reads ONLY the last published frame,
+        // never the live DOM/box tree. Retain/Release bracket the read so a
+        // concurrent publish cannot dispose pictures under us. Until the
+        // engine moves to its own thread, the publisher is this same
+        // thread, but the protocol is identical.
+        PublishFrameIfStale();
+        var frame = _publisher.Current;
+        if (frame == null)
+        {
+            // No frame at all yet (first paint before any page): show the
+            // plain background and the scrollbars' final decision.
+            PaintTopLevelScrollbars(canvas, clientW, clientH, viewportW, viewportH);
+            e.Surface.Flush();
+            return;
+        }
+        frame.Retain();
         try
         {
-            canvas.Scale(zoom, zoom);
-            canvas.ClipRect(SKRect.Create(0f, 0f, logicalVw, logicalVh), SKClipOperation.Intersect);
-
-            int pageState = canvas.Save();
+            int globalState = canvas.Save();
             try
             {
-                canvas.Translate(-scrollX, -scrollY);
-                var picture = GetRootDisplayList(currentGpuContext);
-                if (picture != null)
-                {
-                    // Gesture zoom must rasterize too: replaying straight to the
-                    // GL framebuffer drops the path-clipped borders.
-                    if (!DrawRasterizedDisplayList(canvas, picture, currentGpuContext,
-                            _rootDisplayListSize.Width, _rootDisplayListSize.Height,
-                            zoom, _zoomRasterTimer.Enabled, ref _rootRasterizedDisplayList))
-                        DrawPictureViaViewport(canvas, picture, currentGpuContext);
-                }
-                if (_rootBox != null)
-                {
-                    var overlays = GetOverlayBoxes(_rootBox);
-                    Renderer.PaintLegacyTableBorders(canvas, _rootBox, overlays);
-                    Renderer.PaintNativeControlBorders(canvas, _rootBox, _pressedControl,
-                        redrawAuthoredBorders: IsGestureZoomActive,
-                        focusedElement: _focusedInputFrame == null ? _focusedInput : null,
-                        overlayBoxes: overlays);
-                }
+                canvas.Scale(zoom, zoom);
+                canvas.ClipRect(SKRect.Create(0f, 0f, logicalVw, logicalVh), SKClipOperation.Intersect);
 
-                // Composited layers blit over the page tiles in participant
-                // order, before animated content (same slot the shell's
-                // animated pass already holds relative to the page).
-                var rootCompositor = GetRootCompositor();
-                if (_rootBox != null && rootCompositor != null && !_displayListsDirty)
-                {
-                    rootCompositor.RasterizeChangedLayers(_document!, _fontCache!,
-                        _imageCache!, _lastHoveredElement, _blinkVisible,
-                        _focusedInputFrame == null ? _focusedInput : null);
-                    rootCompositor.PaintLayers(canvas);
-
-                    if (CompositorFlags.Verify && (_paintFrameCount % 30) == 29)
-                    {
-                        // One dual-render comparison every 30 frames; a
-                        // mismatch saves composited/reference/diff PNGs.
-                        rootCompositor.VerifyFrame(canvas, _rootBox, _document!,
-                            _fontCache!, _imageCache!, logicalVw, logicalVh,
-                            _lastHoveredElement, _blinkVisible,
-                            _focusedInputFrame == null ? _focusedInput : null);
-                    }
-                }
-
-                var rootContentViewport = new RectangleF(
-                    scrollX, scrollY, logicalVw, logicalVh);
-                if (_rootBox != null)
-                    PaintDynamicEmbeddedContent(
-                        canvas, GetRootDynamicEmbeddedContent(), rootContentViewport);
-                if (_rootBox != null && (_rootAnimatedSubtreesCached || _hasMarquee || BrowserRuntime.BlinkEnabled))
-                {
-                    var animationRenderer = GetAnimationRenderer();
-                    if (animationRenderer != null)
-                    {
-                        if (!_rootAnimatedSubtreesCached)
-                        {
-                            _rootAnimatedSubtrees.Clear();
-                            _rootAnimatedSubtrees.AddRange(CollectAnimatedSubtrees(_rootBox));
-                            _rootAnimatedSubtreesCached = true;
-                        }
-                        PaintAnimatedSubtrees(canvas, animationRenderer, _rootAnimatedSubtrees,
-                            _document!, _lastHoveredElement, _blinkVisible, _focusedInputFrame == null ? _focusedInput : null,
-                            currentGpuContext);
-                    }
-                }
-                if (_rootBox != null && animationRendererForPaint != null && _rootAnimatedImagesCached &&
-                    _rootAnimatedImages.Count > 0)
-                {
-                    PaintAnimatedImages(canvas, animationRendererForPaint, _rootAnimatedImages,
-                        _document!, _fontCache!, currentGpuContext, rootContentViewport);
-                }
-            }
-            finally
-            {
-                canvas.RestoreToCount(pageState);
-            }
-
-            // Nested frame contents are independent display lists so a frame's
-            // own scroll can move without repainting the parent document.
-            foreach (var (box, view) in _frames.ToArray())
-            {
-                var destRect = new RectangleF(
-                    box.X - scrollX,
-                    box.Y - scrollY,
-                    Math.Max(0f, box.Width),
-                    Math.Max(0f, box.Height));
-                PaintFrameGpu(canvas, box, view, destRect,
-                    new RectangleF(0, 0, logicalVw, logicalVh), 0, currentGpuContext,
-                    animationRendererForPaint);
-            }
-
-            if (_rootBox != null && _document != null && _fontCache != null &&
-                _imageCache != null && _resourceLoader != null &&
-                animationRendererForPaint != null)
-            {
-                if (!_rootFixedBoxesCached)
-                {
-                    _rootFixedBoxes.AddRange(Renderer.CollectTopLevelFixedBoxes(_rootBox));
-                    _rootFixedBoxesCached = true;
-                }
-                int fixedState = canvas.Save();
+                int pageState = canvas.Save();
                 try
                 {
-                    animationRendererForPaint.RenderFixedToCanvas(canvas, _rootBox, _document,
-                        _fontCache, _imageCache, logicalVw, logicalVh,
-                        0f, 0f, _lastHoveredElement, _blinkVisible,
-                        _focusedInput, currentGpuContext, _rootFixedBoxes);
+                    canvas.Translate(-scrollX, -scrollY);
+                    if (frame.RootPicture is { } root)
+                    {
+                        if (!DrawRasterizedSharedDisplayList(canvas, root, currentGpuContext,
+                                frame.RootSize.Width, frame.RootSize.Height,
+                                zoom, _zoomRasterTimer.Enabled))
+                            DrawSharedPictureViaViewport(canvas, root, currentGpuContext);
+                    }
+
+                    // Nested frame contents, from the frame snapshot.
+                    foreach (var layer in frame.Frames)
+                    {
+                        var destRect = new RectangleF(
+                            layer.Box.X - scrollX,
+                            layer.Box.Y - scrollY,
+                            Math.Max(0f, layer.Box.Width),
+                            Math.Max(0f, layer.Box.Height));
+                        PaintFrameLayer(canvas, layer, destRect,
+                            new RectangleF(0, 0, logicalVw, logicalVh), zoom, currentGpuContext);
+                    }
+
+                    // Per-tick animated layers (marquee/GIF/blink phase).
+                    foreach (var animated in frame.AnimatedLayers)
+                    {
+                        var dest = animated.DestRect;
+                        if (dest.Right <= scrollX || dest.Bottom <= scrollY ||
+                            dest.Left >= scrollX + logicalVw || dest.Top >= scrollY + logicalVh)
+                            continue;
+                        int state = canvas.Save();
+                        try
+                        {
+                            canvas.Translate(-scrollX, -scrollY);
+                            canvas.DrawPicture(animated.Picture.Picture);
+                        }
+                        finally
+                        {
+                            canvas.RestoreToCount(state);
+                        }
+                    }
                 }
                 finally
                 {
-                    canvas.RestoreToCount(fixedState);
+                    canvas.RestoreToCount(pageState);
                 }
-            }
 
-            using var g = Graphics.FromCanvas(canvas, GRContext);
-            int overlayState = g.Save();
-            try
-            {
-                g.SetClip(new RectangleF(0, 0, logicalVw, logicalVh), CombineMode.Intersect);
-                // Paint focused-field content before find overlays. Otherwise the
-                // field repaint clears the find box whenever the match lives in a
-                // focused input/textarea, especially after internal scrolling.
-                // Find highlighting is the final text overlay and uses the same
-                // field scroll state as the actual control renderer.
-                // Links use the normal Renderer :active/BODY ALINK paint path.
-                // Never paint a second red text copy here: that was the source
-                // of the visible red-on-green ghost and the slight positional jump.
-                if (_selectAllPage && _selectionFrame == null)
-                    PaintPageSelectAllOverlay(g, scrollX, scrollY);
-                else if (_selAnchor != null && _selFocus != null && _selectionFrame == null)
-                    PaintPageSelectionOverlay(g, scrollX, scrollY);
-                // Ctrl+A page selection paints its own control selections. Do
-                // not draw the focused-field caret/overlay on top of that state;
-                // doing so can leave a second stale selection/caret rectangle
-                // beside the input even though the page selection is correct.
-                if (_focusedInput != null && _rootBox != null &&
-                    !IsFocusedFieldSuppressedByPageSelection())
-                    PaintFieldOverlay(g);
-                PaintFindHighlights(g, scrollX, scrollY);
-                PaintEmbeddedMidiControls(g);
+                // Fixed layer: recorded at viewport coordinates (0,0), so it
+                // paints outside the scroll transform.
+                if (frame.FixedPicture is { } fixedPicture)
+                {
+                    int fixedState = canvas.Save();
+                    try
+                    {
+                        canvas.DrawPicture(fixedPicture.Picture);
+                    }
+                    finally
+                    {
+                        canvas.RestoreToCount(fixedState);
+                    }
+                }
+
+                using var g = Graphics.FromCanvas(canvas, GRContext);
+                int overlayState = g.Save();
+                try
+                {
+                    g.SetClip(new RectangleF(0, 0, logicalVw, logicalVh), CombineMode.Intersect);
+                    if (_selectAllPage && _selectionFrame == null)
+                        PaintPageSelectAllOverlay(g, scrollX, scrollY);
+                    else if (_selAnchor != null && _selFocus != null && _selectionFrame == null)
+                        PaintPageSelectionOverlay(g, scrollX, scrollY);
+                    if (_focusedInput != null && _rootBox != null &&
+                        !IsFocusedFieldSuppressedByPageSelection())
+                        PaintFieldOverlay(g);
+                    PaintFindHighlights(g, scrollX, scrollY);
+                    PaintEmbeddedMidiControls(g);
+                }
+                finally
+                {
+                    g.Restore(overlayState);
+                }
             }
             finally
             {
-                g.Restore(overlayState);
+                canvas.RestoreToCount(globalState);
             }
         }
         finally
         {
-            canvas.RestoreToCount(globalState);
+            frame.Dispose();   // release the paint's reference
         }
 
         // Physical-pixel scrollbar UI is drawn in the same GL surface after
         // the page transform is restored, preventing thumb/page phase mismatch.
         PaintTopLevelScrollbars(canvas, clientW, clientH, viewportW, viewportH);
         e.Surface.Flush();
+    }
+
+    /// <summary>Publishes when the display lists changed since the last
+    /// publish (or never published). On the single-threaded bridge this is
+    /// the repaint trigger itself; once the engine owns a thread, the
+    /// engine publishes and this becomes a no-op on the UI side.</summary>
+    private void PublishFrameIfStale()
+    {
+        if (_framePublishedForCurrentLists)
+            return;
+        PublishFrame();
+    }
+
+    /// <summary>Tile-rasterized blit of a shared picture. Same cache and
+    /// nearest-sampling rules as the old direct path; keyed on the
+    /// RasterizedDisplayList owned by THIS canvas (UI-side state).</summary>
+    private bool DrawRasterizedSharedDisplayList(
+        SKCanvas canvas, SharedPicture picture, GRContext? gpuContext,
+        float width, float height, float zoom, bool reuseTileZoom)
+    {
+        // The frame's pictures may be shared across publishes; tiles are
+        // ours alone, so discard-when-zoom-changes logic is unchanged.
+        var shared = picture.Picture;
+        return DrawRasterizedDisplayListCore(canvas, shared, gpuContext,
+            width, height, zoom, reuseTileZoom);
+    }
+
+    /// <summary>Vector fallback when tiles cannot be allocated.</summary>
+    private static void DrawSharedPictureViaViewport(
+        SKCanvas canvas, SharedPicture picture, GRContext? gpuContext)
+    {
+        DrawPictureViaViewport(canvas, picture.Picture, gpuContext);
+    }
+
+    /// <summary>Composes one nested frame layer from the published
+    /// snapshot.</summary>
+    private void PaintFrameLayer(
+        SKCanvas canvas, PublishedFrame.FrameLayer layer, RectangleF destRect,
+        RectangleF ancestorClip, float zoom, GRContext? gpuContext)
+    {
+        var frameBox = layer.Box;
+        var visible = IntersectRect(destRect, ancestorClip);
+        if (visible.Width <= 0f || visible.Height <= 0f) return;
+
+        int state = canvas.Save();
+        try
+        {
+            canvas.ClipRect(SKRect.Create(visible.X, visible.Y, visible.Width, visible.Height), SKClipOperation.Intersect);
+            canvas.Translate(destRect.X, destRect.Y);
+            canvas.ClipRect(SKRect.Create(0, 0, frameBox.Width, frameBox.Height), SKClipOperation.Intersect);
+            int contentState = canvas.Save();
+            try
+            {
+                canvas.Translate(-layer.ScrollX, -layer.ScrollY);
+                var shared = layer.Picture;
+                if (!DrawRasterizedFrameDisplayList(canvas, shared, gpuContext,
+                        layer.PictureSize.Width, layer.PictureSize.Height,
+                        zoom, _zoomRasterTimer.Enabled))
+                    DrawPictureViaViewport(canvas, shared.Picture, gpuContext);
+            }
+            finally
+            {
+                canvas.RestoreToCount(contentState);
+            }
+        }
+        finally
+        {
+            canvas.RestoreToCount(state);
+        }
     }
 
     private void PaintFrameGpu(SKCanvas canvas, LayoutBox frameBox, FrameView view,
@@ -11255,6 +11336,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
             _lastHoveredElement = element;
             _lastHoveredFrame = hoverFrame;
+            // Hover state is baked into the published pictures.
+            _framePublishedForCurrentLists = false;
         }
         if (skipHoverRelayout)
             _skipHoverRelayoutOnceAfterZoom = false;
@@ -12219,6 +12302,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     _document.FocusedElement, relayout: hoverRelayout);
             _lastHoveredElement = null;
             _lastHoveredFrame = null;
+            // Hover state is baked into the published pictures.
+            _framePublishedForCurrentLists = false;
         }
     }
 
@@ -15028,6 +15113,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _animationNextDueTicks = now + stepTicks;
         }
 
+        // Animated layers (marquee/GIF/blink phase) are re-recorded per
+        // publish, so every animation tick needs a fresh publication.
+        _framePublishedForCurrentLists = false;
         Invalidate();
     }
 
@@ -15065,13 +15153,16 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_document != null && _document.ActiveTransitions.Count > 0)
         {
             _document.TickTransitions(500);
+            _framePublishedForCurrentLists = false;
             Invalidate();
             if (_document.ActiveTransitions.Count == 0)
                 RequestRerender();   // final frame paints normally
         }
 
         // The cached page picture intentionally excludes blink subtrees.
-        // Only the next GPU composition needs to run.
+        // Blink visibility is baked into the published pictures, so the
+        // next paint re-publishes with the toggled phase.
+        _framePublishedForCurrentLists = false;
         Invalidate();
     }
 
