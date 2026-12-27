@@ -5394,15 +5394,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     }
 
                     // Nested frame contents, from the frame snapshot.
+                    // The canvas is already scrolled, so these are page coordinates.
+                    var visiblePage = new RectangleF(scrollX, scrollY, logicalVw, logicalVh);
                     foreach (var layer in frame.Frames)
                     {
                         var destRect = new RectangleF(
-                            layer.Box.X - scrollX,
-                            layer.Box.Y - scrollY,
+                            layer.Box.X,
+                            layer.Box.Y,
                             Math.Max(0f, layer.Box.Width),
                             Math.Max(0f, layer.Box.Height));
                         PaintFrameLayer(canvas, layer, frame.AnimatedLayers, destRect,
-                            new RectangleF(0, 0, logicalVw, logicalVh), zoom, currentGpuContext);
+                            visiblePage, zoom, currentGpuContext);
                     }
 
                     // Per-tick animated layers (marquee/GIF/blink phase).
