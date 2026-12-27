@@ -529,7 +529,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _selecting;
     private bool _dragMoved;
     private bool _suppressNextMouseUp;
-    private bool _suppressNextMouseDoubleClick;
     private DomElement? _selectionSemanticScope;
     private FrameView? _selectionSemanticScopeFrame;
     // Layout boxes do not change until a relayout swaps the root tree. Cache the
@@ -1377,7 +1376,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _lastTextClickFrame = null;
         _lastTextClickTicks = 0;
         _textClickCount = 0;
-        _suppressNextMouseDoubleClick = false;
         _selectionSemanticScope = null;
         _selectionSemanticScopeFrame = null;
 
@@ -4065,7 +4063,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         int w = ClientSize.Width;
         int h = ClientSize.Height;
-        bool useTopLevelScrollbars = !IsTopLevelFrameset;
+        // A zoomed frameset overflows, so its bars need room on screen too.
+        bool useTopLevelScrollbars = !IsTopLevelFrameset || IsGestureZoomActive;
         if (useTopLevelScrollbars && _showVerticalScrollbar)
             w = Math.Max(0, w - (int)TopScrollbarExtent);
         if (useTopLevelScrollbars && _showHorizontalScrollbar)
@@ -8494,8 +8493,30 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         Invalidate();
     }
 
+    // A pinch-zoomed page pans as one surface, so frames and overflow boxes
+    // only get the wheel once the page can't move any further that way.
+    private bool TryPanGestureZoom(float dx, float dy)
+    {
+        if (!IsGestureZoomActive) return false;
+
+        var viewport = GetViewportSize();
+        var content = GetDocumentContentSize();
+        float maxX = Math.Max(0f, content.Width - viewport.Width / EffectiveZoom);
+        float maxY = Math.Max(0f, content.Height - viewport.Height / EffectiveZoom);
+        if (Math.Abs(Math.Clamp(_scrollOffset.X + dx, 0f, maxX) - _scrollOffset.X) < 0.01f &&
+            Math.Abs(Math.Clamp(_scrollOffset.Y + dy, 0f, maxY) - _scrollOffset.Y) < 0.01f)
+            return false;
+
+        _lastPageWheelAt = Environment.TickCount64;
+        ScrollBy(dx, dy);
+        return true;
+    }
+
     private bool HandleHorizontalWheel(int delta, System.Drawing.Point clientPoint)
     {
+        if (TryPanGestureZoom(-(delta / 120f) * 40f / EffectiveZoom, 0f))
+            return true;
+
         float x = clientPoint.X / EffectiveZoom + PaintScrollX;
         float y = clientPoint.Y / EffectiveZoom + PaintScrollY;
 
@@ -8676,6 +8697,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             Invalidate();
             return;
         }
+
+        float pan = -(e.Delta / 120f) * (sideways ? 60f : 80f) / EffectiveZoom;
+        if (TryPanGestureZoom(sideways ? pan : 0f, sideways ? 0f : pan))
+            return;
 
         if (FrameOverflowTakesWheel(x, y, sideways))
         {
@@ -11056,7 +11081,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 bool continuingFrameTextClick =
                     _lastTextClickFrame == frameView &&
                     ReferenceEquals(frameTextClickIdentity, _lastTextClickElement) &&
-                    frameNow - _lastTextClickTicks <= Math.Max(SystemInformation.DoubleClickTime + 150, 750) &&
+                    frameNow - _lastTextClickTicks <= SystemInformation.DoubleClickTime &&
                     Math.Abs(e.X - _lastTextClickPoint.X) <= Math.Max(SystemInformation.DoubleClickSize.Width, 8) &&
                     Math.Abs(e.Y - _lastTextClickPoint.Y) <= Math.Max(SystemInformation.DoubleClickSize.Height, 8);
                 int frameEventClicks = Math.Clamp(e.Clicks, 1, 3);
@@ -11073,10 +11098,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 {
                     _selectionFrame = frameView;
                     SelectTextBlock(frameTextAnchor);
-                    _textClickCount = 0;
                     _selecting = false;
                     _suppressNextMouseUp = true;
-                    _suppressNextMouseDoubleClick = true;
                     Invalidate();
                     return;
                 }
@@ -11204,7 +11227,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool continuingTextClick = anchor != null &&
             _lastTextClickFrame == null &&
             ReferenceEquals(textClickIdentity, _lastTextClickElement) &&
-            now - _lastTextClickTicks <= Math.Max(SystemInformation.DoubleClickTime + 150, 750) &&
+            now - _lastTextClickTicks <= SystemInformation.DoubleClickTime &&
             Math.Abs(e.X - _lastTextClickPoint.X) <= Math.Max(SystemInformation.DoubleClickSize.Width, 8) &&
             Math.Abs(e.Y - _lastTextClickPoint.Y) <= Math.Max(SystemInformation.DoubleClickSize.Height, 8);
         int eventClicks = Math.Clamp(e.Clicks, 1, 3);
@@ -11217,13 +11240,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _lastTextClickPoint = e.Location;
         _lastTextClickTicks = now;
 
+        if (anchor != null && _textClickCount >= 2)
+            _selectionFrame = null;
         if (anchor != null && _textClickCount >= 3)
         {
             SelectTextBlock(anchor);
-            _textClickCount = 0;
             _selecting = false;
             _suppressNextMouseUp = true;
-            _suppressNextMouseDoubleClick = true;
             Invalidate();
             return;
         }
@@ -12131,11 +12154,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         _inputModifiers = Control.ModifierKeys;
         base.OnMouseDoubleClick(e);
-        if (_suppressNextMouseDoubleClick)
-        {
-            _suppressNextMouseDoubleClick = false;
-            return;
-        }
         if (_rootBox == null || e.Button != MouseButtons.Left)
             return;
 
@@ -12173,40 +12191,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return;
                 }
             }
-        }
-
-        // Double-click on frame text uses the frame's own layout tree,
-        // including nested iframe/frame views.
-        if (TryHitFrame(x, y, out var frameHit))
-        {
-            var frameView = frameHit.View;
-            var frameWordHit = HitTestTextPosition(frameView.RootBox, frameHit.LocalX, frameHit.LocalY);
-            if (frameWordHit != null)
-            {
-                var frameWord = frameWordHit.Value.Box;
-                _focusedFrame = frameHit.Box;
-                _selectionFrame = frameView;
-                if (e.Clicks >= 3)
-                    SelectTextBlock(frameWord);
-                else
-                    SelectWordAt(frameWord, frameWordHit.Value.Offset);
-                Invalidate();
-                return;
-            }
-        }
-
-        // Double-click on page text: each fragment IS one word (spaces are
-        // glued to the previous word) — select that box.
-        var wordHit = HitTestTextPosition(_rootBox, x, y);
-        if (wordHit != null)
-        {
-            var word = wordHit.Value.Box;
-            _selectionFrame = null;
-            if (e.Clicks >= 3)
-                SelectTextBlock(word);
-            else
-                SelectWordAt(word, wordHit.Value.Offset);
-            Invalidate();
         }
     }
 
@@ -12283,6 +12267,31 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     .Where(IsSelectionEligibleBox)
                     .Where(b => IsElementWithin(b.Element, scope))
                     .ToList();
+
+                var line = new List<LayoutBox>();
+                bool hasWord = false;
+                foreach (var box in EnumerateSelectionTree(selectionRoot))
+                {
+                    // No ancestry check: the <br>s made from <pre> newlines are detached.
+                    if (box.Element?.TagName == "br")
+                    {
+                        if (hasWord) break;
+                        line.Clear();
+                    }
+                    else if (IsSelectionEligibleBox(box) && IsElementWithin(box.Element, scope))
+                    {
+                        line.Add(box);
+                        hasWord |= ReferenceEquals(box, word);
+                    }
+                }
+
+                // The semantic scope would highlight and copy the whole block.
+                if (hasWord && line.Count < textBoxes.Count)
+                {
+                    textBoxes = line;
+                    _selectionSemanticScope = null;
+                    _selectionSemanticScopeFrame = null;
+                }
             }
             else
             {
@@ -12352,6 +12361,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void SelectWordAt(LayoutBox box, int offset)
     {
+        _selectionSemanticScope = null;
+        _selectionSemanticScopeFrame = null;
         if (box.BoxType == BoxType.Replaced && IsPageSelectableControl(box.Element))
         {
             int length = GetSelectionBoxTextLength(box);
@@ -12380,15 +12391,64 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
         }
 
+        var kind = GetCharKind(text, p);
         int start = p;
         int end = p + 1;
-        while (start > 0 && !char.IsWhiteSpace(text[start - 1])) start--;
-        while (end < text.Length && !char.IsWhiteSpace(text[end])) end++;
+        while (start > 0 && GetCharKind(text, start - 1) == kind) start--;
+        while (end < text.Length && GetCharKind(text, end) == kind) end++;
 
-        _selAnchor = _selFocus = box;
+        LayoutBox first = box, last = box;
+        LayoutBox? root = _selectionFrame?.RootBox ?? _rootBox;
+        if (kind == CharKind.Word && root != null)
+        {
+            // Inline tags split a word across boxes, as in <b>H</b>ello.
+            var runs = EnumerateSelectionTree(root).Where(IsSelectionEligibleBox).ToList();
+            int index = runs.IndexOf(box);
+            for (int i = index - 1; i >= 0 && start == 0; i--)
+            {
+                string run = runs[i].TextRun!;
+                if (!ContinuesWord(runs[i], first) || GetCharKind(run, run.Length - 1) != CharKind.Word)
+                    break;
+                first = runs[i];
+                start = run.Length - 1;
+                while (start > 0 && GetCharKind(run, start - 1) == CharKind.Word) start--;
+            }
+            for (int i = index + 1; index >= 0 && i < runs.Count && end == last.TextRun!.Length; i++)
+            {
+                string run = runs[i].TextRun!;
+                if (!ContinuesWord(last, runs[i]) || GetCharKind(run, 0) != CharKind.Word)
+                    break;
+                last = runs[i];
+                end = 1;
+                while (end < run.Length && GetCharKind(run, end) == CharKind.Word) end++;
+            }
+        }
+
+        _selAnchor = first;
+        _selFocus = last;
         _selAnchorOffset = start;
         _selFocusOffset = end;
     }
+
+    private enum CharKind { Space, Word, Punctuation }
+
+    private static CharKind GetCharKind(string text, int i)
+    {
+        char c = text[i];
+        if (char.IsWhiteSpace(c)) return CharKind.Space;
+        if (char.IsLetterOrDigit(c) || c == '_' ||
+            char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.NonSpacingMark)
+            return CharKind.Word;
+        bool apostrophe = (c is '\'' or '\u2019') && i > 0 && i + 1 < text.Length &&
+                          char.IsLetter(text[i - 1]) && char.IsLetter(text[i + 1]);
+        return apostrophe ? CharKind.Word : CharKind.Punctuation;
+    }
+
+    private static bool ContinuesWord(LayoutBox left, LayoutBox right) =>
+        Math.Abs(left.ContentRect.Right - right.ContentRect.Left) < 1.5f &&
+        left.ContentRect.Top < right.ContentRect.Bottom &&
+        right.ContentRect.Top < left.ContentRect.Bottom &&
+        ReferenceEquals(GetTextClickIdentity(left), GetTextClickIdentity(right));
 
     private readonly record struct TextSelectionHit(LayoutBox Box, int Offset);
 
@@ -12853,7 +12913,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _selectionSemanticScopeFrame = null;
         _selectionRangeCacheRoot = null;
         _selectionRangeCache = null;
-        _suppressNextMouseDoubleClick = false;
     }
 
     private void CancelPageTextSelectionForPointerInteraction()
