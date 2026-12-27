@@ -1780,7 +1780,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 return false;
         }
 
-        RequestRerender();
+        RequestRepaint(document, updates.Select(u => u.Key).ToArray());
         return true;
     }
 
@@ -1868,7 +1868,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             RequestRerender();
         }
         else if (!insideCompositedLayer)
-            RequestRerender();
+            RequestRepaint(_document, new[] { element });
         else
             Invalidate();
         return true;
@@ -10613,7 +10613,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// <summary>Re-records one document's display list but keeps every tile
     /// that the style change didn't touch.</summary>
     private bool TryRepaintChangedAreas(DomDocument doc, Dictionary<DomElement, int> stylesBefore,
-                                        IReadOnlyCollection<DomElement>? alsoRepaint = null)
+                                        IReadOnlyCollection<DomElement>? alsoRepaint = null,
+                                        bool paintOnly = false)
     {
         if (_displayListsDirty) return false;
 
@@ -10633,7 +10634,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
-            _rootCompositor?.MarkContentStale();
+            if (paintOnly) _rootCompositor?.MarkPaintOnly();
+            else _rootCompositor?.MarkContentStale();
             DiscardRootTiles(dirty);
         }
         else
@@ -17139,6 +17141,23 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Display lists belong to the engine thread; disposing them from the UI
     // thread races a batch that is recording or wrapping them.
     public void RequestRerender() => RunOnEngine(RerenderOnEngine);
+
+    /// <summary>Repaint for a script write that can't move anything: only the
+    /// tiles under the given elements are redrawn.</summary>
+    public virtual void RequestRepaint(DomDocument document, IReadOnlyList<DomElement> elements) =>
+        RunOnEngine(() =>
+        {
+            // html and body backgrounds cover the whole canvas.
+            if (elements.Any(e => e.TagName is "html" or "body") ||
+                !TryRepaintChangedAreas(document, new Dictionary<DomElement, int>(),
+                    elements, paintOnly: true))
+            {
+                RerenderOnEngine();
+                return;
+            }
+            _overlayBoxes.Clear();
+            InvalidateFromBatch();
+        });
 
     private void RerenderOnEngine()
     {

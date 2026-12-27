@@ -372,7 +372,7 @@ public sealed class DocumentBindingsState
             return true;
 
         Canvas?.NotePaintOnlyStyleUpdate(element);
-        Canvas?.RequestRerender();
+        Canvas?.RequestRepaint(document, new[] { element });
         return true;
     }
 

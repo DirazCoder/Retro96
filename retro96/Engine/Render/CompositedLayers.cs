@@ -640,6 +640,18 @@ public sealed class CompositedPageCache : IDisposable
         _renderer.DropBlockPictures();
     }
 
+    private bool _paintOnly;
+
+    /// <summary>Re-records the chunks for a paint-only restyle. Unchanged
+    /// blocks are reused and no tiles are dropped, so the caller must discard
+    /// the areas it restyled.</summary>
+    public void MarkPaintOnly()
+    {
+        _contentStale = true;
+        _paintOnly = true;
+        _renderer.KeepBlockPictures = true;
+    }
+
     /// <summary>Lets the next base recording reuse unchanged blocks. Only for
     /// repaints caused by an incremental layout.</summary>
     public void KeepBlocksOnNextRecord() => _renderer.KeepBlockPictures = true;
@@ -743,6 +755,14 @@ public sealed class CompositedPageCache : IDisposable
             }
         }
 
+        // Paint-only writes leave layout dirty flags set, which would otherwise
+        // count as a change to the whole base chunk and drop every tile.
+        bool keepBaseTiles = _paintOnly &&
+            _styleRulesRevision == document.StyleRulesRevision &&
+            _lastBaseExtent.Width == rootBox.Width &&
+            _lastBaseExtent.Height == rootBox.Height;
+        _paintOnly = false;
+
         // Record dirty chunks; both their old and new bounds are invalid.
         foreach (var chunk in _chunks)
         {
@@ -751,7 +771,7 @@ public sealed class CompositedPageCache : IDisposable
 
             // A stale-only re-record adds no changed area: that would throw
             // away the whole page's tiles for the base chunk.
-            bool boundsChanged = chunk.Dirty;
+            bool boundsChanged = chunk.Dirty && !(keepBaseTiles && chunk.Element == null);
             var oldBounds = chunk.Picture != null ? chunk.Bounds : SKRect.Empty;
             using (Retro96.DebugLog.Time("rec-chunk"))
                 RecordChunk(chunk, rootBox, document, fonts, images,

@@ -388,6 +388,7 @@ public sealed class CompositorDiffRig
 
         public override void ReflowDocument() => ReflowRequested = true;
         public override void RequestRerender() => RepaintRequested = true;
+        public override void RequestRepaint(DomDocument document, IReadOnlyList<DomElement> elements) => RequestRerender();
         public override void NotePaintOnlyStyleUpdate(DomElement element)
         {
             if (_rig._compositor != null && _rig.UseCompositor)

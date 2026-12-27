@@ -74,6 +74,9 @@ public sealed class RigCanvas : BrowserCanvas
         _rig.RequestReflow();
     }
 
+    public override void RequestRepaint(DomDocument document, IReadOnlyList<DomElement> elements) =>
+        RequestRerender();
+
     public override void RequestRerender()
     {
         Rerenders++;
