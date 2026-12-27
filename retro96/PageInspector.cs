@@ -91,6 +91,15 @@ public class PageInspector : Form
     private readonly Label _summary = new();
     private readonly Label _crumbs = new();
     private readonly CheckBox _showBoxes = new();
+    private sealed record FrameChoice(string Label, BrowserCanvas.FrameView? View)
+    {
+        public override string ToString() => Label;
+    }
+
+    private readonly ToolStripComboBox _framePicker = new() { DropDownStyle = ComboBoxStyle.DropDownList };
+    // Null means the top document.
+    private BrowserCanvas.FrameView? _frame;
+    private DomDocument? InspectedPage => _frame?.Document ?? _canvas.PageDocument;
     private DomElement? _current;
     private int _elementCount;
     private bool _sourceDirty;
@@ -112,9 +121,11 @@ public class PageInspector : Form
         ConsoleUpdated?.Invoke();
     }
 
-    public PageInspector(BrowserCanvas canvas, DomElement? initialElement)
+    public PageInspector(BrowserCanvas canvas, DomElement? initialElement,
+        BrowserCanvas.FrameView? initialFrame = null)
     {
         _canvas = canvas ?? throw new ArgumentNullException(nameof(canvas));
+        _frame = initialFrame;
 
         Text = "Retro96 Inspector";
         StartPosition = FormStartPosition.CenterParent;
@@ -172,6 +183,9 @@ public class PageInspector : Form
         commands.Items.Add(new ToolStripSeparator());
         commands.Items.Add(applySource);
 
+        findCommands.Items.Add(new ToolStripLabel("Frame:"));
+        findCommands.Items.Add(_framePicker);
+        findCommands.Items.Add(new ToolStripSeparator());
         findCommands.Items.Add(new ToolStripLabel("Find:"));
         findCommands.Items.Add(_search);
         findCommands.Items.Add(new ToolStripSeparator());
@@ -332,6 +346,11 @@ public class PageInspector : Form
             int maximumDistance = Math.Max(minimumDistance, split.ClientSize.Width - split.Panel2MinSize);
             split.SplitterDistance = Math.Min(350, maximumDistance);
         };
+
+        RefreshFrameList();
+        // Frames load and navigate without a PageChanged, so re-read on open.
+        _framePicker.DropDown += (s, e) => RefreshFrameList();
+        _framePicker.SelectedIndexChanged += (s, e) => SelectFrame();
 
         _canvas.PageChanged += OnPageChanged;
         ConsoleUpdated += OnConsoleUpdated;
@@ -675,9 +694,44 @@ public class PageInspector : Form
         }
     }
 
+    private void RefreshFrameList()
+    {
+        var choices = new List<FrameChoice> { new("top", null) };
+        choices.AddRange(_canvas.ListFrames().Select(f => new FrameChoice(f.Label, f.View)));
+        if (choices.All(c => !ReferenceEquals(c.View, _frame))) _frame = null;
+        _framePicker.Items.Clear();
+        _framePicker.Items.AddRange(choices.ToArray<object>());
+        _framePicker.SelectedIndex = choices.FindIndex(c => ReferenceEquals(c.View, _frame));
+    }
+
+    private void SelectFrame()
+    {
+        if (_framePicker.SelectedItem is not FrameChoice choice ||
+            ReferenceEquals(choice.View, _frame))
+            return;
+        if (_sourceDirty)
+        {
+            _summary.Text = "Apply or undo the source edits before switching frames.";
+            RefreshFrameList();
+            return;
+        }
+        _frame = choice.View;
+        ReloadDocumentViews();
+    }
+
+    private void ReloadDocumentViews()
+    {
+        _current = null;
+        _sourceDirty = false;
+        _sourceLoaded = false;
+        _sourceDocument = null;
+        BuildTree();
+        RefreshToolTab(2);
+    }
+
     private void LoadPageSource()
     {
-        var document = _canvas.PageDocument;
+        var document = InspectedPage;
         if (_sourceLoaded && ReferenceEquals(_sourceDocument, document)) return;
 
         _loadingSource = true;
@@ -752,7 +806,7 @@ public class PageInspector : Form
         if (_console.Items.Count > 0) _console.Items[^1].EnsureVisible();
     }
 
-    private void ApplySource()
+    private async void ApplySource()
     {
         UpdateSourceDirtyState();
         if (!_sourceDirty)
@@ -767,7 +821,14 @@ public class PageInspector : Form
         string error;
         try
         {
-            applied = _canvas.ApplyEditedSource(_sources.Text, out error);
+            if (_frame == null)
+                applied = _canvas.ApplyEditedSource(_sources.Text, out error);
+            else
+            {
+                error = await _canvas.ApplyFrameSourceAsync(_frame, _sources.Text);
+                applied = error.Length == 0;
+            }
+            if (IsDisposed) return;
         }
         finally
         {
@@ -786,7 +847,7 @@ public class PageInspector : Form
             LoadPageSource();
             RefreshToolTab(1);
             RefreshToolTab(3);
-            string title = _canvas.PageDocument?.Title ?? "";
+            string title = InspectedPage?.Title ?? "";
             _summary.Text = $"Source applied and page repainted — {(title.Length > 0 ? title : "Untitled")}.";
         }
         else
@@ -800,7 +861,7 @@ public class PageInspector : Form
 
     private string BuildPageSource()
     {
-        var doc = _canvas.PageDocument;
+        var doc = InspectedPage;
         if (doc == null) return "No document loaded.";
         var sb = new StringBuilder();
         foreach (var node in doc.Children) AppendSource(sb, node);
@@ -879,7 +940,8 @@ public class PageInspector : Form
     {
         if (IsDisposed) return;
 
-        bool documentChanged = !ReferenceEquals(_inspectedDocument, _canvas.PageDocument);
+        RefreshFrameList();
+        bool documentChanged = !ReferenceEquals(_inspectedDocument, InspectedPage);
         bool editingSource = !_applyingSource && _sourceDirty;
         if (documentChanged && !editingSource)
         {
@@ -905,6 +967,8 @@ public class PageInspector : Form
     private void RefreshInspector()
     {
         _canvas.Invalidate();
+        RefreshFrameList();
+        if (!ReferenceEquals(_inspectedDocument, InspectedPage)) ReloadDocumentViews();
         BuildTree();
         RefreshToolTab(1);
         RefreshToolTab(2);
@@ -914,11 +978,11 @@ public class PageInspector : Form
 
     private void BuildTree()
     {
-        _inspectedDocument = _canvas.PageDocument;
+        _inspectedDocument = InspectedPage;
         _tree.BeginUpdate();
         _tree.Nodes.Clear();
         _elementCount = 0;
-        var doc = _canvas.PageDocument;
+        var doc = InspectedPage;
         var html = doc?.ElementChildren().FirstOrDefault(e => e.TagName == "html")
                 ?? doc?.ElementChildren().FirstOrDefault();
         if (html != null)
@@ -1044,7 +1108,7 @@ public class PageInspector : Form
     {
         if (string.IsNullOrWhiteSpace(text)) return;
         string needle = text.Trim();
-        var match = _canvas.PageDocument?.ElementDescendants().FirstOrDefault(e =>
+        var match = InspectedPage?.ElementDescendants().FirstOrDefault(e =>
         {
             if (LabelFor(e).Contains(needle, StringComparison.OrdinalIgnoreCase)) return true;
             // FIX: null-safe — InnerText is null for text-less elements.
@@ -1155,7 +1219,7 @@ public class PageInspector : Form
 
     private LayoutBox? FindBox(DomElement element)
     {
-        var root = _canvas.RootBox;
+        var root = _frame?.RootBox ?? _canvas.RootBox;
         if (root == null) return null;
         if (ReferenceEquals(root.Element, element)) return root;
         // FIX: uses the shared hit-tester primitive the canvas uses, instead

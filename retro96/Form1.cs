@@ -645,6 +645,7 @@ public partial class Form1 : Form
         // Context-menu navigation hooks
         _canvas.BackRequested += NavigateBack;
         _canvas.FrameReloadRequested += view => OnUiThread(() => ReloadFrame(view));
+        _canvas.FrameSourceApplier = ApplyFrameSourceAsync;
         _canvas.ForwardRequested += NavigateForward;
         _canvas.ReloadRequested += Reload;
 
@@ -3537,9 +3538,32 @@ public partial class Form1 : Form
         }
     }
 
-    private async Task ApplyMultipartResponseToFrameAsync(
+    private Task ApplyMultipartResponseToFrameAsync(
         BrowserCanvas.FrameView view, HttpSuccess response, ParsedUrl responseUrl,
-        CancellationToken ct)
+        CancellationToken ct) =>
+        InstallFrameHtmlAsync(view, DecodeBody(response), responseUrl,
+            response.EffectiveUrl.Length > 0 ? response.EffectiveUrl : responseUrl.ToAbsolute(),
+            response.Headers.TryGetValue("link", out string? linkHeader) ? linkHeader : null, ct);
+
+    private async Task<string> ApplyFrameSourceAsync(BrowserCanvas.FrameView view, string markup)
+    {
+        try
+        {
+            if (view.Document.BaseUrl is not { } baseUrl)
+                return "This frame has no address to resolve links against.";
+            await InstallFrameHtmlAsync(view, markup, baseUrl, view.Url, null, CancellationToken.None);
+            return "";
+        }
+        catch (Exception ex)
+        {
+            DebugLog.WriteException("ApplyFrameSourceAsync", ex);
+            return ex.Message;
+        }
+    }
+
+    private async Task InstallFrameHtmlAsync(
+        BrowserCanvas.FrameView view, string html, ParsedUrl responseUrl,
+        string effectiveUrl, string? linkHeader, CancellationToken ct)
     {
         _canvas.TryFindFrameHost(view, out var parentView, out var frameBox);
         int frameW = (int)(frameBox?.Width ?? view.RootBox.Width);
@@ -3547,7 +3571,6 @@ public partial class Form1 : Form
         ConfigureFrameWindowHierarchy(view, parentView);
         var (interpreter, state) = CreateFrameContext(view);
 
-        string html = DecodeBody(response);
         var doc = HtmlParser.Parse(html, responseUrl, _cookieStore,
             BrowserRuntime.ScriptingEnabled
                 ? (fdoc, scriptSrc, isVbScript) => RunFrameScript(fdoc, scriptSrc, isVbScript, interpreter, state)
@@ -3555,13 +3578,12 @@ public partial class Form1 : Form
             BrowserRuntime.ScriptingEnabled && BrowserRuntime.ExternalScriptsEnabled
                 ? LoadExternalScript : null);
         ApplyPageStyleSelection(doc);
-        HttpLinkHeaderParser.AddStylesheetLinks(doc,
-            response.Headers.TryGetValue("link", out string? linkHeader) ? linkHeader : null);
+        HttpLinkHeaderParser.AddStylesheetLinks(doc, linkHeader);
         await FetchStylesheetsAsync(doc, responseUrl, ct);
 
         var content = new FrameContent(doc,
             LayoutEngineApi.BuildLayoutTree(doc, Math.Max(1, frameW), Math.Max(1, frameH)),
-            response.EffectiveUrl.Length > 0 ? response.EffectiveUrl : responseUrl.ToAbsolute());
+            effectiveUrl);
         if (frameBox?.Element != null)
             content = ApplyFramePresentation(frameBox.Element, content, frameW, frameH);
 
@@ -3572,6 +3594,9 @@ public partial class Form1 : Form
         {
             if (parentView == null) _canvas.SetFrame(frameBox, view);
             else _canvas.RefreshChildFrame(parentView, frameBox, view);
+            if (frameBox.Element != null)
+                _ = LoadFrameImagesThenReflowAsync(view, content, _navGeneration,
+                    parentView, frameBox.Element, frameBox);
             await LoadFrameLevelAsync(content.Document, content.RootBox, view, _navGeneration);
         }
     }

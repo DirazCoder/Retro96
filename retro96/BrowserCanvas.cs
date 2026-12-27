@@ -684,6 +684,27 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     public event Action? ForwardRequested;
     public event Action? ReloadRequested;
     public event Action<FrameView>? FrameReloadRequested;
+    // Returns an error message, or an empty string once applied.
+    public Func<FrameView, string, Task<string>>? FrameSourceApplier;
+
+    public Task<string> ApplyFrameSourceAsync(FrameView view, string markup) =>
+        FrameSourceApplier?.Invoke(view, markup) ?? Task.FromResult("Frame editing is not available.");
+
+    public IEnumerable<(string Label, FrameView View)> ListFrames()
+    {
+        var pending = new Stack<(string Prefix, FrameView View)>(
+            _frames.Values.Reverse().Select(v => ("", v)));
+        int number = 0;
+        while (pending.Count > 0)
+        {
+            var (prefix, view) = pending.Pop();
+            number++;
+            string label = prefix + (view.Name.Length > 0 ? view.Name : $"frame {number}");
+            yield return (label, view);
+            foreach (var (_, child) in Enumerable.Reverse(view.ChildFrames))
+                pending.Push((label + " / ", child));
+        }
+    }
     public event Action? PageChanged;
     public event Action<System.Windows.Forms.ContextMenuStrip, Retro96.Plugins.ContextMenuContext>? PluginContextMenuRequested;
     public event Action<string>? EmbeddedMidiControlRequested;
@@ -13581,7 +13602,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         menu.Items.Add("Select All", null, (s, e) => SelectAllText());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Inspect Element", null, (s, e) =>
-            new PageInspector(this, _contextElement).Show(this));
+        {
+            if (TryHitFrame(x, y, out var hit))
+                new PageInspector(this, HitTestElement(hit.View.RootBox, hit.LocalX, hit.LocalY),
+                    hit.View).Show(this);
+            else
+                new PageInspector(this, _contextElement).Show(this);
+        });
 
         string? targetUrl = _contextElement?.GetAttr("href") ?? _contextElement?.GetAttr("src");
         string? targetText = _contextElement?.InnerText;

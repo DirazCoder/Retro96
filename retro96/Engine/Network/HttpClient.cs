@@ -38,8 +38,8 @@ internal sealed record PluginNetworkRuleDecision(bool Blocked, string? RedirectU
 /// HTTP client over raw sockets.  The 1999 personas speak HTTP/1.1
 /// (RFC 2616): keep-alive connection pooling, chunked responses, mandatory
 /// Host header, and ETag / If-None-Match / If-Modified-Since validation
-/// caching.  The 1996 historical personas keep the original one-shot
-/// HTTP/1.0 + "Connection: close" behaviour.  Supports GET/POST, redirects
+/// caching.  The 1996 historical personas keep the original
+/// HTTP/1.0 request line (with keep-alive).  Supports GET/POST, redirects
 /// with a cap, cookies, Basic authentication, gzip, and never lets a bad
 /// Content-Length — or a gzip bomb — allocate unbounded memory.
 /// </summary>
@@ -412,9 +412,9 @@ public class HttpClient
             }
         }
 
-        // HTTP/1.1 defaults to persistent connections; the client keeps a
-        // pooled socket per origin. HTTP/1.0 keeps the era's close semantics.
-        sb.Append(http11 ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
+        // HTTP/1.0 browsers of the time asked for this too, and a new TLS
+        // handshake per image makes picture-heavy pages crawl.
+        sb.Append("Connection: keep-alive\r\n");
         sb.Append("\r\n");
 
         string headerText = sb.ToString();
@@ -455,16 +455,16 @@ public class HttpClient
         ParsedUrl url, byte[] wire, CancellationToken ct,
         System.Net.IPAddress? connectAddress = null, int maxResponseBytes = MaxBodySize)
     {
-        // HTTP/1.1 keep-alive: the first attempt reuses a pooled persistent
+        // Keep-alive: the first attempt reuses a pooled persistent
         // connection when one exists; a stale pooled socket fails fast and
         // the request is retried exactly once on a fresh connection (the
         // classic browser behaviour — a dead keep-alive never surfaces as
-        // a page error). HTTP/1.0 modes never pool.
+        // a page error). Only GETs reuse, so a form is never sent twice.
         for (int attempt = 0; attempt < 2; attempt++)
         {
             TcpClient? pooledClient = null;
             Stream? pooledStream = null;
-            bool fromPool = attempt == 0 && BrowserRuntime.Http11Enabled &&
+            bool fromPool = attempt == 0 && wire.AsSpan().StartsWith("GET "u8) &&
                             _sharedPool.TryTake(url, out pooledClient, out pooledStream);
 
             TcpClient? tcpClient = pooledClient;
@@ -534,7 +534,7 @@ public class HttpClient
 
                 // Return a deterministic-framed, server-acknowledged
                 // keep-alive connection to the pool instead of closing it.
-                if (connectionReusable && result is HttpSuccess && BrowserRuntime.Http11Enabled)
+                if (connectionReusable && result is HttpSuccess)
                 {
                     _sharedPool.Return(url, tcpClient, stream);
                     keepAliveCapable = true;   // ownership transferred — don't close below
@@ -660,7 +660,9 @@ public class HttpClient
                             connectionValue.Contains("close", StringComparison.OrdinalIgnoreCase);
         bool explicitKeepAlive = headers.TryGetValue("connection", out var kaValue) &&
                                  kaValue.Contains("keep-alive", StringComparison.OrdinalIgnoreCase);
-        bool connectionReusable = !serverCloses && (responseIsHttp11 || explicitKeepAlive);
+        // A server answering an HTTP/1.0 request has to opt in explicitly.
+        bool connectionReusable = !serverCloses &&
+            (explicitKeepAlive || (responseIsHttp11 && BrowserRuntime.Http11Enabled));
 
         string contentType = "text/html";
         string charset = "iso-8859-1";
@@ -854,8 +856,8 @@ internal sealed class ConnectionPool
         new(StringComparer.OrdinalIgnoreCase);
 
     private const int MaxIdleSeconds = 30;
-    private const int MaxPerOrigin = 4;
-    private const int MaxTotal = 16;
+    private const int MaxPerOrigin = 8;
+    private const int MaxTotal = 32;
 
     private static string OriginKey(ParsedUrl url) =>
         $"{url.Scheme.ToLowerInvariant()}://{url.Host.ToLowerInvariant()}:{url.Port}";
