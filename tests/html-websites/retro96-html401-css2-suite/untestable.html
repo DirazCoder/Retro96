@@ -1,0 +1,251 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">
+<title>Retro96 suite — what this suite cannot test</title>
+<style type="text/css">
+/* Harness styles are intentionally plain CSS1-level properties only. */
+body { font-family: sans-serif; font-size: 13px; }
+h1 { font-size: 20px; }
+h2 { font-size: 16px; margin-top: 18px; }
+h3 { font-size: 14px; }
+table.tests { border-collapse: separate; border-spacing: 1px; }
+table.tests td, table.tests th { border: 1px solid #808080; padding: 3px 6px; }
+td.expect { font-family: monospace; }
+a { color: #0000cc; }
+.small { font-size: 11px; }
+</style>
+
+</head>
+<body >
+<!-- harness core: keep ES3-safe, plain tables -->
+<script type="text/javascript">
+
+var RETRO_T = { tests: [], counts: { PASS: 0, FAIL: 0, MANUAL: 0, BLOCKED: 0 },
+                fail: [], manual: [], blocked: [], ran: false,
+                g: { DATA_IMG_OK: null, DATA_CSS_OK: null } };
+
+function _esc(s) { s = String(s); return s.replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+function record(id, status, detail) {
+  RETRO_T.tests.push({ id: id, status: status, detail: String(detail == null ? '' : detail) });
+  if (RETRO_T.counts[status] != null) RETRO_T.counts[status]++;
+  if (status == 'FAIL') RETRO_T.fail.push(id);
+  if (status == 'MANUAL') RETRO_T.manual.push(id);
+  if (status == 'BLOCKED') RETRO_T.blocked.push(id);
+  var row = document.getElementById ? document.getElementById(id) : null;
+  if (row) {
+    var cells = row.cells;
+    if (cells && cells.length >= 5) {
+      var c = cells[4];
+      c.innerHTML = status == 'PASS' ? 'PASS'
+        : '<b>' + status + '</b>' + (detail ? ' ' + _esc(detail) : '');
+    }
+  }
+}
+
+function gid(i) { return document.getElementById ? document.getElementById(i) : null; }
+
+function setCell(id, html) {
+  var e = gid(id);
+  if (e) e.innerHTML = html;
+}
+
+// register(id, fn, opts) — fn returns true / string-reason / {ok, note}.
+// opts.blocked: 'reason' -> BLOCKED.  opts.visual: draw + MANUAL.
+function register(id, fn, opts) {
+  if (opts && opts.blocked) { record(id, 'BLOCKED', opts.blocked); return; }
+  if (opts && opts.visual) {
+    record(id, 'MANUAL', 'visual');
+    try { fn(gid(id)); } catch (e) { }
+    return;
+  }
+  var res;
+  try { res = fn(); }
+  catch (e) {
+    record(id, 'FAIL', 'threw: ' + (e && e.message ? e.message : e));
+    return;
+  }
+  if (res === true) { record(id, 'PASS', ''); }
+  else if (res && res.ok) { record(id, 'PASS', ''); }
+  else { record(id, 'FAIL', res && res.note ? res.note : String(res)); }
+}
+
+// px tolerance measurement: e.offsetWidth/Height must equal w/h (+-tol)
+function measures(e, w, h, tol) {
+  if (!e) return 'missing element';
+  tol = (tol == null) ? 1 : tol;
+  var ow = e.offsetWidth, oh = e.offsetHeight;
+  if (Math.abs(ow - w) <= tol && Math.abs(oh - h) <= tol) return true;
+  return 'want ' + w + 'x' + h + 'px, got ' + ow + 'x' + oh + 'px';
+}
+
+// currentStyle read helper — returns null when unsupported/absent
+function cs(e, prop) {
+  try {
+    if (!e) return null;
+    if (e.currentStyle) {
+      var v = e.currentStyle[prop];
+      if (v == null) v = e.currentStyle[prop.toLowerCase()];
+      if (v != null) return String(v);
+    }
+    if (typeof getComputedStyle == 'function') {
+      var g = getComputedStyle(e, null);
+      if (g) {
+        var kebab = prop.replace(/([A-Z])/g, function (c) { return '-' + c.toLowerCase(); });
+        var v2 = g.getPropertyValue(kebab);
+        if (v2 != null && v2 !== '') {
+          if (kebab.indexOf('color') >= 0 && String(v2).charAt(0) == 'r') return v2;
+          return String(v2);
+        }
+      }
+    }
+    return null;
+  } catch (e2) { return null; }
+}
+
+function normCol(v) {
+  if (v == null) return null;
+  v = String(v).toLowerCase();
+  if (v.indexOf('rgb') == 0) {
+    var m = v.match(/(\d+)[, ]+(\d+)[, ]+(\d+)/);
+    if (m) {
+      function h2(x) { x = (parseInt(x, 10) % 256).toString(16); return x.length < 2 ? '0' + x : x; }
+      return '#' + h2(m[1]) + h2(m[2]) + h2(m[3]);
+    }
+  }
+  var named = { red: '#ff0000', green: '#008000', blue: '#0000ff', transparent: 'transparent' };
+  if (named[v] != null) return named[v];
+  if (v.charAt(0) == '#' && v.length == 4) {
+    return '#' + v.charAt(1) + v.charAt(1) + v.charAt(2) + v.charAt(2) + v.charAt(3) + v.charAt(3);
+  }
+  return v;
+}
+function csIs(e, prop, want) {
+  var v = cs(e, prop);
+  if (v == null) return 'currentStyle.' + prop + ' unavailable';
+  if (prop.toLowerCase().indexOf('color') >= 0) {
+    var a = normCol(v), b = normCol(want);
+    if (a == b) return true;
+    return 'currentStyle.' + prop + '="' + v + '" (normalized ' + a + '), want "' + want + '"';
+  }
+  if (String(v).toLowerCase() == String(want).toLowerCase()) return true;
+  return 'currentStyle.' + prop + '="' + v + '", want "' + want + '"';
+}
+
+// text helper: innerText contains a substring
+function textHas(e, s) {
+  if (!e) return 'missing element';
+  var t = e.innerText;
+  if (t == null) return 'innerText unavailable';
+  return t.indexOf(s) >= 0 ? true : 'innerText "' + t + '" lacks "' + s + '"';
+}
+
+function report() {
+  var c = RETRO_T.counts;
+  var total = c.PASS + c.FAIL + c.MANUAL + c.BLOCKED;
+  var host = gid('retro-summary');
+  if (host) {
+    host.innerHTML =
+      '<table border="1" cellpadding="4" cellspacing="0">' +
+      '<tr><th>status</th><th>count</th><th>IDs</th></tr>' +
+      '<tr><td>PASS</td><td>' + c.PASS + '</td><td></td></tr>' +
+      '<tr><td>FAIL</td><td>' + c.FAIL + '</td><td>' + (c.FAIL ? _esc(RETRO_T.fail.join(' ')) : '') + '</td></tr>' +
+      '<tr><td>MANUAL</td><td>' + c.MANUAL + '</td><td>' + (c.MANUAL ? _esc(RETRO_T.manual.join(' ')) : '') + '</td></tr>' +
+      '<tr><td>BLOCKED</td><td>' + c.BLOCKED + '</td><td>' + (c.BLOCKED ? _esc(RETRO_T.blocked.join(' ')) : '') + '</td></tr>' +
+      '<tr><td><b>total</b></td><td><b>' + total + '</b></td><td></td></tr>' +
+      '</table>';
+  }
+  var t = gid('retro-topline');
+  if (t) t.innerHTML = '<b>PASS ' + c.PASS + ' / FAIL ' + c.FAIL +
+    ' / MANUAL ' + c.MANUAL + ' / BLOCKED ' + c.BLOCKED + ' / total ' + total + '</b>';
+  try { window.status = 'retro96 suite: PASS ' + c.PASS + ' FAIL ' + c.FAIL; } catch (e) { }
+}
+
+function runAll() {
+  if (RETRO_T.ran) return;
+  RETRO_T.ran = true;
+  var nodes = document.getElementsByTagName('script');
+  for (var i = 0; nodes && i < nodes.length; i++) {
+    var s = nodes[i];
+    if (s && s.getAttribute && s.getAttribute('type') == 'retro/section' && !s._r) {
+      s._r = true;
+      try { (new Function(s.text))(); } catch (e) { }
+    }
+  }
+  report();
+}
+
+if (window.attachEvent) window.attachEvent('onload', runAll);
+else if (typeof window.onload == 'function') {
+  var _old = window.onload; window.onload = function () { _old(); runAll(); };
+} else window.onload = runAll;
+</script>
+
+<h1>What this suite cannot test (and how to test it separately)</h1>
+
+<p>This suite is a single screen-media harness loaded from file://. Three
+areas of HTML 4.01 / CSS 2.0 conformance are outside its reach. Each is
+listed with a concrete separate procedure. Nothing below is faked by a
+screen proxy.</p>
+
+<h2>1. Strict doctype behaviour</h2>
+<p>The whole suite uses HTML 4.01 Transitional (plus one Frameset page) as
+required. Whether Retro96 switches parsing/layout modes on the Strict DTD
+(public identifier "-//W3C//DTD HTML 4.01//EN" with the strict.dtd system
+ID) cannot be measured from these pages.</p>
+<p><b>How to test separately:</b> create twin pages differing only in
+doctype — one Transitional, one Strict, both using deprecated markup
+(&lt;center&gt;, &lt;font&gt;, target= on links, body bgcolor, a table
+without summary). Compare DOM parse results, rendering and the doctype
+exposure (document.doctype if available). A Retro96 persona using the IE5
+box model should switch to content-box sizing under Strict; check
+offsetWidth of a width+padding+border box on both pages (202px vs 244px
+for width:200px padding:20 border:2).</p>
+
+<h2>2. Aural properties (CSS2 section 19)</h2>
+<p>volume, speak, pause-*, cue-*, play-during, azimuth, elevation,
+speech-rate, voice-family, pitch, pitch-range, stress, richness,
+speak-punctuation, speak-numeral have no screen manifestation. The suite
+only asserts they parse without poisoning the rest of the declaration
+list (see C-VOLUME..C-SPEAKNUM probes).</p>
+<p><b>How to test separately:</b> Retro96 has no speech synthesis
+pipeline; conformance can only be verified at the CssParser level —
+write a C# unit test that feeds each aural declaration through
+CssParser.ParseInlineStyle / ComputedStyle and asserts the declaration is
+accepted (not dropped) and its value text is retrievable, exactly as
+tests/RetroTests/CssParserTests.cs does for visual properties. Rendering
+conformance is undefined until a speech backend exists.</p>
+
+<h2>3. Paged media (CSS2 section 13)</h2>
+<p>size, marks, page, page-break-before/after/inside, orphans, widows
+only have meaning in a paginated medium. currentStyle exposes the stored
+page-break values (the suite checks them), but page geometry cannot be
+verified on screen. @page rules must parse safely (checked via
+AT-PAGE*).</p>
+<p><b>How to test separately:</b> add a print-preview / PDF export path
+(or a headless paginator over the engine's layout) that splits the box
+tree at forced breaks; assert page count, break placement at
+page-break-before:always elements, orphans/widows line counts on
+paragraphs split across pages, and @page margins on the generated pages.
+Until such a paginator exists, only parser-level checks are honest.</p>
+
+<h2>4. Frames — partially manual</h2>
+<p>Frame layout (frameset rows/cols with %, px and *), NOFRAMES
+suppression, nested framesets and target= routing are exercised by
+frames/frameset.html and its children, but verification requires seeing
+the frames painted side by side — open the frameset page and follow the
+checklist in frames/frames-nav.html. The suite links it from the main
+page (FRAMES section).</p>
+
+<h2>5. Interactivity (hover/active/focus, forms submission)</h2>
+<p>:hover/:active/:focus styling, cursor shapes, label focus forwarding
+and actual form submission to a CGI endpoint need human interaction or
+a loopback server; the suite marks these MANUAL with on-page reference
+markers. For automation, drive the engine's input queue
+(EngineInputQueue) in a C# harness and assert computed-style changes.</p>
+
+<script type="text/javascript">runAll();</script>
+</body>
+</html>

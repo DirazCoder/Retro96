@@ -1,0 +1,196 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">
+<title>BASE battery</title>
+<style type="text/css">
+/* Harness styles are intentionally plain CSS1-level properties only. */
+body { font-family: sans-serif; font-size: 13px; }
+h1 { font-size: 20px; }
+h2 { font-size: 16px; margin-top: 18px; }
+h3 { font-size: 14px; }
+table.tests { border-collapse: separate; border-spacing: 1px; }
+table.tests td, table.tests th { border: 1px solid #808080; padding: 3px 6px; }
+td.expect { font-family: monospace; }
+a { color: #0000cc; }
+.small { font-size: 11px; }
+</style>
+
+</head>
+<body >
+<!-- harness core: keep ES3-safe, plain tables -->
+<script type="text/javascript">
+
+var RETRO_T = { tests: [], counts: { PASS: 0, FAIL: 0, MANUAL: 0, BLOCKED: 0 },
+                fail: [], manual: [], blocked: [], ran: false,
+                g: { DATA_IMG_OK: null, DATA_CSS_OK: null } };
+
+function _esc(s) { s = String(s); return s.replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+function record(id, status, detail) {
+  RETRO_T.tests.push({ id: id, status: status, detail: String(detail == null ? '' : detail) });
+  if (RETRO_T.counts[status] != null) RETRO_T.counts[status]++;
+  if (status == 'FAIL') RETRO_T.fail.push(id);
+  if (status == 'MANUAL') RETRO_T.manual.push(id);
+  if (status == 'BLOCKED') RETRO_T.blocked.push(id);
+  var row = document.getElementById ? document.getElementById(id) : null;
+  if (row) {
+    var cells = row.cells;
+    if (cells && cells.length >= 5) {
+      var c = cells[4];
+      c.innerHTML = status == 'PASS' ? 'PASS'
+        : '<b>' + status + '</b>' + (detail ? ' ' + _esc(detail) : '');
+    }
+  }
+}
+
+function gid(i) { return document.getElementById ? document.getElementById(i) : null; }
+
+function setCell(id, html) {
+  var e = gid(id);
+  if (e) e.innerHTML = html;
+}
+
+// register(id, fn, opts) — fn returns true / string-reason / {ok, note}.
+// opts.blocked: 'reason' -> BLOCKED.  opts.visual: draw + MANUAL.
+function register(id, fn, opts) {
+  if (opts && opts.blocked) { record(id, 'BLOCKED', opts.blocked); return; }
+  if (opts && opts.visual) {
+    record(id, 'MANUAL', 'visual');
+    try { fn(gid(id)); } catch (e) { }
+    return;
+  }
+  var res;
+  try { res = fn(); }
+  catch (e) {
+    record(id, 'FAIL', 'threw: ' + (e && e.message ? e.message : e));
+    return;
+  }
+  if (res === true) { record(id, 'PASS', ''); }
+  else if (res && res.ok) { record(id, 'PASS', ''); }
+  else { record(id, 'FAIL', res && res.note ? res.note : String(res)); }
+}
+
+// px tolerance measurement: e.offsetWidth/Height must equal w/h (+-tol)
+function measures(e, w, h, tol) {
+  if (!e) return 'missing element';
+  tol = (tol == null) ? 1 : tol;
+  var ow = e.offsetWidth, oh = e.offsetHeight;
+  if (Math.abs(ow - w) <= tol && Math.abs(oh - h) <= tol) return true;
+  return 'want ' + w + 'x' + h + 'px, got ' + ow + 'x' + oh + 'px';
+}
+
+// currentStyle read helper — returns null when unsupported/absent
+function cs(e, prop) {
+  try {
+    if (!e) return null;
+    if (e.currentStyle) {
+      var v = e.currentStyle[prop];
+      if (v == null) v = e.currentStyle[prop.toLowerCase()];
+      if (v != null) return String(v);
+    }
+    if (typeof getComputedStyle == 'function') {
+      var g = getComputedStyle(e, null);
+      if (g) {
+        var kebab = prop.replace(/([A-Z])/g, function (c) { return '-' + c.toLowerCase(); });
+        var v2 = g.getPropertyValue(kebab);
+        if (v2 != null && v2 !== '') {
+          if (kebab.indexOf('color') >= 0 && String(v2).charAt(0) == 'r') return v2;
+          return String(v2);
+        }
+      }
+    }
+    return null;
+  } catch (e2) { return null; }
+}
+
+function normCol(v) {
+  if (v == null) return null;
+  v = String(v).toLowerCase();
+  if (v.indexOf('rgb') == 0) {
+    var m = v.match(/(\d+)[, ]+(\d+)[, ]+(\d+)/);
+    if (m) {
+      function h2(x) { x = (parseInt(x, 10) % 256).toString(16); return x.length < 2 ? '0' + x : x; }
+      return '#' + h2(m[1]) + h2(m[2]) + h2(m[3]);
+    }
+  }
+  var named = { red: '#ff0000', green: '#008000', blue: '#0000ff', transparent: 'transparent' };
+  if (named[v] != null) return named[v];
+  if (v.charAt(0) == '#' && v.length == 4) {
+    return '#' + v.charAt(1) + v.charAt(1) + v.charAt(2) + v.charAt(2) + v.charAt(3) + v.charAt(3);
+  }
+  return v;
+}
+function csIs(e, prop, want) {
+  var v = cs(e, prop);
+  if (v == null) return 'currentStyle.' + prop + ' unavailable';
+  if (prop.toLowerCase().indexOf('color') >= 0) {
+    var a = normCol(v), b = normCol(want);
+    if (a == b) return true;
+    return 'currentStyle.' + prop + '="' + v + '" (normalized ' + a + '), want "' + want + '"';
+  }
+  if (String(v).toLowerCase() == String(want).toLowerCase()) return true;
+  return 'currentStyle.' + prop + '="' + v + '", want "' + want + '"';
+}
+
+// text helper: innerText contains a substring
+function textHas(e, s) {
+  if (!e) return 'missing element';
+  var t = e.innerText;
+  if (t == null) return 'innerText unavailable';
+  return t.indexOf(s) >= 0 ? true : 'innerText "' + t + '" lacks "' + s + '"';
+}
+
+function report() {
+  var c = RETRO_T.counts;
+  var total = c.PASS + c.FAIL + c.MANUAL + c.BLOCKED;
+  var host = gid('retro-summary');
+  if (host) {
+    host.innerHTML =
+      '<table border="1" cellpadding="4" cellspacing="0">' +
+      '<tr><th>status</th><th>count</th><th>IDs</th></tr>' +
+      '<tr><td>PASS</td><td>' + c.PASS + '</td><td></td></tr>' +
+      '<tr><td>FAIL</td><td>' + c.FAIL + '</td><td>' + (c.FAIL ? _esc(RETRO_T.fail.join(' ')) : '') + '</td></tr>' +
+      '<tr><td>MANUAL</td><td>' + c.MANUAL + '</td><td>' + (c.MANUAL ? _esc(RETRO_T.manual.join(' ')) : '') + '</td></tr>' +
+      '<tr><td>BLOCKED</td><td>' + c.BLOCKED + '</td><td>' + (c.BLOCKED ? _esc(RETRO_T.blocked.join(' ')) : '') + '</td></tr>' +
+      '<tr><td><b>total</b></td><td><b>' + total + '</b></td><td></td></tr>' +
+      '</table>';
+  }
+  var t = gid('retro-topline');
+  if (t) t.innerHTML = '<b>PASS ' + c.PASS + ' / FAIL ' + c.FAIL +
+    ' / MANUAL ' + c.MANUAL + ' / BLOCKED ' + c.BLOCKED + ' / total ' + total + '</b>';
+  try { window.status = 'retro96 suite: PASS ' + c.PASS + ' FAIL ' + c.FAIL; } catch (e) { }
+}
+
+function runAll() {
+  if (RETRO_T.ran) return;
+  RETRO_T.ran = true;
+  var nodes = document.getElementsByTagName('script');
+  for (var i = 0; nodes && i < nodes.length; i++) {
+    var s = nodes[i];
+    if (s && s.getAttribute && s.getAttribute('type') == 'retro/section' && !s._r) {
+      s._r = true;
+      try { (new Function(s.text))(); } catch (e) { }
+    }
+  }
+  report();
+}
+
+if (window.attachEvent) window.attachEvent('onload', runAll);
+else if (typeof window.onload == 'function') {
+  var _old = window.onload; window.onload = function () { _old(); runAll(); };
+} else window.onload = runAll;
+</script>
+
+<h2>FR-BASE battery: BASE href changes relative resolution</h2>
+<p>This page declares &lt;base href="leaf.html"&gt; in its head. The link
+below has href="leaf2.html" and must resolve against the BASE document
+(as leaf2.html beside leaf.html), not against this page's own URL.</p>
+<p><a href="leaf2.html" id="baseprobe-frame-link">relative-to-base link</a></p>
+<p class="small">On this page, document.URL stays this file; the engine's
+link resolution relative to BASE is what the check asserts.</p>
+
+<script type="text/javascript">runAll();</script>
+</body>
+</html>

@@ -1,0 +1,476 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">
+<html>
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=iso-8859-1">
+<title>Retro96 suite coverage matrix</title>
+<style type="text/css">
+/* Harness styles are intentionally plain CSS1-level properties only. */
+body { font-family: sans-serif; font-size: 13px; }
+h1 { font-size: 20px; }
+h2 { font-size: 16px; margin-top: 18px; }
+h3 { font-size: 14px; }
+table.tests { border-collapse: separate; border-spacing: 1px; }
+table.tests td, table.tests th { border: 1px solid #808080; padding: 3px 6px; }
+td.expect { font-family: monospace; }
+a { color: #0000cc; }
+.small { font-size: 11px; }
+</style>
+
+</head>
+<body >
+<!-- harness core: keep ES3-safe, plain tables -->
+<script type="text/javascript">
+
+var RETRO_T = { tests: [], counts: { PASS: 0, FAIL: 0, MANUAL: 0, BLOCKED: 0 },
+                fail: [], manual: [], blocked: [], ran: false,
+                g: { DATA_IMG_OK: null, DATA_CSS_OK: null } };
+
+function _esc(s) { s = String(s); return s.replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+function record(id, status, detail) {
+  RETRO_T.tests.push({ id: id, status: status, detail: String(detail == null ? '' : detail) });
+  if (RETRO_T.counts[status] != null) RETRO_T.counts[status]++;
+  if (status == 'FAIL') RETRO_T.fail.push(id);
+  if (status == 'MANUAL') RETRO_T.manual.push(id);
+  if (status == 'BLOCKED') RETRO_T.blocked.push(id);
+  var row = document.getElementById ? document.getElementById(id) : null;
+  if (row) {
+    var cells = row.cells;
+    if (cells && cells.length >= 5) {
+      var c = cells[4];
+      c.innerHTML = status == 'PASS' ? 'PASS'
+        : '<b>' + status + '</b>' + (detail ? ' ' + _esc(detail) : '');
+    }
+  }
+}
+
+function gid(i) { return document.getElementById ? document.getElementById(i) : null; }
+
+function setCell(id, html) {
+  var e = gid(id);
+  if (e) e.innerHTML = html;
+}
+
+// register(id, fn, opts) — fn returns true / string-reason / {ok, note}.
+// opts.blocked: 'reason' -> BLOCKED.  opts.visual: draw + MANUAL.
+function register(id, fn, opts) {
+  if (opts && opts.blocked) { record(id, 'BLOCKED', opts.blocked); return; }
+  if (opts && opts.visual) {
+    record(id, 'MANUAL', 'visual');
+    try { fn(gid(id)); } catch (e) { }
+    return;
+  }
+  var res;
+  try { res = fn(); }
+  catch (e) {
+    record(id, 'FAIL', 'threw: ' + (e && e.message ? e.message : e));
+    return;
+  }
+  if (res === true) { record(id, 'PASS', ''); }
+  else if (res && res.ok) { record(id, 'PASS', ''); }
+  else { record(id, 'FAIL', res && res.note ? res.note : String(res)); }
+}
+
+// px tolerance measurement: e.offsetWidth/Height must equal w/h (+-tol)
+function measures(e, w, h, tol) {
+  if (!e) return 'missing element';
+  tol = (tol == null) ? 1 : tol;
+  var ow = e.offsetWidth, oh = e.offsetHeight;
+  if (Math.abs(ow - w) <= tol && Math.abs(oh - h) <= tol) return true;
+  return 'want ' + w + 'x' + h + 'px, got ' + ow + 'x' + oh + 'px';
+}
+
+// currentStyle read helper — returns null when unsupported/absent
+function cs(e, prop) {
+  try {
+    if (!e) return null;
+    if (e.currentStyle) {
+      var v = e.currentStyle[prop];
+      if (v == null) v = e.currentStyle[prop.toLowerCase()];
+      if (v != null) return String(v);
+    }
+    if (typeof getComputedStyle == 'function') {
+      var g = getComputedStyle(e, null);
+      if (g) {
+        var kebab = prop.replace(/([A-Z])/g, function (c) { return '-' + c.toLowerCase(); });
+        var v2 = g.getPropertyValue(kebab);
+        if (v2 != null && v2 !== '') {
+          if (kebab.indexOf('color') >= 0 && String(v2).charAt(0) == 'r') return v2;
+          return String(v2);
+        }
+      }
+    }
+    return null;
+  } catch (e2) { return null; }
+}
+
+function normCol(v) {
+  if (v == null) return null;
+  v = String(v).toLowerCase();
+  if (v.indexOf('rgb') == 0) {
+    var m = v.match(/(\d+)[, ]+(\d+)[, ]+(\d+)/);
+    if (m) {
+      function h2(x) { x = (parseInt(x, 10) % 256).toString(16); return x.length < 2 ? '0' + x : x; }
+      return '#' + h2(m[1]) + h2(m[2]) + h2(m[3]);
+    }
+  }
+  var named = { red: '#ff0000', green: '#008000', blue: '#0000ff', transparent: 'transparent' };
+  if (named[v] != null) return named[v];
+  if (v.charAt(0) == '#' && v.length == 4) {
+    return '#' + v.charAt(1) + v.charAt(1) + v.charAt(2) + v.charAt(2) + v.charAt(3) + v.charAt(3);
+  }
+  return v;
+}
+function csIs(e, prop, want) {
+  var v = cs(e, prop);
+  if (v == null) return 'currentStyle.' + prop + ' unavailable';
+  if (prop.toLowerCase().indexOf('color') >= 0) {
+    var a = normCol(v), b = normCol(want);
+    if (a == b) return true;
+    return 'currentStyle.' + prop + '="' + v + '" (normalized ' + a + '), want "' + want + '"';
+  }
+  if (String(v).toLowerCase() == String(want).toLowerCase()) return true;
+  return 'currentStyle.' + prop + '="' + v + '", want "' + want + '"';
+}
+
+// text helper: innerText contains a substring
+function textHas(e, s) {
+  if (!e) return 'missing element';
+  var t = e.innerText;
+  if (t == null) return 'innerText unavailable';
+  return t.indexOf(s) >= 0 ? true : 'innerText "' + t + '" lacks "' + s + '"';
+}
+
+function report() {
+  var c = RETRO_T.counts;
+  var total = c.PASS + c.FAIL + c.MANUAL + c.BLOCKED;
+  var host = gid('retro-summary');
+  if (host) {
+    host.innerHTML =
+      '<table border="1" cellpadding="4" cellspacing="0">' +
+      '<tr><th>status</th><th>count</th><th>IDs</th></tr>' +
+      '<tr><td>PASS</td><td>' + c.PASS + '</td><td></td></tr>' +
+      '<tr><td>FAIL</td><td>' + c.FAIL + '</td><td>' + (c.FAIL ? _esc(RETRO_T.fail.join(' ')) : '') + '</td></tr>' +
+      '<tr><td>MANUAL</td><td>' + c.MANUAL + '</td><td>' + (c.MANUAL ? _esc(RETRO_T.manual.join(' ')) : '') + '</td></tr>' +
+      '<tr><td>BLOCKED</td><td>' + c.BLOCKED + '</td><td>' + (c.BLOCKED ? _esc(RETRO_T.blocked.join(' ')) : '') + '</td></tr>' +
+      '<tr><td><b>total</b></td><td><b>' + total + '</b></td><td></td></tr>' +
+      '</table>';
+  }
+  var t = gid('retro-topline');
+  if (t) t.innerHTML = '<b>PASS ' + c.PASS + ' / FAIL ' + c.FAIL +
+    ' / MANUAL ' + c.MANUAL + ' / BLOCKED ' + c.BLOCKED + ' / total ' + total + '</b>';
+  try { window.status = 'retro96 suite: PASS ' + c.PASS + ' FAIL ' + c.FAIL; } catch (e) { }
+}
+
+function runAll() {
+  if (RETRO_T.ran) return;
+  RETRO_T.ran = true;
+  var nodes = document.getElementsByTagName('script');
+  for (var i = 0; nodes && i < nodes.length; i++) {
+    var s = nodes[i];
+    if (s && s.getAttribute && s.getAttribute('type') == 'retro/section' && !s._r) {
+      s._r = true;
+      try { (new Function(s.text))(); } catch (e) { }
+    }
+  }
+  report();
+}
+
+if (window.attachEvent) window.attachEvent('onload', runAll);
+else if (typeof window.onload == 'function') {
+  var _old = window.onload; window.onload = function () { _old(); runAll(); };
+} else window.onload = runAll;
+</script>
+
+<h1>Coverage matrix</h1>
+<p class="small">Every HTML 4.01 element and CSS 2.0 property from the
+suite checklists mapped to the test IDs that exercise it. Generated from
+the same source as the tests, so it cannot drift.</p>
+<p class="small">Legend: elements marked (D) are deprecated but still tested;
+INPUT types listed separately. Aural/paged properties map to
+parse-acceptance probes — see untestable.html.</p>
+
+<h2>HTML 4.01 elements (101)</h2>
+<table class="tests" width="100%">
+<tr><th>element</th><th>test IDs</th></tr>
+<tr><td><b>A</b></td><td class='expect'>H-E-A</td></tr>
+<tr><td><b>ABBR</b></td><td class='expect'>H-E-ABBR</td></tr>
+<tr><td><b>ACRONYM</b></td><td class='expect'>H-E-ACRONYM</td></tr>
+<tr><td><b>ADDRESS</b></td><td class='expect'>H-E-ADDRESS</td></tr>
+<tr><td><b>APPLET</b></td><td class='expect'>H-E-APPLET</td></tr>
+<tr><td><b>AREA</b></td><td class='expect'>H-E-AREA</td></tr>
+<tr><td><b>B</b></td><td class='expect'>H-E-B</td></tr>
+<tr><td><b>BASE</b></td><td class='expect'>H-E-BASE H-E-BASE</td></tr>
+<tr><td><b>BASEFONT</b></td><td class='expect'>H-E-BASEFONT</td></tr>
+<tr><td><b>BDO</b></td><td class='expect'>H-E-BDO</td></tr>
+<tr><td><b>BIG</b></td><td class='expect'>H-E-BIG</td></tr>
+<tr><td><b>BLOCKQUOTE</b></td><td class='expect'>H-E-BLOCKQUOTE</td></tr>
+<tr><td><b>BODY</b></td><td class='expect'>H-E-BODY H-E-BODY</td></tr>
+<tr><td><b>BR</b></td><td class='expect'>H-E-BR</td></tr>
+<tr><td><b>BUTTON</b></td><td class='expect'>H-E-BUTTON</td></tr>
+<tr><td><b>CAPTION</b></td><td class='expect'>H-E-CAPTION</td></tr>
+<tr><td><b>CENTER</b></td><td class='expect'>H-E-CENTER</td></tr>
+<tr><td><b>CITE</b></td><td class='expect'>H-E-CITE</td></tr>
+<tr><td><b>CODE</b></td><td class='expect'>H-E-CODE</td></tr>
+<tr><td><b>COL</b></td><td class='expect'>H-E-COL</td></tr>
+<tr><td><b>COLGROUP</b></td><td class='expect'>H-E-COLGROUP</td></tr>
+<tr><td><b>DD</b></td><td class='expect'>H-E-DD</td></tr>
+<tr><td><b>DEL</b></td><td class='expect'>H-E-DEL</td></tr>
+<tr><td><b>DFN</b></td><td class='expect'>H-E-DFN</td></tr>
+<tr><td><b>DIR</b></td><td class='expect'>H-E-DIR</td></tr>
+<tr><td><b>DIV</b></td><td class='expect'>H-E-DIV</td></tr>
+<tr><td><b>DL</b></td><td class='expect'>H-E-DL</td></tr>
+<tr><td><b>DT</b></td><td class='expect'>H-E-DT</td></tr>
+<tr><td><b>EM</b></td><td class='expect'>H-E-EM</td></tr>
+<tr><td><b>FIELDSET</b></td><td class='expect'>H-E-FIELDSET</td></tr>
+<tr><td><b>FONT</b></td><td class='expect'>H-E-FONT</td></tr>
+<tr><td><b>FORM</b></td><td class='expect'>H-E-FORM</td></tr>
+<tr><td><b>FRAME</b></td><td class='expect'>FR-RESIZE</td></tr>
+<tr><td><b>FRAMESET</b></td><td class='expect'>FR-SET</td></tr>
+<tr><td><b>H1</b></td><td class='expect'>H-E-H1</td></tr>
+<tr><td><b>H2</b></td><td class='expect'>H-E-H2</td></tr>
+<tr><td><b>H3</b></td><td class='expect'>H-E-H3</td></tr>
+<tr><td><b>H4</b></td><td class='expect'>H-E-H4</td></tr>
+<tr><td><b>H5</b></td><td class='expect'>H-E-H5</td></tr>
+<tr><td><b>H6</b></td><td class='expect'>H-E-H6</td></tr>
+<tr><td><b>HEAD</b></td><td class='expect'>H-E-HEAD H-E-HEAD</td></tr>
+<tr><td><b>HR</b></td><td class='expect'>H-E-HR</td></tr>
+<tr><td><b>HTML</b></td><td class='expect'>H-E-HTML H-E-HTML</td></tr>
+<tr><td><b>I</b></td><td class='expect'>H-E-I</td></tr>
+<tr><td><b>IFRAME</b></td><td class='expect'>H-E-IFRAME FR-IFRAME</td></tr>
+<tr><td><b>IMG</b></td><td class='expect'>H-E-IMG</td></tr>
+<tr><td><b>INPUT</b></td><td class='expect'>H-E-INPUT</td></tr>
+<tr><td><b>INPUT type=button</b></td><td class='expect'>H-INPUT-button</td></tr>
+<tr><td><b>INPUT type=checkbox</b></td><td class='expect'>H-INPUT-checkbox</td></tr>
+<tr><td><b>INPUT type=file</b></td><td class='expect'>H-INPUT-file</td></tr>
+<tr><td><b>INPUT type=hidden</b></td><td class='expect'>H-INPUT-hidden</td></tr>
+<tr><td><b>INPUT type=image</b></td><td class='expect'>H-INPUT-image</td></tr>
+<tr><td><b>INPUT type=password</b></td><td class='expect'>H-INPUT-password</td></tr>
+<tr><td><b>INPUT type=radio</b></td><td class='expect'>H-INPUT-radio</td></tr>
+<tr><td><b>INPUT type=reset</b></td><td class='expect'>H-INPUT-reset</td></tr>
+<tr><td><b>INPUT type=submit</b></td><td class='expect'>H-INPUT-submit</td></tr>
+<tr><td><b>INPUT type=text</b></td><td class='expect'>H-INPUT-text</td></tr>
+<tr><td><b>INS</b></td><td class='expect'>H-E-INS</td></tr>
+<tr><td><b>ISINDEX</b></td><td class='expect'>H-E-ISINDEX</td></tr>
+<tr><td><b>KBD</b></td><td class='expect'>H-E-KBD</td></tr>
+<tr><td><b>LABEL</b></td><td class='expect'>H-E-LABEL</td></tr>
+<tr><td><b>LEGEND</b></td><td class='expect'>H-E-LEGEND</td></tr>
+<tr><td><b>LI</b></td><td class='expect'>H-E-LI</td></tr>
+<tr><td><b>LINK</b></td><td class='expect'>H-E-LINK H-E-LINK</td></tr>
+<tr><td><b>MAP</b></td><td class='expect'>H-E-MAP</td></tr>
+<tr><td><b>MENU</b></td><td class='expect'>H-E-MENU</td></tr>
+<tr><td><b>META</b></td><td class='expect'>H-E-META H-E-META</td></tr>
+<tr><td><b>NOFRAMES</b></td><td class='expect'>FR-NOFRAMES</td></tr>
+<tr><td><b>NOSCRIPT</b></td><td class='expect'>H-E-NOSCRIPT H-E-NOSCRIPT</td></tr>
+<tr><td><b>OBJECT</b></td><td class='expect'>H-E-OBJECT</td></tr>
+<tr><td><b>OL</b></td><td class='expect'>H-E-OL</td></tr>
+<tr><td><b>OPTGROUP</b></td><td class='expect'>H-E-OPTGROUP</td></tr>
+<tr><td><b>OPTION</b></td><td class='expect'>H-E-OPTION</td></tr>
+<tr><td><b>P</b></td><td class='expect'>H-E-P</td></tr>
+<tr><td><b>PARAM</b></td><td class='expect'>H-E-PARAM</td></tr>
+<tr><td><b>PRE</b></td><td class='expect'>H-E-PRE</td></tr>
+<tr><td><b>Q</b></td><td class='expect'>H-E-Q</td></tr>
+<tr><td><b>S</b></td><td class='expect'>H-E-S</td></tr>
+<tr><td><b>SAMP</b></td><td class='expect'>H-E-SAMP</td></tr>
+<tr><td><b>SCRIPT</b></td><td class='expect'>H-E-SCRIPT H-E-SCRIPT</td></tr>
+<tr><td><b>SELECT</b></td><td class='expect'>H-E-SELECT</td></tr>
+<tr><td><b>SMALL</b></td><td class='expect'>H-E-SMALL</td></tr>
+<tr><td><b>SPAN</b></td><td class='expect'>H-E-SPAN</td></tr>
+<tr><td><b>STRIKE</b></td><td class='expect'>H-E-STRIKE</td></tr>
+<tr><td><b>STRONG</b></td><td class='expect'>H-E-STRONG</td></tr>
+<tr><td><b>STYLE</b></td><td class='expect'>H-E-STYLE H-E-STYLE</td></tr>
+<tr><td><b>SUB</b></td><td class='expect'>H-E-SUB</td></tr>
+<tr><td><b>SUP</b></td><td class='expect'>H-E-SUP</td></tr>
+<tr><td><b>TABLE</b></td><td class='expect'>H-E-TABLE</td></tr>
+<tr><td><b>TBODY</b></td><td class='expect'>H-E-TBODY</td></tr>
+<tr><td><b>TD</b></td><td class='expect'>H-E-TD</td></tr>
+<tr><td><b>TEXTAREA</b></td><td class='expect'>H-E-TEXTAREA</td></tr>
+<tr><td><b>TFOOT</b></td><td class='expect'>H-E-TFOOT</td></tr>
+<tr><td><b>TH</b></td><td class='expect'>H-E-TH</td></tr>
+<tr><td><b>THEAD</b></td><td class='expect'>H-E-THEAD</td></tr>
+<tr><td><b>TITLE</b></td><td class='expect'>H-E-TITLE H-E-TITLE</td></tr>
+<tr><td><b>TR</b></td><td class='expect'>H-E-TR</td></tr>
+<tr><td><b>TT</b></td><td class='expect'>H-E-TT</td></tr>
+<tr><td><b>U</b></td><td class='expect'>H-E-U</td></tr>
+<tr><td><b>UL</b></td><td class='expect'>H-E-UL</td></tr>
+<tr><td><b>VAR</b></td><td class='expect'>H-E-VAR</td></tr>
+</table>
+
+<h2>CSS 2.0 properties (122)</h2>
+<table class="tests" width="100%">
+<tr><th>property</th><th>test IDs</th></tr>
+<tr><td><b>azimuth</b></td><td class='expect'>C-AZIMUTH</td></tr>
+<tr><td><b>background</b></td><td class='expect'>C-BGSH C-BGSH</td></tr>
+<tr><td><b>background-attachment</b></td><td class='expect'>C-BGATT C-BGATT</td></tr>
+<tr><td><b>background-color</b></td><td class='expect'>C-BGCOLOR C-BGCOLOR</td></tr>
+<tr><td><b>background-image</b></td><td class='expect'>C-BGIMG C-BGIMG</td></tr>
+<tr><td><b>background-position</b></td><td class='expect'>C-BGPOS C-BGPOS</td></tr>
+<tr><td><b>background-repeat</b></td><td class='expect'>C-BGREP C-BGREP</td></tr>
+<tr><td><b>border</b></td><td class='expect'>C-BORDER</td></tr>
+<tr><td><b>border-bottom</b></td><td class='expect'>C-BORDER-BOTTOM</td></tr>
+<tr><td><b>border-bottom-color</b></td><td class='expect'>C-BORDER-BOTTOM-C</td></tr>
+<tr><td><b>border-bottom-style</b></td><td class='expect'>C-BORDER-BOTTOM-S</td></tr>
+<tr><td><b>border-bottom-width</b></td><td class='expect'>C-BORDER-BOTTOM-W</td></tr>
+<tr><td><b>border-collapse</b></td><td class='expect'>C-BORDER-COLLAPSE-INIT C-BORDERCOL C-BORDERCOL</td></tr>
+<tr><td><b>border-color</b></td><td class='expect'>C-BORDER-COLOR</td></tr>
+<tr><td><b>border-left</b></td><td class='expect'>C-BORDER-LEFT</td></tr>
+<tr><td><b>border-left-color</b></td><td class='expect'>C-BORDER-LEFT-C</td></tr>
+<tr><td><b>border-left-style</b></td><td class='expect'>C-BORDER-LEFT-S</td></tr>
+<tr><td><b>border-left-width</b></td><td class='expect'>C-BORDER-LEFT-W</td></tr>
+<tr><td><b>border-right</b></td><td class='expect'>C-BORDER-RIGHT</td></tr>
+<tr><td><b>border-right-color</b></td><td class='expect'>C-BORDER-RIGHT-C</td></tr>
+<tr><td><b>border-right-style</b></td><td class='expect'>C-BORDER-RIGHT-S</td></tr>
+<tr><td><b>border-right-width</b></td><td class='expect'>C-BORDER-RIGHT-W</td></tr>
+<tr><td><b>border-spacing</b></td><td class='expect'>C-BORDSPACE C-BORDSPACE</td></tr>
+<tr><td><b>border-style</b></td><td class='expect'>C-BORDER-STYLE</td></tr>
+<tr><td><b>border-top</b></td><td class='expect'>C-BORDER-TOP</td></tr>
+<tr><td><b>border-top-color</b></td><td class='expect'>C-BORDER-TOP-C</td></tr>
+<tr><td><b>border-top-style</b></td><td class='expect'>C-BORDER-TOP-S</td></tr>
+<tr><td><b>border-top-width</b></td><td class='expect'>C-BORDER-TOP-W</td></tr>
+<tr><td><b>border-width</b></td><td class='expect'>C-BORDER-WIDTH</td></tr>
+<tr><td><b>bottom</b></td><td class='expect'>C-TOP C-TOP</td></tr>
+<tr><td><b>caption-side</b></td><td class='expect'>C-CAPSIDE C-CAPSIDE</td></tr>
+<tr><td><b>clear</b></td><td class='expect'>C-CLEAR C-CLEAR</td></tr>
+<tr><td><b>clip</b></td><td class='expect'>C-CLIP C-CLIP</td></tr>
+<tr><td><b>color</b></td><td class='expect'>C-COLOR C-COLOR</td></tr>
+<tr><td><b>content</b></td><td class='expect'>C-CONTENT C-CONTENT</td></tr>
+<tr><td><b>counter-increment</b></td><td class='expect'>C-COUNTER-INC C-COUNTER-INC</td></tr>
+<tr><td><b>counter-reset</b></td><td class='expect'>C-COUNTER-RESET C-COUNTER-RESET</td></tr>
+<tr><td><b>cue</b></td><td class='expect'>C-CUE</td></tr>
+<tr><td><b>cue-after</b></td><td class='expect'>C-CUEA</td></tr>
+<tr><td><b>cue-before</b></td><td class='expect'>C-CUEB</td></tr>
+<tr><td><b>cursor</b></td><td class='expect'>C-CURSOR C-CURSOR</td></tr>
+<tr><td><b>direction</b></td><td class='expect'>C-DIRECTION C-DIRECTION</td></tr>
+<tr><td><b>display</b></td><td class='expect'>C-DISP-BLOCK C-DISP-INLINE C-DISP-NONE C-DISP-RUNIN C-DISP-COMPACT C-DISP-MARKER C-DISP-LISTITEM C-DISP-TABLE C-POS-STATIC C-POS-REL C-POS-ABS C-POS-FIX C-DISP-BLOCK C-DISP-INLINE C-DISP-NONE C-DISP-RUNIN C-DISP-COMPACT C-DISP-MARKER C-DISP-LISTITEM C-DISP-TABLE</td></tr>
+<tr><td><b>elevation</b></td><td class='expect'>C-ELEV</td></tr>
+<tr><td><b>empty-cells</b></td><td class='expect'>C-EMPTYCELLS C-EMPTYCELLS</td></tr>
+<tr><td><b>float</b></td><td class='expect'>C-FLOAT C-FLOAT</td></tr>
+<tr><td><b>font</b></td><td class='expect'>C-FONT-SH C-FONT-SH</td></tr>
+<tr><td><b>font-family</b></td><td class='expect'>C-FFAM C-FFAM</td></tr>
+<tr><td><b>font-size</b></td><td class='expect'>C-FSIZE C-FSIZE</td></tr>
+<tr><td><b>font-size-adjust</b></td><td class='expect'>C-FSA C-FSA</td></tr>
+<tr><td><b>font-stretch</b></td><td class='expect'>C-FSTR C-FSTR</td></tr>
+<tr><td><b>font-style</b></td><td class='expect'>C-FSTY C-FSTY</td></tr>
+<tr><td><b>font-variant</b></td><td class='expect'>C-FVAR C-FVAR</td></tr>
+<tr><td><b>font-weight</b></td><td class='expect'>C-FWGT C-FWGT</td></tr>
+<tr><td><b>height</b></td><td class='expect'>C-HEIGHT C-HEIGHT</td></tr>
+<tr><td><b>left</b></td><td class='expect'>C-TOP C-TOP</td></tr>
+<tr><td><b>letter-spacing</b></td><td class='expect'>C-LSP2 C-LSP2</td></tr>
+<tr><td><b>line-height</b></td><td class='expect'>C-LINEHEIGHT C-LINEHEIGHT</td></tr>
+<tr><td><b>list-style</b></td><td class='expect'>C-LSSH C-LSSH</td></tr>
+<tr><td><b>list-style-image</b></td><td class='expect'>C-LSI C-LSI</td></tr>
+<tr><td><b>list-style-position</b></td><td class='expect'>C-LSP C-LSP</td></tr>
+<tr><td><b>list-style-type</b></td><td class='expect'>C-LST C-LST</td></tr>
+<tr><td><b>margin</b></td><td class='expect'>C-MARGIN C-MARGIN-UNITS C-MARGIN-INHERIT C-MARGIN-INHERIT C-MARGIN C-MARGIN-UNITS C-MARGIN-INHERIT</td></tr>
+<tr><td><b>margin-bottom</b></td><td class='expect'>C-MARGIN-BOTTOM C-MARGIN-BOTTOM</td></tr>
+<tr><td><b>margin-left</b></td><td class='expect'>C-MARGIN-LEFT C-MARGIN-LEFT</td></tr>
+<tr><td><b>margin-right</b></td><td class='expect'>C-MARGIN-RIGHT C-MARGIN-RIGHT</td></tr>
+<tr><td><b>margin-top</b></td><td class='expect'>C-MARGIN-TOP C-MARGIN-TOP</td></tr>
+<tr><td><b>marker-offset</b></td><td class='expect'>C-MARKER-OFFSET C-MARKER-OFFSET</td></tr>
+<tr><td><b>marks</b></td><td class='expect'>C-MARKS</td></tr>
+<tr><td><b>max-height</b></td><td class='expect'>C-MINMAX C-MINMAX</td></tr>
+<tr><td><b>max-width</b></td><td class='expect'>C-MINMAX C-MINMAX</td></tr>
+<tr><td><b>min-height</b></td><td class='expect'>C-MINMAX C-MINMAX</td></tr>
+<tr><td><b>min-width</b></td><td class='expect'>C-MINMAX C-MINMAX</td></tr>
+<tr><td><b>orphans</b></td><td class='expect'>C-ORPHANS</td></tr>
+<tr><td><b>outline</b></td><td class='expect'>C-OUTLINE C-OUTLINE</td></tr>
+<tr><td><b>outline-color</b></td><td class='expect'>C-OUTC C-OUTC</td></tr>
+<tr><td><b>outline-style</b></td><td class='expect'>C-OUTS C-OUTS</td></tr>
+<tr><td><b>outline-width</b></td><td class='expect'>C-OUTW C-OUTW</td></tr>
+<tr><td><b>overflow</b></td><td class='expect'>C-OVERFLOW C-OVERFLOW</td></tr>
+<tr><td><b>padding</b></td><td class='expect'>C-PADDING C-PADDING</td></tr>
+<tr><td><b>padding-bottom</b></td><td class='expect'>C-PADDING-BOTTOM C-PADDING-BOTTOM</td></tr>
+<tr><td><b>padding-left</b></td><td class='expect'>C-PADDING-LEFT C-PADDING-LEFT</td></tr>
+<tr><td><b>padding-right</b></td><td class='expect'>C-PADDING-RIGHT C-PADDING-RIGHT</td></tr>
+<tr><td><b>padding-top</b></td><td class='expect'>C-PADDING-TOP C-PADDING-TOP</td></tr>
+<tr><td><b>page</b></td><td class='expect'>C-PAGE</td></tr>
+<tr><td><b>page-break-after</b></td><td class='expect'>C-PBA</td></tr>
+<tr><td><b>page-break-before</b></td><td class='expect'>C-PBB</td></tr>
+<tr><td><b>page-break-inside</b></td><td class='expect'>C-PBI</td></tr>
+<tr><td><b>pause</b></td><td class='expect'>C-PAUSE</td></tr>
+<tr><td><b>pause-after</b></td><td class='expect'>C-PAUSEA</td></tr>
+<tr><td><b>pause-before</b></td><td class='expect'>C-PAUSEB</td></tr>
+<tr><td><b>pitch</b></td><td class='expect'>C-PITCH</td></tr>
+<tr><td><b>pitch-range</b></td><td class='expect'>C-PITCHR</td></tr>
+<tr><td><b>play-during</b></td><td class='expect'>C-PLAYDUR</td></tr>
+<tr><td><b>position</b></td><td class='expect'>C-POS-STATIC C-POS-REL C-POS-ABS C-POS-FIX</td></tr>
+<tr><td><b>quotes</b></td><td class='expect'>C-QUOTES C-QUOTES</td></tr>
+<tr><td><b>richness</b></td><td class='expect'>C-RICHNESS</td></tr>
+<tr><td><b>right</b></td><td class='expect'>C-TOP C-TOP</td></tr>
+<tr><td><b>size</b></td><td class='expect'>C-SIZE</td></tr>
+<tr><td><b>speak</b></td><td class='expect'>C-SPEAK</td></tr>
+<tr><td><b>speak-header</b></td><td class='expect'>C-SPEAKHDR C-SPEAKHDR</td></tr>
+<tr><td><b>speak-numeral</b></td><td class='expect'>C-SPEAKNUM</td></tr>
+<tr><td><b>speak-punctuation</b></td><td class='expect'>C-SPEAKPUNC</td></tr>
+<tr><td><b>speech-rate</b></td><td class='expect'>C-SPEECHRATE</td></tr>
+<tr><td><b>stress</b></td><td class='expect'>C-STRESS</td></tr>
+<tr><td><b>table-layout</b></td><td class='expect'>C-TBLAYOUT C-TBLAYOUT</td></tr>
+<tr><td><b>text-align</b></td><td class='expect'>C-TALIGN C-TALIGN</td></tr>
+<tr><td><b>text-decoration</b></td><td class='expect'>C-TDECO C-TDECO</td></tr>
+<tr><td><b>text-indent</b></td><td class='expect'>C-TIND C-TIND</td></tr>
+<tr><td><b>text-shadow</b></td><td class='expect'>C-TSHDW C-TSHDW</td></tr>
+<tr><td><b>text-transform</b></td><td class='expect'>C-TTRF C-TTRF</td></tr>
+<tr><td><b>top</b></td><td class='expect'>C-TOP C-TOP</td></tr>
+<tr><td><b>unicode-bidi</b></td><td class='expect'>C-UNIBIDI C-UNIBIDI</td></tr>
+<tr><td><b>vertical-align</b></td><td class='expect'>C-VALIGN C-VALIGN</td></tr>
+<tr><td><b>visibility</b></td><td class='expect'>C-VISIBILITY C-VISIBILITY</td></tr>
+<tr><td><b>voice-family</b></td><td class='expect'>C-VOICEFAM</td></tr>
+<tr><td><b>volume</b></td><td class='expect'>C-VOLUME</td></tr>
+<tr><td><b>white-space</b></td><td class='expect'>C-WSP3 C-WSP3</td></tr>
+<tr><td><b>widows</b></td><td class='expect'>C-WIDOWS</td></tr>
+<tr><td><b>width</b></td><td class='expect'>C-WIDTH C-WIDTH</td></tr>
+<tr><td><b>word-spacing</b></td><td class='expect'>C-WSP2 C-WSP2</td></tr>
+<tr><td><b>z-index</b></td><td class='expect'>C-ZINDEX C-ZINDEX</td></tr>
+</table>
+
+<h2>Other checklist items</h2>
+<table class="tests" width="100%">
+<tr><th>item</th><th>test IDs</th></tr>
+<tr><td><b>at-rules: @charset</b></td><td class='expect'>AT-CHARSET</td></tr>
+<tr><td><b>at-rules: @font-face</b></td><td class='expect'>AT-FONTFACE</td></tr>
+<tr><td><b>at-rules: @import</b></td><td class='expect'>AT-IMPORT</td></tr>
+<tr><td><b>at-rules: @import-media</b></td><td class='expect'>AT-IMPORT-MEDIA</td></tr>
+<tr><td><b>at-rules: @media</b></td><td class='expect'>AT-MEDIA</td></tr>
+<tr><td><b>at-rules: @media-multi</b></td><td class='expect'>AT-MEDIA-MULTI</td></tr>
+<tr><td><b>at-rules: @page</b></td><td class='expect'>AT-PAGE</td></tr>
+<tr><td><b>at-rules: @page-first</b></td><td class='expect'>AT-PAGE-FIRST</td></tr>
+<tr><td><b>at-rules: @page-left-right</b></td><td class='expect'>AT-PAGE-LR</td></tr>
+<tr><td><b>attributes</b></td><td class='expect'>H-A-GEN H-A-TABLE H-A-ALIGN H-A-EVENTS H-A-CORE H-A-I18N H-A-LINK H-A-IMG H-A-BODY</td></tr>
+<tr><td><b>cascade: bad-property</b></td><td class='expect'>CASC-BADPROP</td></tr>
+<tr><td><b>cascade: bad-value</b></td><td class='expect'>CASC-BADVALUE</td></tr>
+<tr><td><b>cascade: important</b></td><td class='expect'>CASC-IMPORTANT</td></tr>
+<tr><td><b>cascade: inherit-keyword</b></td><td class='expect'>CASC-INHERITKW</td></tr>
+<tr><td><b>cascade: inheritance</b></td><td class='expect'>CASC-INHERIT</td></tr>
+<tr><td><b>cascade: origin</b></td><td class='expect'>CASC-ORIGIN</td></tr>
+<tr><td><b>cascade: specificity</b></td><td class='expect'>CASC-SPEC</td></tr>
+<tr><td><b>cascade: unclosed-block</b></td><td class='expect'>CASC-UNCLOSED</td></tr>
+<tr><td><b>cascade: unterminated-string</b></td><td class='expect'>CASC-BADSTRING</td></tr>
+<tr><td><b>data: URIs</b></td><td class='expect'>R-DATA-1 R-DATA-2 R-DATA-3</td></tr>
+<tr><td><b>entities</b></td><td class='expect'>H-ENT-LATIN H-ENT-SYM H-ENT-SPECIAL H-ENT-NUM H-ENT-COUNT</td></tr>
+<tr><td><b>selectors: adjacent</b></td><td class='expect'>S-ADJ</td></tr>
+<tr><td><b>selectors: after</b></td><td class='expect'>S-AFTER</td></tr>
+<tr><td><b>selectors: attr-eq</b></td><td class='expect'>S-ATTREQ</td></tr>
+<tr><td><b>selectors: attr-pipe</b></td><td class='expect'>S-ATTRPIPE</td></tr>
+<tr><td><b>selectors: attr-presence</b></td><td class='expect'>S-ATTR</td></tr>
+<tr><td><b>selectors: attr-tilde</b></td><td class='expect'>S-ATTRTILDE</td></tr>
+<tr><td><b>selectors: before</b></td><td class='expect'>S-BEFORE</td></tr>
+<tr><td><b>selectors: child</b></td><td class='expect'>S-CHILD</td></tr>
+<tr><td><b>selectors: class</b></td><td class='expect'>S-CLASS</td></tr>
+<tr><td><b>selectors: descendant</b></td><td class='expect'>S-DESC</td></tr>
+<tr><td><b>selectors: dynamic</b></td><td class='expect'>S-DYN</td></tr>
+<tr><td><b>selectors: first-child</b></td><td class='expect'>S-FIRSTCHILD</td></tr>
+<tr><td><b>selectors: first-letter</b></td><td class='expect'>S-FIRSTLETTER</td></tr>
+<tr><td><b>selectors: first-line</b></td><td class='expect'>S-FIRSTLINE</td></tr>
+<tr><td><b>selectors: grouping</b></td><td class='expect'>S-GROUP</td></tr>
+<tr><td><b>selectors: id</b></td><td class='expect'>S-ID</td></tr>
+<tr><td><b>selectors: lang</b></td><td class='expect'>S-LANG</td></tr>
+<tr><td><b>selectors: link-visited</b></td><td class='expect'>S-LINKVIS</td></tr>
+<tr><td><b>selectors: type</b></td><td class='expect'>S-TYPE</td></tr>
+<tr><td><b>selectors: universal</b></td><td class='expect'>S-UNIV</td></tr>
+<tr><td><b>target= links</b></td><td class='expect'>FR-TARGET</td></tr>
+</table>
+
+<script type="text/javascript">runAll();</script>
+</body>
+</html>
