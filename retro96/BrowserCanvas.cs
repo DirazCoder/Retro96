@@ -15715,17 +15715,34 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // thread via RunOnEngine; the UI thread only owns the timer itself.
         // The interval is shorter than a slow batch, so without this the
         // queue grows without bound and input batches wait behind it.
+        // Stall probe: a late tick means the UI message queue held the timer
+        // back; a long wait means the engine thread was busy.
+        long firedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+        double sinceLastMs = _lastJsTimerFire == 0 ? 0 :
+            System.Diagnostics.Stopwatch.GetElapsedTime(_lastJsTimerFire, firedAt).TotalMilliseconds;
+        _lastJsTimerFire = firedAt;
+        int paintsSinceLast = _paintFrameCount - _paintCountAtLastJsTimerFire;
+        _paintCountAtLastJsTimerFire = _paintFrameCount;
+
         if (_jsTickQueued) return;
         _jsTickQueued = true;
+        var gcPauseBefore = GC.GetTotalPauseDuration();
         bool queued = RunOnEngine(() =>
         {
             _jsTickQueued = false;
+            double waitMs = System.Diagnostics.Stopwatch.GetElapsedTime(firedAt).TotalMilliseconds;
+            if (sinceLastMs > 60 || waitMs > 60)
+                Retro96.DebugLog.TimingNote(
+                    $"stall | tick late {sinceLastMs:F0} ms, engine wait {waitMs:F0} ms, " +
+                    $"paints {paintsSinceLast}, gc {(GC.GetTotalPauseDuration() - gcPauseBefore).TotalMilliseconds:F0} ms");
             RunJsTimerTick();
         });
         if (!queued) _jsTickQueued = false;
     }
 
     private volatile bool _jsTickQueued;
+    private long _lastJsTimerFire;
+    private int _paintCountAtLastJsTimerFire;
 
     /// <summary>Engine-side body of the JS timer tick. Runs on the engine
     /// thread once AttachEngineThread installed the dispatcher; inline in

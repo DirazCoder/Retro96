@@ -73,6 +73,8 @@ public static class DebugLog
         "retro96-timing.log");
     private static bool _timingHeaderWritten;
 
+    public static void TimingNote(string note) => AppendTiming($"| {note}");
+
     private static void AppendTiming(string line)
     {
         try
