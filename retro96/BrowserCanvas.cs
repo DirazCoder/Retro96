@@ -199,6 +199,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (IsDisposed) return false;
         return _engineDispatcher.Run(() =>
         {
+            long versionBefore = _publisher.CurrentVersion;
             work();
             // Outermost batch only: nested inline calls (re-entrancy) would
             // otherwise publish mid-batch, handing the UI half-done state.
@@ -214,7 +215,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 _engineBatchOwnerThread = -1;
             }
-            if (_framePublishedForCurrentLists && _publishNeedsInvalidate)
+            // A repaint requested during work() can run before the publish
+            // above and draw the old frame, so every new frame asks again.
+            if (_publisher.CurrentVersion != versionBefore ||
+                (_framePublishedForCurrentLists && _publishNeedsInvalidate))
             {
                 _publishNeedsInvalidate = false;
                 InvalidateFromEngine();
