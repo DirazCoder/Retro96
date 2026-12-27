@@ -3585,6 +3585,9 @@ public static class DomBindings
         {
             var box = _element.Box;
             var parentBox = OffsetParent()?.Box;
+            if (_element.Style?.Display == Css.DisplayValue.Inline && InlineBounds() is { } r)
+                return (r.Left - (parentBox?.X ?? 0), r.Top - (parentBox?.Y ?? 0),
+                        r.Right - r.Left, r.Bottom - r.Top);
             if (box != null)
             {
                 double left = parentBox != null ? box.X - parentBox.X : box.X;
@@ -3604,6 +3607,37 @@ public static class DomBindings
                        style.PaddingTop + style.PaddingBottom +
                        style.BorderTopWidth + style.BorderBottomWidth);
             return (style.Left ?? 0, style.Top ?? 0, w, h);
+        }
+
+        // Line layout splits an inline element into text fragments, so its
+        // geometry is the union of every fragment it or a descendant owns.
+        // Null when there are none; the caller then uses the principal box.
+        private (float Left, float Top, float Right, float Bottom)? InlineBounds()
+        {
+            var block = _element.Parent as DomElement;
+            while (block != null &&
+                   (block.Box == null || block.Style?.Display == Css.DisplayValue.Inline))
+                block = block.Parent as DomElement;
+            if (block?.Box is not { } root) return null;
+
+            (float Left, float Top, float Right, float Bottom)? bounds = null;
+            var pending = new Stack<Retro96.Engine.Layout.LayoutBox>();
+            pending.Push(root);
+            while (pending.Count > 0)
+            {
+                var b = pending.Pop();
+                foreach (var child in b.Children) pending.Push(child);
+
+                DomNode? owner = b.Element;
+                while (owner != null && owner != _element) owner = owner.Parent;
+                var rect = b.BorderRect;
+                if (owner == null || (rect.Width <= 0 && rect.Height <= 0)) continue;
+
+                var u = bounds ?? (b.X, b.Y, b.X + rect.Width, b.Y + rect.Height);
+                bounds = (Math.Min(u.Left, b.X), Math.Min(u.Top, b.Y),
+                          Math.Max(u.Right, b.X + rect.Width), Math.Max(u.Bottom, b.Y + rect.Height));
+            }
+            return bounds;
         }
 
         private (double Width, double Height) ClientMetrics()

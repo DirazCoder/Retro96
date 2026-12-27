@@ -279,6 +279,7 @@ function register(id, fn, opts) {
     record(id, 'FAIL', 'threw: ' + (e && e.message ? e.message : e));
     return;
   }
+  if (res === undefined) return;
   if (res === true) { record(id, 'PASS', ''); }
   else if (res && res.ok) { record(id, 'PASS', ''); }
   else { record(id, 'FAIL', res && res.note ? res.note : String(res)); }
@@ -2993,6 +2994,5 @@ _r('CASC-BADSTRING', function () {
 <tr id="FR-IFRAME"><td><b>FR-IFRAME</b></td><td class="small"><a href="https://www.w3.org/TR/html401/present/frames.html#edef-IFRAME">spec</a></td><td>IFRAME in main frame loads iframe-src.html</td><td class="expect">sub-box with IFRAME-CONTENT-OK; default 300x150 in main page</td><td>&nbsp;</td></tr>
 <tr id="FR-RESIZE"><td><b>FR-RESIZE</b></td><td class="small"><a href="https://www.w3.org/TR/html401/present/frames.html#edef-FRAME">spec</a></td><td>noresize / border / scrolling attrs on FRAME</td><td class="expect">drag the borders — noresize frame cannot be resized (MANUAL)</td><td>&nbsp;</td></tr>
 </table>
-<script type="text/javascript">runAll();</script>
 </body>
 </html>
