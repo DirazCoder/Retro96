@@ -3844,7 +3844,7 @@ public partial class Form1 : Form
 <TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""0"" CELLSPACING=""0"">
 <TR><TD ALIGN=""LEFT"">
 <FONT COLOR=""#000080"" SIZE=""6"" FACE=""Arial, Helvetica""><B>Retro96</B></FONT><BR>
-<FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">A small browser for the 1996 web.</FONT>
+<FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">A from-scratch browser for the web of the late 1990s, with its own HTML, CSS, JavaScript and VBScript engines.</FONT>
 </TD></TR>
 </TABLE>
 
@@ -3852,7 +3852,7 @@ public partial class Form1 : Form
 
 <TABLE WIDTH=""600"" BORDER=""0"" STYLE=""border: 1px solid #AAB6C5"" CELLPADDING=""10"" CELLSPACING=""0"" BGCOLOR=""#F2F2F2"">
 <TR><TD ALIGN=""LEFT"">
-<FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>Search</B></FONT><BR>
+<FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>Search with FrogFind</B></FONT><BR>
 <FORM ACTION=""http://frogfind.com"" METHOD=""GET"">
 <INPUT TYPE=""TEXT"" NAME=""q"" SIZE=""42"" MAXLENGTH=""128""><INPUT TYPE=""SUBMIT"" VALUE=""Search"">
 </FORM>
@@ -3862,15 +3862,32 @@ public partial class Form1 : Form
 <BR>
 
 <TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""6"" CELLSPACING=""0"">
+<TR><TD ALIGN=""LEFT"">
+<FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>What it runs</B></FONT>
+<UL>
+<LI><FONT SIZE=""2"">HTML 4.01, CSS2 and DOM Level 1, including frames, table layouts, &lt;marquee&gt; and &lt;blink&gt;</FONT></LI>
+<LI><FONT SIZE=""2"">JavaScript 1.3 / JScript 5.0 and VBScript 5.0</FONT></LI>
+<LI><FONT SIZE=""2"">The IE5 DHTML object model and Netscape 4.7 layers</FONT></LI>
+<LI><FONT SIZE=""2"">HTTP and HTTPS with cookies and caching, plus MIDI playback</FONT></LI>
+</UL>
+<FONT SIZE=""2"">Also built in: bookmarks, history, downloads, find, zoom, a page inspector and sandboxed plugins.
+Choose the Retro96, Internet Explorer 5 or Netscape Navigator 4.7 engine mode under File &gt; Preferences &gt; Compatibility.
+Java applets don't run.</FONT>
+</TD></TR>
+</TABLE>
+
+<BR>
+
+<TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""6"" CELLSPACING=""0"">
 <TR><TD ALIGN=""LEFT""><FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>Explore</B></FONT></TD></TR>
 <TR><TD ALIGN=""LEFT""><A HREF=""https://web.archive.org/web/19961020015116/http://www3.netscape.com/""><B>Netscape</B></A><BR><FONT SIZE=""2"">Netscape's home page, preserved from October 1996.</FONT></TD></TR>
 <TR><TD ALIGN=""LEFT""><A HREF=""https://web.archive.org/web/19961220034419/http://www.ncsa.uiuc.edu/SDG/Software/Mosaic/NCSAMosaicHome.html""><B>NCSA Mosaic</B></A><BR><FONT SIZE=""2"">The Mosaic home page as captured on December 20, 1996.</FONT></TD></TR>
-<TR><TD ALIGN=""LEFT""><A HREF=""https://web.archive.org/web/19970414062947/http://www.hendrix.edu/""><B>Hendrix College</B></A><BR><FONT SIZE=""2"">The Summer 1996 version of the Hendrix College site.</FONT></TD></TR>
+<TR><TD ALIGN=""LEFT""><A HREF=""https://web.archive.org/web/19970414062947/http://www.hendrix.edu/""><B>Hendrix College</B></A><BR><FONT SIZE=""2"">The Hendrix College site as captured on April 14, 1997.</FONT></TD></TR>
 </TABLE>
 
 <BR>
 <HR WIDTH=""600"" SIZE=""1"">
-<FONT SIZE=""2"" COLOR=""#666666"">The links above open preserved period pages from the Web's 1996 era.</FONT>
+<FONT SIZE=""2"" COLOR=""#666666"">The Explore links open Wayback Machine captures from 1996 and 1997.</FONT>
 </CENTER>
 </BODY>
 </HTML>";
