@@ -4352,6 +4352,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 focusedElement: _focusedInputFrame == null ? _focusedInput : null,
                 overlayBoxes: overlays);
         }
+        // Promoted elements are left out of the merged page picture, so
+        // nothing else draws them.
+        _rootCompositor?.PaintLayers(canvas);
         return recorder.EndRecording();
     }
 
