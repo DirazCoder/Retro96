@@ -15721,7 +15721,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         double sinceLastMs = _lastJsTimerFire == 0 ? 0 :
             System.Diagnostics.Stopwatch.GetElapsedTime(_lastJsTimerFire, firedAt).TotalMilliseconds;
         _lastJsTimerFire = firedAt;
-        int paintsSinceLast = _paintFrameCount - _paintCountAtLastJsTimerFire;
+        long paintsSinceLast = _paintFrameCount - _paintCountAtLastJsTimerFire;
         _paintCountAtLastJsTimerFire = _paintFrameCount;
 
         if (_jsTickQueued) return;
@@ -15742,7 +15742,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private volatile bool _jsTickQueued;
     private long _lastJsTimerFire;
-    private int _paintCountAtLastJsTimerFire;
+    private long _paintCountAtLastJsTimerFire;
 
     /// <summary>Engine-side body of the JS timer tick. Runs on the engine
     /// thread once AttachEngineThread installed the dispatcher; inline in
