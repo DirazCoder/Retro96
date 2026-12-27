@@ -922,7 +922,8 @@ public static class LayoutEngine
         box.PaddingRightPercent = style.PaddingRightPercent;
         box.PaddingBottomPercent = style.PaddingBottomPercent;
         box.PaddingLeftPercent = style.PaddingLeftPercent;
-        box.ListMarkerInside = style.ListStylePosition == ListStylePosition.Inside &&
+        box.ListMarkerInside = style.Display == DisplayValue.ListItem &&
+                               style.ListStylePosition == ListStylePosition.Inside &&
                                style.ListStyleType != ListStyleType.None;
 
         box.BorderTop = Math.Max(0f, style.BorderTopWidth);

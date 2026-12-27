@@ -1048,6 +1048,12 @@ public static class TableLayout
         float contentY = box.Y + box.BorderTop + box.PaddingTop;
         float currentY = contentY;
 
+        if (box.ListMarkerInside)
+        {
+            contentX += 20f;
+            contentW = Math.Max(0f, contentW - 20f);
+        }
+
         var floats = inheritedFloats ?? new FloatContext();
         var pendingInline = new List<LayoutBox>();
 

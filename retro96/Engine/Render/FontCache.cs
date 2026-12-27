@@ -102,7 +102,9 @@ public class FontCache : IDisposable
             "Noto Sans JP", "Arial Unicode MS", "IPAGothic", "IPAPGothic",
             "Noto Sans SC", "Noto Serif SC", "WenQuanYi Zen Hei", "Unifont-JP",
             // Symbols the CJK faces lack (ceil/floor brackets).
-            "Segoe UI Symbol", "DejaVu Sans"
+            "Segoe UI Symbol", "DejaVu Sans",
+            // Georgian list markers.
+            "Sylfaen", "Noto Sans Georgian"
         })
         {
             var candidate = Resolve([fallback], sizePx, weight, italic, oblique, scaleX);
