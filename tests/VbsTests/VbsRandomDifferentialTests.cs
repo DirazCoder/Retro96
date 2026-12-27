@@ -120,7 +120,7 @@ public sealed partial class VbsRandomDifferentialTests
                     _sb.AppendLine("Case 0, 1");
                     Statements(depth + 1);
                     Indent(depth);
-                    _sb.AppendLine("Case 2 To 3");
+                    _sb.AppendLine("Case 2, 3");
                     Indent(depth + 1);
                     _sb.AppendLine($"{_vars[0]} = {_vars[0]} + 2");
                     Indent(depth);

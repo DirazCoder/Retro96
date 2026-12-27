@@ -97,7 +97,7 @@ public sealed partial class VbsDifferentialTests
         "Dim i, s\ns = \"\"\nFor i = 10 To 1 Step -3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
         "Dim i, s\ns = \"\"\nFor i = 1 To 3\ns = s & i\nIf i = 2 Then Exit For\nNext\nWScript.Echo s",
         "Dim i, s\ns = \"\"\nFor i = 1 To 5\nIf i Mod 2 = 0 Then s = s & \"E\" & i Else s = s & \"O\" & i\nNext\nWScript.Echo s",
-        "Dim i, s\ns = \"\"\nFor i = 1 To 12\nSelect Case i Mod 5\nCase 0, 1\ns = s & \"a\"\nCase 2 To 3\ns = s & \"b\"\nCase Is > 3\ns = s & \"c\"\nCase Else\ns = s & \"d\"\nEnd Select\nNext\nWScript.Echo s",
+        "Dim i, s\ns = \"\"\nFor i = 1 To 12\nSelect Case i Mod 5\nCase 0, 1\ns = s & \"a\"\nCase 2, 3\ns = s & \"b\"\nCase 4\ns = s & \"c\"\nCase Else\ns = s & \"d\"\nEnd Select\nNext\nWScript.Echo s",
         "Dim i, s\ns = \"\"\nDo While i < 5\ni = i + 1\nIf i = 3 Then Exit Do\ns = s & i\nLoop\nWScript.Echo s & \":\" & i",
         "Dim i, s\ns = \"\"\nDo\ni = i + 1\ns = s & i\nLoop Until i >= 4\nWScript.Echo s",
         "Dim i, s\ns = \"\"\nDo Until i >= 4\ni = i + 1\nIf i = 3 Then Exit Do\ns = s & i\nLoop\nWScript.Echo s & \":\" & i",
@@ -115,7 +115,7 @@ public sealed partial class VbsDifferentialTests
         // ── arrays ────────────────────────────────────────────────────────
         "Dim a(3, 4), i, j, t\nt = 0\nFor i = 0 To 3\nFor j = 0 To 4\na(i, j) = i * 10 + j\nt = t + a(i, j)\nNext\nNext\nWScript.Echo t & \":\" & UBound(a, 1) & \":\" & UBound(a, 2) & \":\" & LBound(a)",
         "Dim a(), i\nReDim a(4)\nFor i = 0 To 4\na(i) = i * i\nNext\nReDim Preserve a(9)\na(9) = 99\nWScript.Echo a(3) & \":\" & a(9) & \":\" & UBound(a)",
-        "Dim a(2), i\nFor i = 0 To 2\na(i) = i\nNext\nErase a\nWScript.Echo IsEmpty(a(0))",
+        "Dim a(2), i\nFor i = 0 To 2\na(i) = i\nNext\nErase a\nWScript.Echo IsEmpty(a(0)) & \"\"",
         "Dim a, x, s\na = Array(3, 1, 4, 1, 5)\ns = \"\"\nFor Each x In a\ns = s & x\nNext\nWScript.Echo s & \":\" & UBound(a)",
         "Sub S(x)\nx = x + 1\nEnd Sub\nDim a(2), i\nFor i = 0 To 2\na(i) = i * 10\nNext\nS a(1)\nWScript.Echo a(1)",
         "Dim a(1)\nOn Error Resume Next\na(5) = 1\nWScript.Echo Err.Number\nErase q",
@@ -150,13 +150,13 @@ public sealed partial class VbsDifferentialTests
     Sum = mX + n + Y
   End Function
 End Class
-Dim p, i, t
+Dim obj, i, t
 t = 0
 For i = 1 To 5
-  Set p = New P
-  p.X = i
-  p.Y = i * 2
-  With p
+  Set obj = New P
+  obj.X = i
+  obj.Y = i * 2
+  With obj
     t = t + .Sum(1) + .X
   End With
 Next
@@ -170,20 +170,20 @@ WScript.Echo t",
     WScript.Echo ""term""
   End Sub
 End Class
-Dim c, i
+Dim obj, i
 For i = 1 To 3
-  Set c = New C
-  WScript.Echo c.v + i
-  Set c = Nothing
+  Set obj = New C
+  WScript.Echo obj.v + i
+  Set obj = Nothing
 Next",
         @"Class C
   Public Default Function GetV
     GetV = 7
   End Function
 End Class
-Dim c
-Set c = New C
-WScript.Echo c + 1",
+Dim obj
+Set obj = New C
+WScript.Echo obj + 1",
 
         // ── With / Me ─────────────────────────────────────────────────────
         @"Class N
@@ -192,9 +192,9 @@ WScript.Echo c + 1",
     Me.Name = s
   End Sub
 End Class
-Dim n
-Set n = New N
-With n
+Dim obj
+Set obj = New N
+With obj
   .SetN ""me""
   WScript.Echo .Name
 End With",
@@ -212,7 +212,7 @@ WScript.Echo F & "":"" & g",
 
         // ── globals across blocks / host objects ──────────────────────────
         "Dim g\ng = 1\nSub Inc\n g = g + 1\nEnd Sub\nDim i\nFor i = 1 To 5\nInc\nNext\nWScript.Echo g",
-        "WScript.Echo WScript.ScriptEngine & \" \" & WScript.ScriptEngineMajorVersion",
+        "WScript.Echo ScriptEngine & \" \" & ScriptEngineMajorVersion",
     };
 
     [Fact]
