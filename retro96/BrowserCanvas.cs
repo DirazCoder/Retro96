@@ -215,29 +215,32 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (IsDisposed) return false;
         return _engineDispatcher.Run(() =>
         {
-            long versionBefore = _publisher.CurrentVersion;
-            work();
-            // Outermost batch only: nested inline calls (re-entrancy) would
-            // otherwise publish mid-batch, handing the UI half-done state.
+            // Claim the batch before work() runs, so nested calls see it and
+            // leave publishing to the outermost one.
             if (Environment.CurrentManagedThreadId == _engineBatchOwnerThread)
+            {
+                work();
                 return;
+            }
             _engineBatchOwnerThread = Environment.CurrentManagedThreadId;
             try
             {
+                long versionBefore = _publisher.CurrentVersion;
+                work();
                 if (!_framePublishedForCurrentLists)
                     PublishFrame();
+                // A repaint requested during work() can run before the publish
+                // above and draw the old frame, so every new frame asks again.
+                if (_publisher.CurrentVersion != versionBefore ||
+                    (_framePublishedForCurrentLists && _publishNeedsInvalidate))
+                {
+                    _publishNeedsInvalidate = false;
+                    InvalidateFromEngine();
+                }
             }
             finally
             {
                 _engineBatchOwnerThread = -1;
-            }
-            // A repaint requested during work() can run before the publish
-            // above and draw the old frame, so every new frame asks again.
-            if (_publisher.CurrentVersion != versionBefore ||
-                (_framePublishedForCurrentLists && _publishNeedsInvalidate))
-            {
-                _publishNeedsInvalidate = false;
-                InvalidateFromEngine();
             }
         });
     }
@@ -2023,6 +2026,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             !IsHandleCreated || IsDisposed || !InvokeRequired)
         {
             return showDialog();
+        }
+
+        // The batch won't publish until the dialog closes, so show what the
+        // script has changed so far.
+        if (!_framePublishedForCurrentLists)
+        {
+            PublishFrame();
+            InvalidateFromEngine();
         }
 
         var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
