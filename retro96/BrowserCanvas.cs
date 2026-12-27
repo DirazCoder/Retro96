@@ -54,9 +54,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             try
             {
                 var canvas = _activeCanvas;
-                if (canvas == null || canvas.IsDisposed || !canvas.IsHandleCreated)
+                if (canvas == null || canvas.IsDisposed)
                     return;
-                canvas.BeginInvoke(new Action(() =>
+                canvas.RunOnEngine(() =>
                 {
                     if (canvas.IsDisposed || canvas._jsInterpreter is not { } interp ||
                         !ReferenceEquals(element.OwnerDocument(), canvas._document))
@@ -66,7 +66,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     {
                         Retro96.DebugLog.WriteException("BrowserCanvas.MarqueeEvent", ex);
                     }
-                }));
+                });
             }
             catch (Exception ex)
             {
@@ -3929,6 +3929,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     public void ClearForNavigation()
+    {
+        // Engine-owned interaction state (focus, press, selection) — route
+        // through the engine dispatcher. Inline in headless mode and after
+        // ShutdownEngine (dispatcher resets to Inline), queued when called
+        // from the UI thread mid-session.
+        RunOnEngine(ClearForNavigationCore);
+    }
+
+    private void ClearForNavigationCore()
     {
         // Keep the currently committed page and its scroll position visible
         // while the next document is being parsed, styled, and laid out.
