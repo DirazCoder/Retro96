@@ -1271,7 +1271,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             var neighbour = boxes.FirstOrDefault(box => !ReferenceEquals(box, run) &&
                 (!string.IsNullOrWhiteSpace(box.TextRun) || box.BoxType == BoxType.Replaced) &&
-                box.Y < run.Y + run.Height && box.Y + box.Height > run.Y &&
+                Math.Min(box.Y + box.Height, run.Y + run.Height) - Math.Max(box.Y, run.Y) > 1f &&
                 (shifts || box.X >= run.X + run.Width - 0.5f));
             if (neighbour != null)
                 return PatchBail($"shares its line with '{neighbour.TextRun}' at " +
