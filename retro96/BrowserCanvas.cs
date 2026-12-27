@@ -1228,23 +1228,15 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (update.Top is float top)
                 style.Top = top;
 
+            // Place from the style, not by the change since the last frame: a
+            // box that starts out stale would otherwise stay offset for good.
             var containingBlock = FindAbsoluteContainingBlock(box);
-            float originX = containingBlock.X + containingBlock.BorderLeft;
-            float originY = containingBlock.Y + containingBlock.BorderTop;
-            float oldX = update.Original.Left is float oldLeft
-                ? originX + oldLeft + box.MarginLeft
-                : box.X;
-            float oldY = update.Original.Top is float oldTop
-                ? originY + oldTop + box.MarginTop
-                : box.Y;
-            float newX = style.Left is float newLeft
-                ? originX + newLeft + box.MarginLeft
-                : box.X;
-            float newY = style.Top is float newTop
-                ? originY + newTop + box.MarginTop
-                : box.Y;
-            box.X += newX - oldX;
-            box.Y += newY - oldY;
+            if (style.Left is float newLeft)
+                box.X = containingBlock.X + containingBlock.BorderLeft -
+                    containingBlock.ScrollOffsetX + newLeft + box.MarginLeft;
+            if (style.Top is float newTop)
+                box.Y = containingBlock.Y + containingBlock.BorderTop -
+                    containingBlock.ScrollOffsetY + newTop + box.MarginTop;
             box.Width = style.Width!.Value;
             box.Height = style.Height!.Value;
         }
