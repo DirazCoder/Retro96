@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System;
 using System.Collections.Generic;
 
@@ -146,6 +147,7 @@ internal sealed class VbsVm
         System.Threading.Interlocked.Increment(ref VbsJit.StatCompiledRuns);
         while (true)
         {
+            ExceptionDispatchInfo? unhandled = null;
             try
             {
                 entry(_interp, f);
@@ -159,10 +161,12 @@ internal sealed class VbsVm
                 {
                     UnwindWith(f);
                     ReleaseFrame(f);
-                    throw;
+                    unhandled = ExceptionDispatchInfo.Capture(ex);
                 }
                 // handler entered — re-enter the compiled code at the new pc
             }
+            // thrown outside the catch so nested frames do not stack up handlers
+            unhandled?.Throw();
         }
     }
 
@@ -226,6 +230,7 @@ internal sealed class VbsVm
     {
         while (true)
         {
+            ExceptionDispatchInfo? unhandled = null;
             try
             {
                 ExecuteLoop(f);
@@ -249,10 +254,12 @@ internal sealed class VbsVm
                 {
                     UnwindWith(f);
                     ReleaseFrame(f);
-                    throw;
+                    unhandled = ExceptionDispatchInfo.Capture(ex);
                 }
                 // dispatched — the loop re-enters at the new pc
             }
+            // thrown outside the catch so nested frames do not stack up handlers
+            unhandled?.Throw();
         }
     }
 

@@ -13,8 +13,17 @@ namespace RetroTests;
 /// Each case is one small feature snippet from the language coverage list;
 /// loop-wrapped variants exercise loop regions and back-edge counting.
 /// </summary>
-public sealed partial class VbsDifferentialTests
+public sealed partial class VbsDifferentialTests : IDisposable
 {
+    private readonly VbsExecutionTier _initialTier = VbsTierOptions.ExecutionTier;
+    private readonly int _initialThreshold = VbsTierOptions.JitHotThreshold;
+
+    public void Dispose()
+    {
+        VbsTierOptions.ExecutionTier = _initialTier;
+        VbsTierOptions.JitHotThreshold = _initialThreshold;
+    }
+
     private sealed class RecordingHost : WshStyleVbsHost
     {
         public readonly List<string> Lines = new();
@@ -26,6 +35,7 @@ public sealed partial class VbsDifferentialTests
     {
         var host = new RecordingHost();
         var savedTier = VbsTierOptions.ExecutionTier;
+        var savedThreshold = VbsTierOptions.JitHotThreshold;
         VbsTierOptions.ExecutionTier = tier;
         VbsTierOptions.JitHotThreshold = 1;
         try
@@ -48,6 +58,7 @@ public sealed partial class VbsDifferentialTests
         finally
         {
             VbsTierOptions.ExecutionTier = savedTier;
+            VbsTierOptions.JitHotThreshold = savedThreshold;
         }
     }
 
