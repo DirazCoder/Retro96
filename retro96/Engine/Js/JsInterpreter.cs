@@ -42,6 +42,16 @@ public class JsInterpreterException : Exception
     public JsInterpreterException(string message) : base(message) { }
 }
 
+/// <summary>Cooperative cancellation (tab close / navigation / stop).
+/// Thrown from CheckTimeout when the host requested cancellation; every
+/// tier unwinds through its finally blocks, so the engine thread is never
+/// aborted mid-native-call. Not a page-visible error: the host catches it
+/// and discards the script quietly, like a navigation.</summary>
+public sealed class JsCancelledException : JsInterpreterException
+{
+    public JsCancelledException() : base("Script cancelled") { }
+}
+
 public sealed class JsTypeErrorException : JsInterpreterException
 {
     public JsTypeErrorException(string message) : base(message) { }
@@ -573,6 +583,16 @@ public class JsInterpreter
             if (ReportWindowOnError(message)) return JsValue.Undefined;
             _setStatus($"Script error: {ex.Value.ToJsString()}");
             PublishConsole("error", message);
+            return JsValue.Undefined;
+        }
+        catch (JsCancelledException)
+        {
+            // Host-initiated unwind (tab close / navigation / stop): quiet,
+            // never a page error and never window.onerror — the page is
+            // going away. Shell runners opt into propagation so their
+            // harnesses can assert the cancel took effect.
+            if (PropagateTopLevelExceptions) throw;
+            Retro96.DebugLog.JsWrite("SCRIPT_CANCELLED");
             return JsValue.Undefined;
         }
         catch (JsInterpreterException ex)
@@ -1624,6 +1644,12 @@ public class JsInterpreter
             try
             {
                 CallFunction(timer.Callback, GlobalThis(), Array.Empty<JsValue>());
+            }
+            catch (JsCancelledException)
+            {
+                // Host cancelled while the callback ran (tab close / stop):
+                // quiet, like a navigation — not a page error.
+                Retro96.DebugLog.JsWrite("TIMER_CANCELLED");
             }
             catch (Exception ex)
             {
@@ -3608,7 +3634,26 @@ public class JsInterpreter
     }
 
     // Lets the host service input while a long script holds its thread.
+    // OBSOLETE once the engine owns a thread (the UI pumps itself); the
+    // engine-thread migration replaces this with real message processing.
     internal static Action? Breather;
+
+    /// <summary>Cooperative cancellation. Set by the host to abort the
+    /// running script (tab close, navigation, stop button). Checked from
+    /// CheckTimeout — the one choke point every tier funnels through
+    /// (tree-walker loop, bytecode VM dispatch loop, and the JIT's emitted
+    /// per-frame countdown) — so a single volatile read unwinds all tiers
+    /// within 32-64 nodes, cooperatively. No Thread.Abort.</summary>
+    private volatile bool _cancelRequested;
+    public bool CancelRequested => _cancelRequested;
+
+    /// <summary>Requests cooperative cancellation of the current script.
+    /// Safe to call from any thread.</summary>
+    public void RequestCancel() => _cancelRequested = true;
+
+    /// <summary>Clears a satisfied cancellation so a reused interpreter
+    /// (same-document re-entry) runs normally.</summary>
+    public void ClearCancel() => _cancelRequested = false;
 
     internal void CheckTimeout()
     {
@@ -3617,6 +3662,8 @@ public class JsInterpreter
         // budget. Check the clock every 64th node instead of every node.
         if (--_timeoutCheckCountdown > 0) return;
         _timeoutCheckCountdown = 64;
+        if (_cancelRequested)
+            throw new JsCancelledException();
         Breather?.Invoke();
         if (_stopwatch.ElapsedMilliseconds > _timeLimitMs)
             throw new JsTimeoutException();
