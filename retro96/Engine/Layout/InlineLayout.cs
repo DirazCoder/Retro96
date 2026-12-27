@@ -1210,7 +1210,7 @@ public static class InlineLayout
 
     // Index just past the next hyphen that sits between two letters, or -1.
     // "-5", "--" and a leading or trailing hyphen are not break points.
-    private static int HyphenBreak(string text, int start)
+    internal static int HyphenBreak(string text, int start)
     {
         for (int i = Math.Max(start, 1); i < text.Length - 1; i++)
             if (text[i] == '-' && char.IsLetter(text[i - 1]) && char.IsLetter(text[i + 1]))

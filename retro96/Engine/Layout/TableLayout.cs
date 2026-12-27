@@ -1631,8 +1631,17 @@ public static class TableLayout
                 }
                 else
                 {
+                    bool wraps = style.WhiteSpace != WhiteSpaceValue.Nowrap;
                     foreach (var word in box.TextRun.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                        m = Math.Max(m, InlineLayout.MeasureTextWidth(word, style));
+                    {
+                        int from = 0, cut;
+                        while (wraps && (cut = InlineLayout.HyphenBreak(word, from)) >= 0)
+                        {
+                            m = Math.Max(m, InlineLayout.MeasureTextWidth(word[from..cut], style));
+                            from = cut;
+                        }
+                        m = Math.Max(m, InlineLayout.MeasureTextWidth(word[from..], style));
+                    }
                 }
             }
             else
@@ -1659,8 +1668,20 @@ public static class TableLayout
             return Math.Max(m, EstimateTableWidth(box, min: true));
 
         float run = 0f;
+        string? previousText = null;
         foreach (var child in box.Children)
         {
+            // An earlier layout pass may already have split a hyphenated word
+            // into sibling fragments; don't glue them back into one run.
+            if (previousText is [.., var letter, '-'] && char.IsLetter(letter) &&
+                EdgeText(child, leading: true) is [var first, ..] && char.IsLetter(first) &&
+                child.Element?.Style?.WhiteSpace != WhiteSpaceValue.Nowrap)
+            {
+                m = Math.Max(m, run);
+                run = 0f;
+            }
+            previousText = EdgeText(child, leading: false);
+
             if (IsBlockLevelBox(child))
             {
                 m = Math.Max(m, run);
