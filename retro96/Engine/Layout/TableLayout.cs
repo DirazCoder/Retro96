@@ -397,7 +397,15 @@ public static class TableLayout
             for (int c = 0; c < colCount; c++)
             {
                 colX[c] = x;
-                x += colW[c] + cellSpacingX;
+                float next = x + colW[c] + cellSpacingX;
+                // Mid-pixel edges make backgrounds and 1px borders round apart.
+                // Only fixed layout: shaving an auto column could wrap its text.
+                if (fixedLayout)
+                {
+                    colX[c] = MathF.Round(x);
+                    colW[c] = MathF.Round(x + colW[c]) - colX[c];
+                }
+                x = next;
             }
         }
 
@@ -550,6 +558,10 @@ public static class TableLayout
             for (int r = 0; r < nRows; r++)
                 rowH[r] += extra;
         }
+
+        if (fixedLayout)
+            for (int r = 0; r < nRows; r++)
+                rowH[r] = MathF.Ceiling(rowH[r]);
 
         // ════════════════════════════════════════════════════════════════════
         // HEIGHT PASS B — final placement, rowspan, VALIGN
