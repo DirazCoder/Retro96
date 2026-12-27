@@ -144,6 +144,7 @@ public class Renderer : IDisposable
 
     public void Dispose()
     {
+        DropBlockPictures();
         foreach (var value in _fillPaints.Values) value.Dispose();
         _fillPaints.Clear();
         foreach (var value in _strokePaints.Values) value.Dispose();
@@ -947,6 +948,12 @@ public class Renderer : IDisposable
         bool skipAnimatedContent = true, bool skipAnimatedImages = true,
         bool skipFixedPositioned = true)
     {
+        if (!KeepBlockPictures)
+            DropBlockPictures();
+        KeepBlockPictures = false;
+        var previousBlocks = _blockPictures;
+        _blockPictures = new Dictionary<LayoutBox, BlockPicture>();
+
         _baseUrl = document.BaseUrl?.ToAbsolute();
         _scrollX = 0f;
         _scrollY = 0f;
@@ -965,6 +972,7 @@ public class Renderer : IDisposable
                 skipAnimatedContent, skipFixedPositioned);
         try
         {
+            _reusableBlocks = previousBlocks;
             _deferredStackedBoxes = new HashSet<LayoutBox>();
             _deferredOverflowTextBoxes = overflowText;
 
@@ -1007,6 +1015,10 @@ public class Renderer : IDisposable
         }
         finally
         {
+            // Whatever was not carried over belongs to a box that is gone.
+            foreach (var stale in previousBlocks.Values)
+                stale.Picture.Dispose();
+            _reusableBlocks = null;
             _deferredStackedBoxes = previousDeferred;
             _paintingDeferredStackingEntry = previousPass;
             _deferredOverflowTextBoxes = previousOverflowText;
@@ -1471,6 +1483,116 @@ public class Renderer : IDisposable
         }
     }
 
+    private sealed record BlockPicture(SKPicture Picture, float X, float Y, long Key);
+
+    private Dictionary<LayoutBox, BlockPicture> _blockPictures = new();
+    // Last recording's pictures, only set while the base chunk is being recorded.
+    private Dictionary<LayoutBox, BlockPicture>? _reusableBlocks;
+
+    /// <summary>Set before a base-chunk recording that follows an incremental
+    /// layout. Any other recording starts from nothing, because a repaint can
+    /// change pixels without changing anything the block key sees.</summary>
+    internal bool KeepBlockPictures { get; set; }
+
+    /// <summary>Pixels per CSS pixel, so a moved picture stays on the grid.</summary>
+    internal float BlockSnapScale { get; set; } = 1f;
+
+    internal void DropBlockPictures()
+    {
+        foreach (var block in _blockPictures.Values)
+            block.Picture.Dispose();
+        _blockPictures.Clear();
+        KeepBlockPictures = false;
+    }
+
+    private bool TryPaintCachedBlock(SkiaRenderContext g, LayoutBox block, FontCache fonts,
+        ImageCache images, DomElement? hoveredElement, bool blinkVisible,
+        DomElement? focusedElement, bool skipAnimatedContent, bool skipAnimatedImages,
+        bool skipFixedPositioned)
+    {
+        if (BlockKey(block, images, hoveredElement, focusedElement) is not { } key)
+            return false;
+
+        float dx = 0f, dy = 0f;
+        BlockPicture? cached = null;
+        if (_reusableBlocks!.Remove(block, out var previous))
+        {
+            dx = block.X - previous.X;
+            dy = block.Y - previous.Y;
+            if (previous.Key == key && OnPixelGrid(dx) && OnPixelGrid(dy))
+                cached = previous;
+            else
+                previous.Picture.Dispose();
+        }
+
+        if (cached == null)
+        {
+            using var timing = Retro96.DebugLog.Time("rec-block");
+            var bounds = SKRect.Create(block.BorderRect.X, block.BorderRect.Y,
+                block.BorderRect.Width, block.BorderRect.Height);
+            bounds.Union(CompositedPageCache.SubtreeBounds(block));
+            bounds.Inflate(128f, 128f);
+            using var recorder = new SKPictureRecorder();
+            using (var blockContext = new SkiaRenderContext(recorder.BeginRecording(bounds)))
+                PaintBox(blockContext, block, fonts, images, hoveredElement, blinkVisible,
+                    focusedElement, skipAnimatedContent, skipAnimatedImages, skipFixedPositioned);
+            cached = new BlockPicture(recorder.EndRecording(), block.X, block.Y, key);
+            dx = dy = 0f;
+        }
+
+        _blockPictures[block] = cached;
+        int state = g.Save();
+        g.Canvas.Translate(dx, dy);
+        g.Canvas.DrawPicture(cached.Picture);
+        g.Canvas.RestoreToCount(state);
+        return true;
+
+        bool OnPixelGrid(float delta) =>
+            Math.Abs(delta * BlockSnapScale - MathF.Round(delta * BlockSnapScale)) < 0.01f;
+    }
+
+    /// <summary>Fingerprint of everything in a block that can change while the
+    /// box objects survive, or null when the block paints in a way a stored
+    /// picture cannot reproduce.</summary>
+    private long? BlockKey(LayoutBox block, ImageCache images,
+        DomElement? hoveredElement, DomElement? focusedElement)
+    {
+        var hash = new HashCode();
+        foreach (var box in block.Descendants().Prepend(block))
+        {
+            if (_deferredStackedBoxes?.Contains(box) == true ||
+                _deferredOverflowTextBoxes?.Contains(box) == true ||
+                box.BoxType == BoxType.Frame || IsAnimatedImageBox(box, images))
+                return null;
+
+            var element = box.Element;
+            var style = element?.Style;
+            if (element != null &&
+                (element.TagName is "img" or "marquee" or "blink" or
+                     "input" or "select" or "textarea" or "button" ||
+                 element.IsCompositedLayer || IsAnimatedSubtree(element)))
+                return null;
+            if (style != null &&
+                (style.Position != PositionValue.Static ||
+                 style.Overflow != OverflowValue.Visible ||
+                 style.Filters.Count > 0 || style.TransitionDuration > 0f ||
+                 !string.IsNullOrEmpty(style.BackgroundImage)))
+                return null;
+
+            // A restyle hands the element a new style object.
+            hash.Add(style);
+            hash.Add(box.StyleOverride);
+            hash.Add(box.TextRun);
+            hash.Add(box.X - block.X);
+            hash.Add(box.Y - block.Y);
+            hash.Add(box.Width);
+            hash.Add(box.Height);
+            hash.Add(element != null && element == hoveredElement);
+            hash.Add(element != null && element == focusedElement);
+        }
+        return hash.ToHashCode();
+    }
+
     private void PaintBoxCore(SkiaRenderContext g, LayoutBox box, FontCache fonts,
                               ImageCache images, DomElement? hoveredElement,
                               bool blinkVisible, DomElement? focusedElement = null,
@@ -1604,10 +1726,18 @@ public class Renderer : IDisposable
         if (clipsChildren && _clippedPaintDepth++ == 0)
             _cullBounds.Clear();
 
+        bool reuseBlocks = _reusableBlocks != null && !clipsChildren &&
+            box.Element?.TagName == "body";
+
         foreach (var child in PaintOrder(box))
         {
             if (_clippedPaintDepth > 0 && CullBounds(child) is { } bounds &&
                 g.Canvas.QuickReject(bounds))
+                continue;
+
+            if (reuseBlocks && TryPaintCachedBlock(g, child, fonts, images, hoveredElement,
+                    blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                    skipFixedPositioned))
                 continue;
 
             // FIX: one bad subtree used to abort every sibling after it

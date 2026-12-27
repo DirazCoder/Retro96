@@ -4272,6 +4272,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
+            _rootCompositor?.KeepBlocksOnNextRecord();
             DiscardRootTiles(incrementalRects);
             _documentContentExtentDirty = true;
             _rootDynamicEmbedsCached = false;

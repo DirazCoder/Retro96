@@ -302,6 +302,7 @@ public sealed class CompositedPageCache : IDisposable
         _lastBaseExtent = SKRect.Empty;
         _changedAreas.Clear();
         _lastFrameLayerAreas.Clear();
+        _renderer.DropBlockPictures();
     }
 
     // ── move accounting ───────────────────────────────────────────────
@@ -633,7 +634,15 @@ public sealed class CompositedPageCache : IDisposable
     /// <summary>Forces every chunk to re-record on the next frame. The chunk
     /// keys stop partway through large pages, so a restyle can go unnoticed.
     /// The caller must discard the tiles it changed.</summary>
-    public void MarkContentStale() => _contentStale = true;
+    public void MarkContentStale()
+    {
+        _contentStale = true;
+        _renderer.DropBlockPictures();
+    }
+
+    /// <summary>Lets the next base recording reuse unchanged blocks. Only for
+    /// repaints caused by an incremental layout.</summary>
+    public void KeepBlocksOnNextRecord() => _renderer.KeepBlockPictures = true;
 
     /// <summary>Records a paint-only restyle of an element (the
     /// twinkling-star pattern). Frequently restyled elements get promoted
@@ -680,6 +689,7 @@ public sealed class CompositedPageCache : IDisposable
         ArgumentNullException.ThrowIfNull(document);
 
         _rasterZoom = zoom > 0.01f ? zoom : 1f;
+        _renderer.BlockSnapScale = _rasterZoom;
         _frameCount++;
         _changedAreas.Clear();
         _lastFrameLayerAreas.Clear();
