@@ -8093,6 +8093,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void CloseMenusOnScroll()
     {
         if (_contextMenus.Count == 0) return;
+        if (InvokeRequired)
+        {
+            BeginInvoke(CloseMenusOnScroll);
+            return;
+        }
         var menus = _contextMenus.ToArray();
         _contextMenus.Clear();
         foreach (var menu in menus)
@@ -13114,6 +13119,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void ShowContextMenu(System.Drawing.Point clientPoint)
     {
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => ShowContextMenu(clientPoint));
+            return;
+        }
+
         float x = clientPoint.X / EffectiveZoom + PaintScrollX;
         float y = clientPoint.Y / EffectiveZoom + PaintScrollY;
         _contextElement = _rootBox != null ? HitTestElement(_rootBox, x, y) : null;
@@ -14609,6 +14620,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void ShowSelectDropdown(DomElement select, JsInterpreter? js, FrameView? frameView = null)
     {
+        // Clicks run on the engine thread, which has no message loop: a popup
+        // created there paints but never gets input.
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => ShowSelectDropdown(select, js, frameView));
+            return;
+        }
+
         var options = select.Descendants()
             .OfType<DomElement>()
             .Where(o => o.TagName == "option")
@@ -14665,10 +14684,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 BeginInvoke((Action)(() =>
                 {
                     if (index < 0 || index >= options.Count || menu.IsDisposed) return;
-                    options[index].SetAttr("selected", selected ? "" : null);
-                    js?.FireEvent(select, "onchange");
-                    RequestRerender();
                     menu.Close(ToolStripDropDownCloseReason.ItemClicked);
+                    RunOnEngine(() =>
+                    {
+                        options[index].SetAttr("selected", selected ? "" : null);
+                        js?.FireEvent(select, "onchange");
+                        RequestRerender();
+                    });
                 }));
             };
             optionList = checkedList;
@@ -14793,11 +14815,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         void ApplySelectedOption(int index)
         {
             if (index < 0 || index >= options.Count) return;
-            foreach (var opt in options)
-                opt.SetAttr("selected", ReferenceEquals(opt, options[index]) ? "" : null);
-            js?.FireEvent(select, "onchange");
-            RequestRerender();
             menu.Close(ToolStripDropDownCloseReason.ItemClicked);
+            RunOnEngine(() =>
+            {
+                foreach (var opt in options)
+                    opt.SetAttr("selected", ReferenceEquals(opt, options[index]) ? "" : null);
+                js?.FireEvent(select, "onchange");
+                RequestRerender();
+            });
         }
 
         var anchorRoot = frameView != null ? frameView.RootBox : _rootBox;
