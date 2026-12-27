@@ -3956,7 +3956,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _frames[frameBox] = view;
         UpdateFrameMetrics(frameBox, view);
         CheckAndStartTimers();
-        Invalidate();
+        // Invalidate alone would redraw the last published frame.
+        RequestRerender();
     }
 
     private void InvalidateFrameDisplayList(FrameView view)
@@ -4334,7 +4335,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         ArgumentNullException.ThrowIfNull(childView);
         UpdateFrameMetrics(childBox, childView);
         InvalidateFrameDisplayList(childView);
-        Invalidate();
+        // The parents’ pictures include this frame, so they need recording again too.
+        RequestRerender();
     }
 
     // ─────────────────────────────────────────────────────────────────────
