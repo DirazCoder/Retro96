@@ -490,7 +490,10 @@ public partial class Form1 : Form
         StartPosition = FormStartPosition.CenterScreen;
         FormClosing += (s, e) =>
         {
-            _canvas.FireUnload();
+            // window_onunload is page script: run it ON the engine as the
+            // engine's last batch, then shut down. Order matters: script
+            // first (it may save state), cancel+join after.
+            _canvas.RunEngineWork(() => _canvas.FireUnload());
             if (IsWelcomeUrl(_currentPageUrl))
             {
                 _settings.WelcomeDismissed = true;
