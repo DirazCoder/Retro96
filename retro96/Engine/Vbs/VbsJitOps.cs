@@ -303,6 +303,7 @@ internal static class VbsJitOps
         state.Cmp = stepNum >= 0 ? "<=" : ">=";
         state.Control!.Value = from;
         state.Initialized = true;
+        state.ClassifyFast(from, to, step);
     }
 
     /// <summary>ForCmp returns true when the loop should EXIT.</summary>
@@ -312,6 +313,8 @@ internal static class VbsJitOps
         var state = f.Loops[site];
         if (!state.Initialized)
             return true;
+        if (state.TryFastCmp(out bool fastExit))
+            return fastExit;
         var cont = VbsOps.Compare(state.Control!.Value, state.To, state.Cmp);
         return cont.Type != VbVarType.Boolean || !cont.AsBoolean();
     }
@@ -332,6 +335,11 @@ internal static class VbsJitOps
             }
             throw notInitialized;
         }
+        // fast path first (classified integral/double loops step raw);
+        // the generic tail is ForAdvance — Add with the error attributed
+        // to the Next line (checked against cscript).
+        if (state.TryFastStep())
+            return false;
         state.Control!.Value = VbsOps.ForAdvance(
             state.Control.Value, state.Step, f.Code.LoopSites[site].NextLine);
         return false;
@@ -398,6 +406,50 @@ internal static class VbsJitOps
     /// <summary>VbsVariant.MathIntegralValue is internal on the struct —
     /// public wrapper for the JIT's emitted IL.</summary>
     public static long MathIntegralValue(in VbsVariant v) => v.MathIntegralValue();
+
+    // ── guarded double fast paths (emitter bridges) ─────────────────────
+    // Each guard admits exactly the operand pairs for which the raw
+    // conversion below is IDENTICAL to VbsOps' ToDoubleMath-based arms —
+    // a guard miss simply falls back to the shared helper, so behaviour
+    // can never diverge from the reference operator layer.
+
+    /// <summary>Exactly Double (Single deliberately excluded).</summary>
+    public static bool IsDouble(in VbsVariant v) => v.Type == VbVarType.Double;
+
+    /// <summary>True when the pair takes the raw-double arithmetic path
+    /// (Add/Sub/Mul/Div): at least one side exactly Double, the other
+    /// Double or an integral subtype. This is exactly the operand set for
+    /// which VbsOps' Double arm returns Of(raw(l) OP raw(r)).</summary>
+    public static bool IsDoubleArithPair(in VbsVariant l, in VbsVariant r) =>
+        (IsDouble(l) && (IsDouble(r) || r.IsIntegralSubtype)) ||
+        (IsDouble(r) && (IsDouble(l) || l.IsIntegralSubtype));
+
+    /// <summary>True when both sides carry numeric inline payloads and at
+    /// least one is Single/Double — the comparison fast path. VbsOps'
+    /// double-raw and general arms both compare ToDoubleMath of the two
+    /// sides (NaN: only &lt;&gt; is true), which for these types is the
+    /// raw value.</summary>
+    public static bool IsDoubleCmpPair(in VbsVariant l, in VbsVariant r) =>
+        (l.HasDoubleRaw || r.HasDoubleRaw) &&
+        (l.HasDoubleRaw || l.IsIntegralSubtype) &&
+        (r.HasDoubleRaw || r.IsIntegralSubtype);
+
+    /// <summary>True when both sides carry numeric inline payloads
+    /// (integral, Single or Double) — the Math.Pow fast path; VbsOps.Power
+    /// is Math.Pow over ToDoubleMath for every numeric pair.</summary>
+    public static bool IsNumericRawPair(in VbsVariant l, in VbsVariant r) =>
+        (l.HasDoubleRaw || l.IsIntegralSubtype) &&
+        (r.HasDoubleRaw || r.IsIntegralSubtype);
+
+    /// <summary>Raw double for the guarded fast paths — Single/Double
+    /// payloads exactly as stored, integral as MathIntegralValue.
+    /// Identical to ToDoubleMath for every type the guards above admit.</summary>
+    public static double ToDoubleRaw(in VbsVariant v) =>
+        v.HasDoubleRaw ? v.RawDouble : v.MathIntegralValue();
+
+    /// <summary>VbsVariant.FromRawDouble is internal on the struct —
+    /// public wrapper for the emitted IL.</summary>
+    public static VbsVariant FromRawDouble(double v) => VbsVariant.FromRawDouble(v);
 
     /// <summary>Pushes a variant onto the frame's operand stack (JIT
     /// helper).</summary>

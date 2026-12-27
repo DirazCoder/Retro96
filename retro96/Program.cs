@@ -13,13 +13,16 @@ static class Program
         // the isolated plugin worker.
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-        // The shipped browser runs the JIT tier everywhere (bytecode VM
-        // underneath, unboxed loop regions + inline caches on top), falling
-        // back to the bytecode VM only when the runtime refuses dynamic
-        // code, and honouring an explicit RETRO96_JS_TIER override. Applied
-        // before any host process (browser or plugin worker) can touch the
-        // engine so no page-facing subsystem starts on the reference tier.
+        // The shipped browser runs the fast tiers everywhere: the JS
+        // engine and the VBScript engine both start on their JIT tier
+        // (bytecode VM underneath, hot-procedure compilation on top),
+        // falling back to the bytecode VM only when the runtime refuses
+        // dynamic code, and honouring an explicit RETRO96_JS_TIER /
+        // RETRO96_VBS_TIER override. Applied before any host process
+        // (browser or plugin worker) can touch either engine so no
+        // page-facing subsystem starts on the reference tier.
         Engine.Js.JsEngineOptions.ApplyShellDefaults();
+        Engine.Vbs.VbsTierOptions.ApplyShellDefaults();
 
         if (Retro96.Plugins.PluginSandboxWorker.IsInvocation(args))
         {
@@ -71,6 +74,7 @@ static class Program
         Application.SetCompatibleTextRenderingDefault(false);
 
         WarmUpJit();
+        WarmUpVbsJit();
 
         try
         {
@@ -128,6 +132,50 @@ static class Program
         {
             // Only a speed-up: the browser must still start if it fails.
             DebugLog.WriteException("JIT warm-up", ex);
+        }
+    }
+
+    // Same idea for the VBScript engine: the first hot procedure on the
+    // first page would otherwise pay for .NET JIT-compiling the IL emitter,
+    // the tier plumbing and the invoked helpers. One small procedure run
+    // hot here crosses the threshold (call count plus loop back-edges)
+    // with the shapes pages actually use — integral and double arithmetic,
+    // locals, a branch with Exit Do and a global write — so the compile and
+    // the fast paths settle before any page loads. Like the JS warm-up it
+    // must run on the startup thread: the engine's tier state is
+    // process-wide.
+    private static void WarmUpVbsJit()
+    {
+        if (!Engine.Vbs.VbsTierOptions.JitEnabled) return;
+
+        const string hotLoop = @"
+            Dim total
+            total = 0
+            Function Retro96VbsJitWarmUp()
+                Dim i, j, x, y
+                For i = 1 To 31
+                    x = 0
+                    j = 0
+                    Do While j < 50
+                        y = x * x
+                        If y > 4 Then Exit Do
+                        x = x + 1
+                        total = total + 1
+                        j = j + 1
+                    Loop
+                Next
+                Retro96VbsJitWarmUp = total
+            End Function
+            Retro96VbsJitWarmUp()";
+
+        try
+        {
+            Engine.Vbs.VbsEngine.Run(hotLoop, new Engine.Vbs.SandboxedVbsHost());
+        }
+        catch (Exception ex)
+        {
+            // Only a speed-up: the browser must still start if it fails.
+            DebugLog.WriteException("VBS JIT warm-up", ex);
         }
     }
 }

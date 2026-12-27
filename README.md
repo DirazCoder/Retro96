@@ -11,6 +11,8 @@ The browser is about 102,000 lines of C#, roughly 72,000 of them in the engine (
 - HTML 4.01, CSS2 and DOM Level 1
 - Frames, iframes, table layouts, `<font>`, `<marquee>` and `<blink>`
 - JavaScript 1.3 / JScript 5.0 (ES3) with a JIT compiler, and VBScript 5.0
+  with the same tiered design: a tree-walking reference interpreter, a
+  bytecode VM and a JIT for hot procedures
 - The IE5 DHTML object model and the Netscape 4.7 layer model
 - HTTP and HTTPS, with cookies and caching
 - Bookmarks, history, downloads, find, zoom and MIDI playback
@@ -53,9 +55,9 @@ network -> HTML/CSS parse -> DOM + scripts -> style -> layout -> SKPicture displ
 
 **Caches.** Fonts, decoded images (duplicate requests are merged, failures back off) and HTTP responses (LRU, 128 entries or 16 MB).
 
-**Scripting.** JavaScript has three tiers: a tree-walking reference interpreter, a bytecode VM and a JIT. The browser uses the JIT by default.
+**Scripting.** Both engines have three tiers: a tree-walking reference interpreter, a bytecode VM and a JIT (the VM plus per-procedure IL for hot code — call and loop back-edge counting with on-stack replacement, guarded inline fast paths for integral and double arithmetic, and auto-tier refusals that keep shapes the walker wins on the reference tier). The browser uses the JIT for both by default; the interpreter stays the engine default so the differential test suites keep their reference baseline.
 
-To rule out an optimisation while debugging, set `RETRO96_INCREMENTAL_LAYOUT=0`, `RETRO96_COMPOSITE_LAYERS=0` or `RETRO96_JS_TIER=interpreter`.
+To rule out an optimisation while debugging, set `RETRO96_INCREMENTAL_LAYOUT=0`, `RETRO96_COMPOSITE_LAYERS=0`, `RETRO96_JS_TIER=interpreter` or `RETRO96_VBS_TIER=interpreter`. The VBScript hot-procedure threshold can be tuned with `RETRO96_VBS_JIT_THRESHOLD` (1 = compile on first call).
 
 ## Building
 

@@ -76,12 +76,18 @@ public static class VbsTierOptions
     /// baseline unless they opt in.</summary>
     public static void ApplyShellDefaults()
     {
-        if (!string.IsNullOrEmpty(Getenv("RETRO96_VBS_TIER"))) return;
-        if (_tier.HasValue) return;
+        if (_shellDefaultsApplied) return;
+        _shellDefaultsApplied = true;
+        if (!string.IsNullOrEmpty(Getenv("RETRO96_VBS_TIER")))
+            return;   // explicit override wins, whatever it says
+        if (_tier.HasValue)
+            return;   // the host set a tier programmatically before startup
         _tier = System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported
             ? VbsExecutionTier.Jit
             : VbsExecutionTier.Bytecode;
     }
+
+    private static bool _shellDefaultsApplied;
 
     private static VbsExecutionTier ParseTier(string? value)
     {

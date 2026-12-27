@@ -198,12 +198,17 @@ public sealed partial class VbsRandomDifferentialTests
         }
     }
 
-    private static (string Output, string Err) Execute(VbsExecutionTier tier, string source)
+    private static (string Output, string Err) Execute(VbsExecutionTier tier, string source) =>
+        Execute(tier, source, 1);
+
+    private static (string Output, string Err) Execute(VbsExecutionTier tier, string source,
+        int jitThreshold)
     {
         var host = new RecordingHost();
         var savedTier = VbsTierOptions.ExecutionTier;
+        var savedThreshold = VbsTierOptions.JitHotThreshold;
         VbsTierOptions.ExecutionTier = tier;
-        VbsTierOptions.JitHotThreshold = 1;
+        VbsTierOptions.JitHotThreshold = jitThreshold;
         try
         {
             var script = VbsEngine.Compile(source);
@@ -229,6 +234,7 @@ public sealed partial class VbsRandomDifferentialTests
         finally
         {
             VbsTierOptions.ExecutionTier = savedTier;
+            VbsTierOptions.JitHotThreshold = savedThreshold;
         }
     }
 
@@ -256,13 +262,15 @@ public sealed partial class VbsRandomDifferentialTests
             var baseline = Execute(VbsExecutionTier.Interpreter, source);
             var bytecode = Execute(VbsExecutionTier.Bytecode, source);
             var jit = Execute(VbsExecutionTier.Jit, source);
-            if (baseline != bytecode || baseline != jit)
+            var jit64 = Execute(VbsExecutionTier.Jit, source, 64);   // production threshold: refusals + OSR routing
+            if (baseline != bytecode || baseline != jit || baseline != jit64)
             {
                 failures.Add(
                     $"seed {seed} diverged:\n{source}\n" +
                     $"interp:    [{baseline.Output}] err=[{baseline.Err}]\n" +
                     $"bytecode:  [{bytecode.Output}] err=[{bytecode.Err}]\n" +
-                    $"jit:       [{jit.Output}] err=[{jit.Err}]");
+                    $"jit:       [{jit.Output}] err=[{jit.Err}]\n" +
+                    $"jit@64:    [{jit64.Output}] err=[{jit64.Err}]");
                 if (failures.Count >= 3) break;
             }
         }

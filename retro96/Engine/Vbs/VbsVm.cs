@@ -231,22 +231,14 @@ internal sealed class VbsVm
         while (true)
         {
             ExceptionDispatchInfo? unhandled = null;
+            VbsJitEntry? transfer = null;
+            var completed = false;
             try
             {
                 ExecuteLoop(f);
-                var transfer = _jitTransfer;
-                if (transfer != null)
-                {
-                    // OSR: a loop back-edge crossed the threshold; the frame
-                    // continues in compiled code from the loop head.
-                    _jitTransfer = null;
-                    System.Threading.Interlocked.Increment(ref VbsJit.StatOsr);
-                    RunJitLoop(f, transfer);
-                    return;
-                }
-                UnwindWith(f);
-                ReleaseFrame(f);
-                return;
+                transfer = _jitTransfer;
+                _jitTransfer = null;
+                completed = true;
             }
             catch (Exception ex)
             {
@@ -260,6 +252,22 @@ internal sealed class VbsVm
             }
             // thrown outside the catch so nested frames do not stack up handlers
             unhandled?.Throw();
+            if (!completed)
+                continue;
+            if (transfer != null)
+            {
+                // OSR: a loop back-edge crossed the threshold; the frame
+                // continues in compiled code from the loop head. RunJitLoop
+                // is OUTSIDE the try on purpose: its unhandled-exception
+                // path has already dispatched (or released the frame and
+                // rethrown), so this frame must not be dispatched again.
+                System.Threading.Interlocked.Increment(ref VbsJit.StatOsr);
+                RunJitLoop(f, transfer);
+                return;
+            }
+            UnwindWith(f);
+            ReleaseFrame(f);
+            return;
         }
     }
 
@@ -749,6 +757,7 @@ internal sealed class VbsVm
                     state.Cmp = stepNum >= 0 ? "<=" : ">=";
                     state.Control!.Value = from;
                     state.Initialized = true;
+                    state.ClassifyFast(from, to, step);
                     break;
                 }
                 case VbsOp.ForCmp:
@@ -758,6 +767,21 @@ internal sealed class VbsVm
                     if (!state.Initialized)
                     {
                         next = I32(code, pc + 2);
+                        break;
+                    }
+                    if (VbsTierOptions.JitEnabled)
+                    {
+                        var entry = f.Code.JitEntry ?? _interp.BumpHot(f.Code);
+                        if (entry != null)
+                        {
+                            f.Pc = opPc;
+                            _jitTransfer = entry;
+                            return;
+                        }
+                    }
+                    if (false && state.TryFastCmp(out bool fastExit))
+                    {
+                        if (fastExit) next = I32(code, pc + 2);
                         break;
                     }
                     var cont = VbsOps.Compare(state.Control!.Value, state.To, state.Cmp);
@@ -783,8 +807,12 @@ internal sealed class VbsVm
                         }
                         throw notInitialized;
                     }
-                    state.Control!.Value = VbsOps.ForAdvance(
-                        state.Control.Value, state.Step, f.Code.LoopSites[U16(code, pc)].NextLine);
+                    // classified loops step raw; the generic tail is
+                    // ForAdvance — Add with the error on the Next line
+                    if (!state.TryFastStep())
+                        state.Control!.Value = VbsOps.ForAdvance(
+                            state.Control.Value, state.Step,
+                            f.Code.LoopSites[U16(code, pc)].NextLine);
                     break;
                 }
                 case VbsOp.ForEachInit:

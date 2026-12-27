@@ -31,13 +31,16 @@ public sealed partial class VbsDifferentialTests : IDisposable
     }
 
     private static (string Output, string Err, string Globals) Execute(
-        VbsExecutionTier tier, string source)
+        VbsExecutionTier tier, string source) => Execute(tier, source, 1);
+
+    private static (string Output, string Err, string Globals) Execute(
+        VbsExecutionTier tier, string source, int jitThreshold)
     {
         var host = new RecordingHost();
         var savedTier = VbsTierOptions.ExecutionTier;
         var savedThreshold = VbsTierOptions.JitHotThreshold;
         VbsTierOptions.ExecutionTier = tier;
-        VbsTierOptions.JitHotThreshold = 1;
+        VbsTierOptions.JitHotThreshold = jitThreshold;
         try
         {
         var script = VbsEngine.Compile(source);
@@ -255,6 +258,30 @@ WScript.Echo F & "":"" & g",
     }
 
     [Fact]
+    public void AllCasesMatchOnTheJitTierAtTheProductionThreshold()
+    {
+        // The shipped browser runs the JIT tier with the default hot
+        // threshold (64), where the auto-tier refusals engage — tiny and
+        // call-forwarding bodies route back to the reference walker
+        // (RunOnAst), one-shots stay on the VM, and hot loops OSR. The
+        // threshold-1 sweep above compiles everything; this one covers the
+        // routing the shell actually runs.
+        var failures = new List<string>();
+        foreach (var source in Cases)
+        {
+            var baseline = Execute(VbsExecutionTier.Interpreter, source);
+            var jit = Execute(VbsExecutionTier.Jit, source, 64);
+            if (baseline != jit)
+                failures.Add(
+                    $"--- case ---\n{source}\n" +
+                    $"interpreter: out=[{baseline.Output}] err=[{baseline.Err}]\n" +
+                    $"jit@64:      out=[{jit.Output}] err=[{jit.Err}]");
+        }
+        Assert.True(failures.Count == 0,
+            $"{failures.Count} jit@64 differential failures:\n" + string.Join("\n", failures));
+    }
+
+    [Fact]
     public void BytecodeTierActuallyCompiles()
     {
         VbsTierOptions.ExecutionTier = VbsExecutionTier.Bytecode;
@@ -296,6 +323,68 @@ WScript.Echo F(3)",
             $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns}");
         Assert.True(VbsJit.StatCompiledRuns >= 1, "JIT never ran");
         Assert.Contains("15250", host.Lines);   // F(3) = sum(3i+1) i=1..100
+    }
+
+    [Fact]
+    public void ShapeRefusedHotBodiesRunOnTheReferenceWalker()
+    {
+        // At the production threshold, the auto-tier refuses shapes the AST
+        // walker wins (tiny bodies) and routes them back from the VM to the
+        // reference walker (RunOnAst). The hot caller stays compiled; the
+        // tiny callees (Bump/Twice, called 200x -> hot -> refused) run on
+        // the walker, and the observable result must match the interpreter
+        // exactly.
+        const string source = @"Sub Bump(x, y, z)
+  x = x + 1
+  y = y + 2
+End Sub
+Function Twice(n)
+  n = n + 10
+  Twice = n * 2
+End Function
+Function Bench
+  Dim i, a, b, c, t
+  a = 0
+  b = 0
+  c = 0
+  t = 0
+  For i = 1 To 200
+    Bump a, b, c
+    t = t + Twice(a) + c
+  Next
+  Bench = t
+End Function
+WScript.Echo Bench";
+
+        var expected = Execute(VbsExecutionTier.Interpreter, source);
+
+        var savedTier = VbsTierOptions.ExecutionTier;
+        var savedThreshold = VbsTierOptions.JitHotThreshold;
+        VbsTierOptions.ExecutionTier = VbsExecutionTier.Jit;
+        VbsTierOptions.JitHotThreshold = 64;   // production threshold
+        VbsJit.ResetStats();
+        VbsCompileStats.Reset();
+        try
+        {
+            var host = new RecordingHost();
+            using var session = VbsSession.Create(source, host,
+                new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+            session.Run();
+
+            Assert.Contains("442200", host.Lines);
+            Assert.Equal(expected.Output, string.Join("\n", host.Lines));
+
+            // the callees were refused for the walker-favoured shape and
+            // the hot caller compiled
+            Assert.Contains(VbsCompileStats.Refusals.Keys,
+                k => k.Contains("AST walker wins", StringComparison.OrdinalIgnoreCase));
+            Assert.True(VbsJit.StatCompiled >= 1, "the hot caller did not compile");
+        }
+        finally
+        {
+            VbsTierOptions.ExecutionTier = savedTier;
+            VbsTierOptions.JitHotThreshold = savedThreshold;
+        }
     }
 
     [Fact]

@@ -417,11 +417,13 @@ public sealed partial class VbsInterpreter
     /// enabled and hot (calls + loop back-edges against the threshold),
     /// else the bytecode VM when enabled and compilable, else the AST
     /// walker. Near-empty bodies stay on the AST — the VM frame machinery
-    /// costs more than an empty statement list, so the faster tier wins.</summary>
+    /// costs more than an empty statement list, so the faster tier wins.
+    /// A body the JIT refused for a shape the walker wins (tiny,
+    /// call-forwarding) is routed back to the AST from its next entry.</summary>
     private void RunProcedureBody(VbsProcedure proc, VbsFrame frame)
     {
         if (VbsTierOptions.BytecodeEnabled && GetCompiledCode(proc) is { } code &&
-            code.Code.Length > 8)
+            code.Code.Length > 8 && !code.RunOnAst)
         {
             if (VbsTierOptions.JitEnabled && BumpHot(code) is { } entry)
             {

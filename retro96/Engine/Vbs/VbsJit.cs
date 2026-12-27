@@ -59,9 +59,11 @@ internal static class VbsJit
     }
 
     /// <summary>Procedures this small are not worth a DynamicMethod (the
-    /// compile costs more than the body ever will). Skipped in test mode
+    /// compile costs more than the body ever will) — the AST walker's
+    /// direct statement dispatch beats both the VM's per-op loop and the
+    /// JIT's entry/frame machinery at this size. Skipped in test mode
     /// (threshold 1) so differential tests compile everything.</summary>
-    internal const int MinCompilableCodeBytes = 24;
+    internal const int MinCompilableCodeBytes = 64;
 
     public static VbsJitEntry? GetOrCompile(VbsProcCode code)
     {
@@ -74,10 +76,12 @@ internal static class VbsJit
                 throw new VbsJitRefusalException("dynamic code not supported by the runtime");
             if (VbsTierOptions.JitHotThreshold != 1 && code.Code.Length < MinCompilableCodeBytes)
                 throw new VbsJitRefusalException(
-                    $"tiny body ({code.Code.Length} bytes) — the VM wins");
+                    $"tiny body ({code.Code.Length} bytes) — the AST walker wins",
+                    favorsAst: true);
             if (VbsTierOptions.JitHotThreshold != 1 && IsCallForwardingBody(code))
                 throw new VbsJitRefusalException(
-                    "call-forwarding body — the interpreter's call path is cheaper");
+                    "call-forwarding body — the interpreter's call path is cheaper",
+                    favorsAst: true);
             var entry = new Emitter(code).Emit();
             code.JitEntry = entry;
             System.Threading.Interlocked.Increment(ref StatCompiled);
@@ -87,6 +91,7 @@ internal static class VbsJit
         {
             code.JitTried = true;
             code.JitRefusal = ex.Message;
+            if (ex.FavorsAst) code.RunOnAst = true;
             VbsCompileStats.RecordRefusal(code.DebugName, ex.Message);
             System.Threading.Interlocked.Increment(ref StatRefused);
             return null;
@@ -103,7 +108,13 @@ internal static class VbsJit
 
     internal sealed class VbsJitRefusalException : Exception
     {
-        public VbsJitRefusalException(string reason) : base(reason) { }
+        /// <summary>True for refusals where the refusing shape runs faster
+        /// on the AST walker than on the VM (tiny / call-forwarding bodies)
+        /// — the procedure is routed back to the reference tier.</summary>
+        public bool FavorsAst { get; }
+
+        public VbsJitRefusalException(string reason, bool favorsAst = false) : base(reason) =>
+            FavorsAst = favorsAst;
     }
 
     /// <summary>True when a body's op mix is dominated by procedure calls
@@ -157,12 +168,15 @@ internal static class VbsJit
         private readonly LocalBuilder _v1;        // VbsVariant scratch
         private readonly LocalBuilder _vl;        // VbsVariant left
         private readonly LocalBuilder _vr;        // VbsVariant right
+        private readonly LocalBuilder _vdA;       // double scratch (cmp/pow)
+        private readonly LocalBuilder _vdB;       // double scratch (cmp)
         private readonly LocalBuilder _sum;       // long
         private readonly LocalBuilder _rec;       // VbsVmFrame.InvokeRecord
         private readonly LocalBuilder _cell;      // VbsCell
         private readonly LocalBuilder _slots;     // VbsCell?[]
         private readonly LocalBuilder _constsLocal;
         private readonly LocalBuilder _entryPc;
+        private readonly LocalBuilder _loopSt;      // VbsLoopState (inline For head/tail)
 
         private static readonly FieldInfo FiStack = typeof(VbsVmFrame).GetField(nameof(VbsVmFrame.Stack))!;
         private static readonly FieldInfo FiSp = typeof(VbsVmFrame).GetField(nameof(VbsVmFrame.Sp))!;
@@ -186,6 +200,44 @@ internal static class VbsJit
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.GetMethod!;
         private static readonly MethodInfo MiMathIntegral = typeof(VbsJitOps).GetMethod(
             nameof(VbsJitOps.MathIntegralValue))!;
+        private static readonly MethodInfo MiIsDoubleArithPair = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.IsDoubleArithPair))!;
+        private static readonly MethodInfo MiIsDoubleCmpPair = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.IsDoubleCmpPair))!;
+        private static readonly MethodInfo MiIsNumericRawPair = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.IsNumericRawPair))!;
+        private static readonly MethodInfo MiToDoubleRaw = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.ToDoubleRaw))!;
+        private static readonly MethodInfo MiFromRawDouble = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.FromRawDouble))!;
+        private static readonly MethodInfo MiIsDouble = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.IsDouble))!;
+        private static readonly MethodInfo MiPow = typeof(Math).GetMethod(nameof(Math.Pow))!;
+        private static readonly MethodInfo MiIsNaN = typeof(double).GetMethod(nameof(double.IsNaN))!;
+        private static readonly MethodInfo MiIsInf = typeof(double).GetMethod(nameof(double.IsInfinity))!;
+
+        // ── inline For head/tail (fast-kind integral loops) ─────────────
+        private static readonly System.Reflection.BindingFlags AllInst =
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic |
+            System.Reflection.BindingFlags.Instance;
+        private static readonly FieldInfo FiLoops = typeof(VbsVmFrame).GetField(nameof(VbsVmFrame.Loops))!;
+        private static readonly FieldInfo FiLpCtrl = typeof(VbsLoopState).GetField(nameof(VbsLoopState.Control), AllInst)!;
+        private static readonly FieldInfo FiLpInit = typeof(VbsLoopState).GetField(nameof(VbsLoopState.Initialized), AllInst)!;
+        private static readonly FieldInfo FiLpKind = typeof(VbsLoopState).GetField(nameof(VbsLoopState.FastKind), AllInst)!;
+        private static readonly FieldInfo FiLpAsc = typeof(VbsLoopState).GetField(nameof(VbsLoopState.FastAsc), AllInst)!;
+        private static readonly FieldInfo FiLpTo = typeof(VbsLoopState).GetField(nameof(VbsLoopState.FastTo), AllInst)!;
+        private static readonly FieldInfo FiLpStep = typeof(VbsLoopState).GetField(nameof(VbsLoopState.FastStep), AllInst)!;
+        private static readonly FieldInfo FiCountdown = typeof(VbsInterpreter).GetField("_checkCountdown", AllInst)!;
+        private static readonly MethodInfo MiVType = typeof(VbsVariant).GetProperty(nameof(VbsVariant.Type))!.GetMethod!;
+        private static readonly FieldInfo FiVRaw = typeof(VbsVariant).GetField("_raw", AllInst)!;
+        private static readonly MethodInfo MiCellGet = typeof(VbsCell).GetProperty(nameof(VbsCell.Value))!.GetMethod!;
+        private static readonly MethodInfo MiCellSet = typeof(VbsCell).GetProperty(nameof(VbsCell.Value))!.SetMethod!;
+        private static readonly MethodInfo MiTick = typeof(Emitter).GetMethod(nameof(TickHelper),
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        private static readonly MethodInfo MiForCmpExit = typeof(VbsJitOps).GetMethod(nameof(VbsJitOps.ForCmpExit))!;
+        private static readonly MethodInfo MiForStepExit = typeof(VbsJitOps).GetMethod(nameof(VbsJitOps.ForStepExit))!;
+        private static readonly MethodInfo MiTopPending = typeof(VbsVmFrame)
+            .GetProperty(nameof(VbsVmFrame.TopPending))!.GetMethod!;
 
         private readonly DynamicMethod _dm;
         private readonly MethodBuilder? _dumpMethod;
@@ -226,12 +278,15 @@ internal static class VbsJit
             _v1 = _il.DeclareLocal(typeof(VbsVariant));
             _vl = _il.DeclareLocal(typeof(VbsVariant));
             _vr = _il.DeclareLocal(typeof(VbsVariant));
+            _vdA = _il.DeclareLocal(typeof(double));
+            _vdB = _il.DeclareLocal(typeof(double));
             _sum = _il.DeclareLocal(typeof(long));
             _rec = _il.DeclareLocal(typeof(VbsVmFrame.InvokeRecord));
             _cell = _il.DeclareLocal(typeof(VbsCell));
             _slots = _il.DeclareLocal(typeof(VbsCell?[]));
             _constsLocal = _il.DeclareLocal(typeof(object?[]));
             _entryPc = _il.DeclareLocal(typeof(int));
+            _loopSt = _il.DeclareLocal(typeof(VbsLoopState));
         }
 
         private readonly TypeBuilder? _dumpType;
@@ -704,9 +759,14 @@ internal static class VbsJit
                 case VbsOp.InvokeGo:
                 {
                     SetPc(opPc);
+                    // f.TopPending — NOT the saved _rec local: a nested
+                    // invoke inside this one's argument expression pushed
+                    // and popped its own record since our prep, so the
+                    // innermost pending record is the one being dispatched.
                     _il.Emit(OpCodes.Ldarg_0);
                     _il.Emit(OpCodes.Ldarg_1);
-                    _il.Emit(OpCodes.Ldloc, _rec);
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Call, MiTopPending);
                     _il.Emit(OpCodes.Call, T.GetMethod(nameof(VbsJitOps.InvokeGo))!);
                     _il.Emit(OpCodes.Stloc, _v1);
                     PushLocal(_v1);
@@ -727,9 +787,11 @@ internal static class VbsJit
                 case VbsOp.InvokeMember:
                 {
                     SetPc(opPc);
+                    // f.TopPending (see InvokeGo — nested invokes clobber _rec)
                     _il.Emit(OpCodes.Ldarg_0);
                     _il.Emit(OpCodes.Ldarg_1);
-                    _il.Emit(OpCodes.Ldloc, _rec);
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Call, MiTopPending);
                     _il.Emit(OpCodes.Ldstr, NameAt(pc));
                     _il.Emit(OpCodes.Ldc_I4, (int)_buf[pc + 2]);
                     _il.Emit(OpCodes.Call, T.GetMethod(nameof(VbsJitOps.InvokeMember))!);
@@ -752,9 +814,11 @@ internal static class VbsJit
                 case VbsOp.InvokeWith:
                 {
                     SetPc(opPc);
+                    // f.TopPending (see InvokeGo — nested invokes clobber _rec)
                     _il.Emit(OpCodes.Ldarg_0);
                     _il.Emit(OpCodes.Ldarg_1);
-                    _il.Emit(OpCodes.Ldloc, _rec);
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Call, MiTopPending);
                     _il.Emit(OpCodes.Ldstr, NameAt(pc));
                     _il.Emit(OpCodes.Ldc_I4, (int)_buf[pc + 2]);
                     _il.Emit(OpCodes.Call, T.GetMethod(nameof(VbsJitOps.InvokeWithMember))!);
@@ -780,7 +844,13 @@ internal static class VbsJit
                     EmitCmp(_buf[pc]);
                     break;
                 case VbsOp.Div:
+                    SetPc(opPc);
+                    EmitDoubleDivide();
+                    break;
                 case VbsOp.Pow:
+                    SetPc(opPc);
+                    EmitPow();
+                    break;
                 case VbsOp.Concat:
                 case VbsOp.IsOp:
                 case VbsOp.AndOp:
@@ -928,7 +998,9 @@ internal static class VbsJit
                     // this entry is pointless — we are here.)
                     SetPc(opPc);
                     _il.Emit(OpCodes.Ldarg_0);
-                    _il.Emit(OpCodes.Call, typeof(Emitter).GetMethod(nameof(TickHelper))!);
+                    _il.Emit(OpCodes.Call, typeof(Emitter).GetMethod(nameof(TickHelper),
+                        System.Reflection.BindingFlags.NonPublic |
+                        System.Reflection.BindingFlags.Static)!);
                     _il.Emit(OpCodes.Br, _labels[I32(pc)]);
                     break;
                 case VbsOp.ExitProc:
@@ -966,21 +1038,15 @@ internal static class VbsJit
                 case VbsOp.ForCmp:
                 {
                     SetPc(opPc);
-                    _il.Emit(OpCodes.Ldarg_0);
-                    _il.Emit(OpCodes.Ldarg_1);
-                    _il.Emit(OpCodes.Ldc_I4, U16(pc));
-                    _il.Emit(OpCodes.Call, T.GetMethod(nameof(VbsJitOps.ForCmpExit))!);
-                    _il.Emit(OpCodes.Brtrue, _labels[I32(pc + 2)]);
+                    int site = U16(pc);
+                    EmitForCmp(site, _labels[I32(pc + 2)]);
                     break;
                 }
                 case VbsOp.ForStep:
                 {
                     SetPc(opPc);
-                    _il.Emit(OpCodes.Ldarg_0);
-                    _il.Emit(OpCodes.Ldarg_1);
-                    _il.Emit(OpCodes.Ldc_I4, U16(pc));
-                    _il.Emit(OpCodes.Call, T.GetMethod(nameof(VbsJitOps.ForStepExit))!);
-                    _il.Emit(OpCodes.Brtrue, _labels[I32(pc + 2)]);
+                    int site = U16(pc);
+                    EmitForStep(site, _labels[I32(pc + 2)]);
                     break;
                 }
                 case VbsOp.ForEachInit:
@@ -1033,10 +1099,13 @@ internal static class VbsJit
 
         private int I16(int at) => (short)(_buf[at] | (_buf[at + 1] << 8));
 
-        /// <summary>Integral Add/Sub/Mul: guarded inline checked arithmetic
-        /// with exact subtype promotion; the guard miss (and an arithmetic
+        /// <summary>Add/Sub/Mul: guarded inline checked arithmetic with
+        /// exact subtype promotion; the guard miss (and an arithmetic
         /// overflow of the CLR op) falls back to VbsOps, which raises the
-        /// proper VBScript error.</summary>
+        /// proper VBScript error. A second guard covers the Double shapes —
+        /// at least one operand exactly Double, the other Double or
+        /// integral — where VbsOps' Double arm is exactly
+        /// Of(raw(l) OP raw(r)).</summary>
         private void EmitIntegralArith(VbsOp op)
         {
             PeekTo(_vl, 2);
@@ -1044,14 +1113,17 @@ internal static class VbsJit
             SpAdd(-1);
             // leave result under (l, r): stack: [.., result]
 
-            // guards: both integral
+            var slow = _il.DefineLabel();
+            var tryDouble = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            // guard 1: both integral
             _il.Emit(OpCodes.Ldloca, _vl);
             _il.Emit(OpCodes.Call, MiIsIntegral);
-            var slow = _il.DefineLabel();
-            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Brfalse, tryDouble);
             _il.Emit(OpCodes.Ldloca, _vr);
             _il.Emit(OpCodes.Call, MiIsIntegral);
-            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Brfalse, tryDouble);
 
             var tryStart = _il.BeginExceptionBlock();
             _il.Emit(OpCodes.Ldloca, _vl);
@@ -1077,7 +1149,26 @@ internal static class VbsJit
             _il.EndExceptionBlock();
 
             _il.MarkLabel(fastDone);
-            var done = _il.DefineLabel();
+            _il.Emit(OpCodes.Br, done);
+
+            // guard 2: raw-double pair (one side Double, other Double/integral)
+            _il.MarkLabel(tryDouble);
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiIsDoubleArithPair);
+            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(op switch
+            {
+                VbsOp.Add => OpCodes.Add,
+                VbsOp.Sub => OpCodes.Sub,
+                _ => OpCodes.Mul,
+            });
+            _il.Emit(OpCodes.Call, MiFromRawDouble);
+            _il.Emit(OpCodes.Stloc, _v1);
             _il.Emit(OpCodes.Br, done);
 
             _il.MarkLabel(slow);
@@ -1107,6 +1198,8 @@ internal static class VbsJit
                 VbsOp.Add => nameof(VbsOps.Add),
                 VbsOp.Sub => nameof(VbsOps.Subtract),
                 VbsOp.Mul => nameof(VbsOps.Multiply),
+                VbsOp.Div => nameof(VbsOps.Divide),
+                VbsOp.Pow => nameof(VbsOps.Power),
                 VbsOp.IntDiv => nameof(VbsOps.IntDivide),
                 _ => nameof(VbsOps.Modulo),
             })!);
@@ -1157,24 +1250,129 @@ internal static class VbsJit
             _il.Emit(OpCodes.Stelem, typeof(VbsVariant));
         }
 
+        /// <summary>" / ": inline for the raw-double pair (one side exactly
+        /// Double, the other Double or integral — the operand set for which
+        /// VbsOps.Divide is Of(raw(l) / raw(r))); a zero divisor takes the
+        /// helper, which raises VBScript's error 11.</summary>
+        private void EmitDoubleDivide()
+        {
+            PeekTo(_vl, 2);
+            PeekTo(_vr, 1);
+            SpAdd(-1);
+
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiIsDoubleArithPair);
+            _il.Emit(OpCodes.Brfalse, slow);
+            // divisor == 0 -> slow (VbsOps raises error 11)
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Ldc_R8, 0.0);
+            _il.Emit(OpCodes.Beq, slow);
+
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Div);
+            _il.Emit(OpCodes.Call, MiFromRawDouble);
+            _il.Emit(OpCodes.Stloc, _v1);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            EmitSlowBinary(VbsOp.Div);
+            _il.Emit(OpCodes.Stloc, _v1);
+
+            _il.MarkLabel(done);
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldfld, FiStack);
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldfld, FiSp);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Sub);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            _il.Emit(OpCodes.Stelem, typeof(VbsVariant));
+        }
+
+        /// <summary>" ^ ": inline Math.Pow for numeric inline payloads —
+        /// VbsOps.Power is exactly Math.Pow over ToDoubleMath for every
+        /// numeric pair. NaN/Infinity results take the helper, which raises
+        /// VBScript's error 5 / error 6.</summary>
+        private void EmitPow()
+        {
+            PeekTo(_vl, 2);
+            PeekTo(_vr, 1);
+            SpAdd(-1);
+
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiIsNumericRawPair);
+            _il.Emit(OpCodes.Brfalse, slow);
+
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Call, MiPow);
+            _il.Emit(OpCodes.Stloc, _vdA);
+            // NaN -> error 5, Infinity -> error 6 — via the helper
+            _il.Emit(OpCodes.Ldloc, _vdA);
+            _il.Emit(OpCodes.Call, MiIsNaN);
+            _il.Emit(OpCodes.Brtrue, slow);
+            _il.Emit(OpCodes.Ldloc, _vdA);
+            _il.Emit(OpCodes.Call, MiIsInf);
+            _il.Emit(OpCodes.Brtrue, slow);
+
+            _il.Emit(OpCodes.Ldloc, _vdA);
+            _il.Emit(OpCodes.Call, MiFromRawDouble);
+            _il.Emit(OpCodes.Stloc, _v1);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            EmitSlowBinary(VbsOp.Pow);
+            _il.Emit(OpCodes.Stloc, _v1);
+
+            _il.MarkLabel(done);
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldfld, FiStack);
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldfld, FiSp);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Sub);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            _il.Emit(OpCodes.Stelem, typeof(VbsVariant));
+        }
+
         private static readonly string[] CmpNames = { "=", "<>", "<", "<=", ">", ">=" };
 
-        /// <summary>Comparison: inline for both-integral and both-double;
-        /// VbsOps.Compare otherwise (which handles Null/string/NaN).</summary>
+        /// <summary>Comparison: inline for both-integral (long compare) and
+        /// the numeric raw-double shapes (both Single/Double, or one
+        /// Single/Double against an integral — VbsOps' arms all reduce to
+        /// comparing ToDoubleMath of the two sides, with NaN making only
+        /// &lt;&gt; true); VbsOps.Compare otherwise (Null/string/Date).</summary>
         private void EmitCmp(byte cmpOp)
         {
             PeekTo(_vl, 2);
             PeekTo(_vr, 1);
             SpAdd(-1);
 
+            var slow = _il.DefineLabel();
+            var tryDouble = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
             // both integral -> long compare
             _il.Emit(OpCodes.Ldloca, _vl);
             _il.Emit(OpCodes.Call, MiIsIntegral);
-            var slow = _il.DefineLabel();
-            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Brfalse, tryDouble);
             _il.Emit(OpCodes.Ldloca, _vr);
             _il.Emit(OpCodes.Call, MiIsIntegral);
-            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Brfalse, tryDouble);
 
             _il.Emit(OpCodes.Ldloca, _vl);
             _il.Emit(OpCodes.Call, MiMathIntegral);
@@ -1186,10 +1384,48 @@ internal static class VbsJit
             _il.Emit(OpCodes.Ldc_I4_1);
             _il.Emit(OpCodes.Call, MiOfBool);
             _il.Emit(OpCodes.Stloc, _v1);
-            var done = _il.DefineLabel();
             _il.Emit(OpCodes.Br, done);
             _il.MarkLabel(fastFalse);
             _il.Emit(OpCodes.Ldc_I4_0);
+            _il.Emit(OpCodes.Call, MiOfBool);
+            _il.Emit(OpCodes.Stloc, _v1);
+            _il.Emit(OpCodes.Br, done);
+
+            // numeric raw-double pair -> double compare (NaN: only <> true)
+            _il.MarkLabel(tryDouble);
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiIsDoubleCmpPair);
+            _il.Emit(OpCodes.Brfalse, slow);
+            _il.Emit(OpCodes.Ldloca, _vl);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Stloc, _vdA);
+            _il.Emit(OpCodes.Ldloca, _vr);
+            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+            _il.Emit(OpCodes.Stloc, _vdB);
+            var nanRes = _il.DefineLabel();
+            _il.Emit(OpCodes.Ldloc, _vdA);
+            _il.Emit(OpCodes.Call, MiIsNaN);
+            _il.Emit(OpCodes.Brtrue, nanRes);
+            _il.Emit(OpCodes.Ldloc, _vdB);
+            _il.Emit(OpCodes.Call, MiIsNaN);
+            _il.Emit(OpCodes.Brtrue, nanRes);
+            _il.Emit(OpCodes.Ldloc, _vdA);
+            _il.Emit(OpCodes.Ldloc, _vdB);
+            EmitCmpBranches(cmpOp, out var dTrue, out var dFalse);
+            _il.MarkLabel(dTrue);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Call, MiOfBool);
+            _il.Emit(OpCodes.Stloc, _v1);
+            _il.Emit(OpCodes.Br, done);
+            _il.MarkLabel(dFalse);
+            _il.Emit(OpCodes.Ldc_I4_0);
+            _il.Emit(OpCodes.Call, MiOfBool);
+            _il.Emit(OpCodes.Stloc, _v1);
+            _il.Emit(OpCodes.Br, done);
+            // NaN on either side: every comparison is false except <>
+            _il.MarkLabel(nanRes);
+            _il.Emit(cmpOp == 1 ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
             _il.Emit(OpCodes.Call, MiOfBool);
             _il.Emit(OpCodes.Stloc, _v1);
             _il.Emit(OpCodes.Br, done);
@@ -1247,6 +1483,159 @@ internal static class VbsJit
             }
         }
 
+        // ── inline For head/tail ────────────────────────────────────────
+        // For loops are the hot shape of era pages; their head (ForCmp) and
+        // tail (ForStep) run once per iteration. For the fast-kind integral
+        // loop (Integer/Long control — the overwhelmingly dominant form)
+        // both ops emit as raw IL: the tick countdown, the compare against
+        // the classified bound and the raw step-add, with zero calls. Any
+        // guard miss branches to the shared wrapper helper, which runs the
+        // exact generic logic (other integral subtypes, double loops,
+        // retyped controls, error 92 / overflow paths).
+
+        /// <summary>Inline countdown: `if (--i._checkCountdown <= 0)
+        /// TickHelper(i)` — the same cadence as Tick (the helper re-checks
+        /// and resets, so the budget is examined every 512 iterations).</summary>
+        private void EmitInlineTick()
+        {
+            var tickSlow = _il.DefineLabel();
+            var tickDone = _il.DefineLabel();
+            // i._checkCountdown = i._checkCountdown - 1;
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Ldfld, FiCountdown);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Sub);
+            _il.Emit(OpCodes.Stfld, FiCountdown);
+            // if (i._checkCountdown <= 0) TickHelper(i);
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Ldfld, FiCountdown);
+            _il.Emit(OpCodes.Ldc_I4_0);
+            _il.Emit(OpCodes.Ble, tickSlow);
+            _il.Emit(OpCodes.Br, tickDone);
+            _il.MarkLabel(tickSlow);
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Call, MiTick);
+            _il.MarkLabel(tickDone);
+        }
+
+        /// <summary>Loads f.Loops[site] into _loopSt.</summary>
+        private void LoadLoopState(int site)
+        {
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldfld, FiLoops);
+            _il.Emit(OpCodes.Ldc_I4, site);
+            _il.Emit(OpCodes.Ldelem_Ref);
+            _il.Emit(OpCodes.Stloc, _loopSt);
+        }
+
+        /// <summary>Guard sequence shared by head and tail: fast-kind
+        /// integral loop with an Integer/Long control. Branches to
+        /// <paramref name=\"slow\"/> on any miss; on success _cell holds the
+        /// control cell and _v1 its value.</summary>
+        private void GuardFastIntLoop(EmitLabel slow)
+        {
+            // if (state.FastKind != 1) goto slow;
+            _il.Emit(OpCodes.Ldloc, _loopSt);
+            _il.Emit(OpCodes.Ldfld, FiLpKind);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Bne_Un, slow);
+            // if (!state.Initialized) goto slow;   (wrapper exits / err 92)
+            _il.Emit(OpCodes.Ldloc, _loopSt);
+            _il.Emit(OpCodes.Ldfld, FiLpInit);
+            _il.Emit(OpCodes.Brfalse, slow);
+            // _cell = state.Control; _v1 = _cell.Value;
+            _il.Emit(OpCodes.Ldloc, _loopSt);
+            _il.Emit(OpCodes.Ldfld, FiLpCtrl);
+            _il.Emit(OpCodes.Stloc, _cell);
+            _il.Emit(OpCodes.Ldloc, _cell);
+            _il.Emit(OpCodes.Callvirt, MiCellGet);
+            _il.Emit(OpCodes.Stloc, _v1);
+            // control must be Integer(2) or Long(3): the raw word is the
+            // MathIntegralValue; other subtypes take the wrapper.
+            var kindOk = _il.DefineLabel();
+            _il.Emit(OpCodes.Ldloca, _v1);
+            _il.Emit(OpCodes.Call, MiVType);
+            _il.Emit(OpCodes.Ldc_I4, (int)VbVarType.Integer);
+            _il.Emit(OpCodes.Beq, kindOk);
+            _il.Emit(OpCodes.Ldloca, _v1);
+            _il.Emit(OpCodes.Call, MiVType);
+            _il.Emit(OpCodes.Ldc_I4, (int)VbVarType.Long);
+            _il.Emit(OpCodes.Beq, kindOk);
+            _il.Emit(OpCodes.Br, slow);
+            _il.MarkLabel(kindOk);
+        }
+
+        private void EmitForCmp(int site, EmitLabel exitLabel)
+        {
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            EmitInlineTick();
+            LoadLoopState(site);
+            GuardFastIntLoop(slow);
+
+            // fast: exit = FastAsc ? raw > FastTo : raw < FastTo
+            var asc = _il.DefineLabel();
+            var cmpDone = _il.DefineLabel();
+            _il.Emit(OpCodes.Ldloca, _v1);
+            _il.Emit(OpCodes.Ldfld, FiVRaw);
+            _il.Emit(OpCodes.Ldloc, _loopSt);
+            _il.Emit(OpCodes.Ldfld, FiLpTo);
+            _il.Emit(OpCodes.Ldloc, _loopSt);
+            _il.Emit(OpCodes.Ldfld, FiLpAsc);
+            _il.Emit(OpCodes.Brfalse, asc);
+            _il.Emit(OpCodes.Bgt, exitLabel);
+            _il.Emit(OpCodes.Br, cmpDone);
+            _il.MarkLabel(asc);
+            _il.Emit(OpCodes.Blt, exitLabel);
+            _il.MarkLabel(cmpDone);
+            _il.Emit(OpCodes.Br, done);
+
+            // slow: the shared wrapper (tick + generic compare + exit)
+            _il.MarkLabel(slow);
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldc_I4, site);
+            _il.Emit(OpCodes.Call, MiForCmpExit);
+            _il.Emit(OpCodes.Brtrue, exitLabel);
+            _il.MarkLabel(done);
+        }
+
+        private void EmitForStep(int site, EmitLabel exitLabel)
+        {
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+
+            LoadLoopState(site);
+            GuardFastIntLoop(slow);
+
+            // fast: control.Value = FromLong(raw + FastStep)
+            // (both operands are int32-range: the add cannot overflow;
+            // FromLong raises the same Overflow as the generic tail when
+            // the result leaves the Long range)
+            _il.Emit(OpCodes.Ldloca, _v1);
+            _il.Emit(OpCodes.Ldfld, FiVRaw);
+            _il.Emit(OpCodes.Ldloc, _loopSt);
+            _il.Emit(OpCodes.Ldfld, FiLpStep);
+            _il.Emit(OpCodes.Add);
+            _il.Emit(OpCodes.Call, MiFromLong);
+            _il.Emit(OpCodes.Stloc, _v1);
+            _il.Emit(OpCodes.Ldloc, _cell);
+            _il.Emit(OpCodes.Ldloc, _v1);
+            _il.Emit(OpCodes.Callvirt, MiCellSet);
+            _il.Emit(OpCodes.Br, done);
+
+            // slow: the shared wrapper (err 92 + generic add)
+            _il.MarkLabel(slow);
+            _il.Emit(OpCodes.Ldarg_0);
+            _il.Emit(OpCodes.Ldarg_1);
+            _il.Emit(OpCodes.Ldc_I4, site);
+            _il.Emit(OpCodes.Call, MiForStepExit);
+            _il.Emit(OpCodes.Brtrue, exitLabel);
+            _il.MarkLabel(done);
+        }
+
         private void EmitVbsOpsCall(VbsOp op)
         {
             PeekTo(_vl, 2);
@@ -1278,14 +1667,32 @@ internal static class VbsJit
             _il.Emit(OpCodes.Stelem, typeof(VbsVariant));
         }
 
-        // unary ops Neg/Not pop one and push one
+        // unary ops Neg/Not pop one and push one. Neg inlines the exactly-
+        // Double shape (VbsOps.Negate's default arm is Of(-ToDoubleMath),
+        // which for a Double payload is -raw).
         private void EmitUnary(VbsOp op)
         {
             PeekTo(_v1, 1);
+            var done = _il.DefineLabel();
+            if (op == VbsOp.Neg)
+            {
+                var slow = _il.DefineLabel();
+                _il.Emit(OpCodes.Ldloca, _v1);
+                _il.Emit(OpCodes.Call, MiIsDouble);
+                _il.Emit(OpCodes.Brfalse, slow);
+                _il.Emit(OpCodes.Ldloca, _v1);
+                _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                _il.Emit(OpCodes.Neg);
+                _il.Emit(OpCodes.Call, MiFromRawDouble);
+                _il.Emit(OpCodes.Stloc, _v1);
+                _il.Emit(OpCodes.Br, done);
+                _il.MarkLabel(slow);
+            }
             _il.Emit(OpCodes.Ldloc, _v1);
             _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(
                 op == VbsOp.Neg ? nameof(VbsOps.Negate) : nameof(VbsOps.NotOp))!);
             _il.Emit(OpCodes.Stloc, _v1);
+            _il.MarkLabel(done);
             _il.Emit(OpCodes.Ldarg_1);
             _il.Emit(OpCodes.Ldfld, FiStack);
             _il.Emit(OpCodes.Ldarg_1);

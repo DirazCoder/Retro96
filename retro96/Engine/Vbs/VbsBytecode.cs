@@ -179,6 +179,106 @@ internal sealed class VbsLoopState
     public string Cmp = "<=";
     public bool Initialized;
     public IEnumerator<VbsVariant>? Enumerator;
+
+    // ── numeric For fast path (classified once at ForBind) ─────────────
+    // The generic head/tail run VbsOps.Compare/Add over full variants —
+    // the single most expensive per-iteration cost after the body. For the
+    // dominant shapes (all-integral, all-double payloads) the loop is
+    // classified here and the head/tail compare/increment raw values. A
+    // per-iteration type guard on the control (the body may retype it)
+    // misses to the generic path, so semantics are the reference ones.
+    public byte FastKind;        // 0 = generic, 1 = integral, 2 = double
+    public bool FastAsc;         // compare direction (step sign at bind)
+    public long FastTo, FastStep;
+    public double FastDTo, FastDStep;
+
+    /// <summary>Classifies from/to/step for <see cref="TryFastCmp"/>/
+    /// <see cref="TryFastStep"/>. Called after the generic bind fields are
+    /// set; anything not exactly integral/integral/integral or
+    /// double-raw/double-raw/double-raw stays generic (kind 0).</summary>
+    public void ClassifyFast(VbsVariant from, VbsVariant to, VbsVariant step)
+    {
+        FastKind = 0;
+        if (from.IsIntegralSubtype && to.IsIntegralSubtype && step.IsIntegralSubtype)
+        {
+            FastKind = 1;
+            FastAsc = step.MathIntegralValue() >= 0;
+            FastTo = to.MathIntegralValue();
+            FastStep = step.MathIntegralValue();
+        }
+        else if (from.HasDoubleRaw && to.HasDoubleRaw && step.HasDoubleRaw &&
+                 !double.IsNaN(from.RawDouble) && !double.IsNaN(to.RawDouble))
+        {
+            // A NaN step already raised at bind; a NaN bound makes every
+            // comparison false except <>, which the generic path expresses
+            // as a zero-iteration loop — keep that shape on the generic
+            // path by never classifying NaN bounds as fast.
+            FastKind = 2;
+            FastAsc = step.RawDouble >= 0;
+            FastDTo = to.RawDouble;
+            FastDStep = step.RawDouble;
+        }
+    }
+
+    /// <summary>Loop-head compare for classified loops: true when the
+    /// fast path decided (<paramref name="exit"/> = leave the loop);
+    /// false = fall back to the generic VbsOps.Compare head.</summary>
+    public bool TryFastCmp(out bool exit)
+    {
+        exit = true;
+        var v = Control!.Value;
+        if (FastKind == 1)
+        {
+            if (!v.IsIntegralSubtype) return false;
+            long x = v.MathIntegralValue();
+            exit = FastAsc ? x > FastTo : x < FastTo;
+            return true;
+        }
+        if (FastKind == 2)
+        {
+            if (!v.HasDoubleRaw) return false;
+            double x = v.RawDouble;
+            if (double.IsNaN(x)) { exit = true; return true; }  // NaN: <=/>= false
+            exit = FastAsc ? x > FastDTo : x < FastDTo;
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Loop-tail increment for classified loops: true when the
+    /// fast path stored the next control value; false = fall back to the
+    /// generic VbsOps.Add tail (which also raises the proper Overflow on
+    /// the shapes FromLong refuses).</summary>
+    public bool TryFastStep()
+    {
+        var cell = Control!;
+        var v = cell.Value;
+        if (FastKind == 1)
+        {
+            if (!v.IsIntegralSubtype) return false;
+            try
+            {
+                // checked long add == IntegralAdd's arithmetic; a result
+                // outside Long stays in range by construction (both
+                // operands are MathIntegralValue longs, the checked add
+                // throws on overflow -> generic path raises error 6).
+                cell.Value = VbsVariant.FromLong(checked(v.MathIntegralValue() + FastStep));
+                return true;
+            }
+            catch (OverflowException)
+            {
+                return false;   // generic tail raises VBScript's Overflow
+            }
+        }
+        if (FastKind == 2)
+        {
+            if (!v.HasDoubleRaw) return false;
+            // Add(double, double) is exactly Of(raw + raw)
+            cell.Value = VbsVariant.FromRawDouble(v.RawDouble + FastDStep);
+            return true;
+        }
+        return false;
+    }
 }
 
 /// <summary>Static config for one For/ForEach site (in VbsProcCode).</summary>
@@ -211,6 +311,14 @@ internal sealed class VbsProcCode
     public VbsJitEntry? JitEntry;
     public bool JitTried;
     public string? JitRefusal;
+
+    /// <summary>Set when the JIT refused the body for a shape the AST
+    /// walker wins (tiny or call-forwarding): from the next entry the
+    /// procedure runs on the reference walker instead of the VM. The AST
+    /// is the oracle tier, so this cannot diverge; it only skips the VM's
+    /// per-op dispatch and frame machinery where those cost more than the
+    /// walker.</summary>
+    public bool RunOnAst;
 }
 
 /// <summary>Compilation refusal bookkeeping — a tier that silently never
