@@ -4081,8 +4081,8 @@ public static class DomBindings
                         return JsValue.FromObject(NewArray(_scope));
 
                     var matches = tagName == "*"
-                        ? _element.ElementDescendants()
-                        : _element.ElementDescendants().Where(e => string.Equals(
+                        ? _element.ElementDescendants().Skip(1)
+                        : _element.ElementDescendants().Skip(1).Where(e => string.Equals(
                             e.TagName, tagName, StringComparison.OrdinalIgnoreCase));
 
                     if (_state == null)
