@@ -314,6 +314,16 @@ public static class TableLayout
             tableW = Math.Max(tableW, totalMin);
         }
 
+        // A table is never narrower than a top or bottom caption's longest word.
+        foreach (var caption in topCaptions.Concat(bottomCaptions))
+        {
+            float captionMin = MeasureCellMin(caption,
+                caption.PaddingLeft + caption.PaddingRight +
+                caption.BorderLeft + caption.BorderRight, 0f)
+                + caption.MarginLeft + caption.MarginRight;
+            tableW = Math.Max(tableW, captionMin + tableFrameWidth);
+        }
+
         if ((TableDbg == "1" && tableW > tableAvail + 4f) || TableDbg == "2")
         {
             Console.WriteLine(
