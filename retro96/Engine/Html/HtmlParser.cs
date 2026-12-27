@@ -1311,15 +1311,18 @@ public static class HtmlParser
                             type.StartsWith("text/vbscript", StringComparison.Ordinal) ||
                             type.StartsWith("application/vbscript", StringComparison.Ordinal) ||
                             type.StartsWith("application/x-vbscript", StringComparison.Ordinal);
-            bool javaScript = language.Length == 0 ||
-                              language.StartsWith("java", StringComparison.Ordinal) ||
-                              language.StartsWith("jscript", StringComparison.Ordinal) ||
-                              language.StartsWith("ecmascript", StringComparison.Ordinal) ||
-                              language.StartsWith("livescript", StringComparison.Ordinal) ||
-                              type.Length == 0 ||
-                              type.StartsWith("text/javascript", StringComparison.Ordinal) ||
-                              type.StartsWith("application/javascript", StringComparison.Ordinal) ||
-                              type.StartsWith("application/ecmascript", StringComparison.Ordinal);
+            // A non-empty type decides on its own. Unknown types are data blocks
+            // (templates etc.) and must not run just because language is absent.
+            bool javaScript = type.Length > 0
+                ? type.Split(';')[0].Trim() is
+                    "text/javascript" or "application/javascript" or "application/x-javascript" or
+                    "text/ecmascript" or "application/ecmascript" or "text/jscript" or
+                    "text/livescript" or "javascript"
+                : language.Length == 0 ||
+                  language.StartsWith("java", StringComparison.Ordinal) ||
+                  language.StartsWith("jscript", StringComparison.Ordinal) ||
+                  language.StartsWith("ecmascript", StringComparison.Ordinal) ||
+                  language.StartsWith("livescript", StringComparison.Ordinal);
 
             // IE3-era pages used the language=JavaScript/JScript form and
             // text/javascript. Do not silently teach the IE3 personality about

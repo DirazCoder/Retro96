@@ -5131,8 +5131,8 @@ public static class DomBindings
                 case "background-image":
                     return JsValue.From(style.BackgroundImage ?? "none");
                 case "background-repeat":
-                    return JsValue.From(style.BackgroundRepeat.ToString().ToLowerInvariant());
-                case "display": return JsValue.From(style.Display.ToString().ToLowerInvariant());
+                    return JsValue.From(NormalizeKey(style.BackgroundRepeat.ToString()));
+                case "display": return JsValue.From(NormalizeKey(style.Display.ToString()));
                 case "visibility": return JsValue.From(style.Visibility.ToString().ToLowerInvariant());
                 case "overflow": return JsValue.From(style.Overflow.ToString().ToLowerInvariant());
                 case "position": return JsValue.From(style.Position.ToString().ToLowerInvariant());
@@ -5175,7 +5175,7 @@ public static class DomBindings
                     return JsValue.From(string.Join(" ", parts));
                 }
                 case "text-transform": return JsValue.From(style.TextTransform.ToString().ToLowerInvariant());
-                case "white-space": return JsValue.From(style.WhiteSpace.ToString().ToLowerInvariant());
+                case "white-space": return JsValue.From(NormalizeKey(style.WhiteSpace.ToString()));
                 case "line-height":
                     return JsValue.From(style.LineHeightMode == Css.LineHeightMode.Normal
                         ? "normal" : Px(style.LineHeightPixels));
@@ -5199,6 +5199,17 @@ public static class DomBindings
                 case "border-left-width": return JsValue.From(Px(style.BorderLeftWidth));
                 case "border-top-color": return JsValue.From(Hex(style.BorderTopColor));
                 case "border-left-color": return JsValue.From(Hex(style.BorderLeftColor));
+                case "border-top-style": return JsValue.From(style.BorderTopStyle.ToString().ToLowerInvariant());
+                case "border-right-style": return JsValue.From(style.BorderRightStyle.ToString().ToLowerInvariant());
+                case "border-bottom-style": return JsValue.From(style.BorderBottomStyle.ToString().ToLowerInvariant());
+                case "border-left-style": return JsValue.From(style.BorderLeftStyle.ToString().ToLowerInvariant());
+                case "border-right-color": return JsValue.From(Hex(style.BorderRightColor));
+                case "border-bottom-color": return JsValue.From(Hex(style.BorderBottomColor));
+                case "text-indent": return JsValue.From(style.TextIndentPercent is { } tip
+                    ? tip.ToString(System.Globalization.CultureInfo.InvariantCulture) + "%"
+                    : Px(style.TextIndent));
+                case "letter-spacing": return JsValue.From(style.LetterSpacing == 0 ? "normal" : Px(style.LetterSpacing));
+                case "word-spacing": return JsValue.From(style.WordSpacing == 0 ? "normal" : Px(style.WordSpacing));
                 case "list-style-type":
                     return JsValue.From(ComputedStyle.ListStyleTypeCssValue(style.ListStyleType));
             }

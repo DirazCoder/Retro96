@@ -1969,6 +1969,10 @@ public partial class Form1 : Form
     {
         try
         {
+            if (IsDataUrl(href))
+                return await ExpandCssImportsAsync(DecodeDataCss(href), importBase, ct, 0,
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
             // Local pages (file:// base) read their stylesheets from
             // disk — the HTTP fetcher knows nothing about files.
             if (baseUrl.Scheme == "file")
@@ -2013,7 +2017,8 @@ public partial class Form1 : Form
             {
                 try
                 {
-                    string abs = baseUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase)
+                    string abs = IsDataUrl(import.Url) ? import.Url
+                        : baseUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase)
                         ? FileUrls.Resolve(baseUrl, import.Url)
                         : baseUrl.Resolve(import.Url).ToAbsolute();
                     if (visited.Add(abs))
@@ -2052,9 +2057,25 @@ public partial class Form1 : Form
                 : baseUrl.Resolve(rawUrl).ToAbsolute());
     }
 
+    private static bool IsDataUrl(string url) =>
+        url.TrimStart().StartsWith("data:", StringComparison.OrdinalIgnoreCase);
+
+    // Throws on malformed input; both callers already log and skip the sheet.
+    private static string DecodeDataCss(string url)
+    {
+        int comma = url.IndexOf(',');
+        if (comma < 0) throw new InvalidDataException("Malformed data URL.");
+        string data = Uri.UnescapeDataString(url[(comma + 1)..]);
+        return url[..comma].TrimEnd().EndsWith(";base64", StringComparison.OrdinalIgnoreCase)
+            ? Encoding.UTF8.GetString(Convert.FromBase64String(data))
+            : data;
+    }
+
     private async Task<(string Text, ParsedUrl Url)?> FetchCssImportAsync(
         string abs, ParsedUrl baseUrl, CancellationToken ct)
     {
+        if (IsDataUrl(abs)) return (DecodeDataCss(abs), baseUrl);
+
         var parsed = ParsedUrl.Parse(abs);
         if (parsed.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))
         {
