@@ -1483,6 +1483,9 @@ public class Renderer : IDisposable
         }
     }
 
+    // Slack around a recorded block so overhanging ink isn't clipped.
+    private const float BlockRecordMargin = 128f;
+
     private sealed record BlockPicture(SKPicture Picture, float X, float Y, long Key);
 
     private Dictionary<LayoutBox, BlockPicture> _blockPictures = new();
@@ -1511,7 +1514,10 @@ public class Renderer : IDisposable
     {
         foreach (var (box, block) in _blockPictures.ToArray())
         {
+            // Without this every block near the repaint gets re-recorded. The
+            // repainted areas already allow for overhang.
             var bounds = block.Picture.CullRect;
+            bounds.Inflate(-BlockRecordMargin, -BlockRecordMargin);
             bounds.Offset(box.X - block.X, box.Y - block.Y);
             if (!repainted.Any(area => bounds.IntersectsWith(
                     SKRect.Create(area.X, area.Y, area.Width, area.Height))))
@@ -1548,7 +1554,7 @@ public class Renderer : IDisposable
             var bounds = SKRect.Create(block.BorderRect.X, block.BorderRect.Y,
                 block.BorderRect.Width, block.BorderRect.Height);
             bounds.Union(CompositedPageCache.SubtreeBounds(block));
-            bounds.Inflate(128f, 128f);
+            bounds.Inflate(BlockRecordMargin, BlockRecordMargin);
             using var recorder = new SKPictureRecorder();
             using (var blockContext = new SkiaRenderContext(recorder.BeginRecording(bounds)))
                 PaintBox(blockContext, block, fonts, images, hoveredElement, blinkVisible,

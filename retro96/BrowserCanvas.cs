@@ -11270,7 +11270,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     UpdateCssInteractionState(frameView.Document, frameView.Document.HoveredElement,
                         frameElement, frameView.Document.FocusedElement, relayout: false);
                     Capture = true;
-                    RerenderNow();
+                    RepaintControlNow(frameView.Document, frameElement);
                     return;
                 }
 
@@ -11445,7 +11445,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // control is not enough after changing PressedElement.
             _pressedControl = el;
             _pressedControlFrame = null;
-            RerenderNow();
+            RepaintControlNow(_document, el);
 
             if (!IsPageSelectableControl(el))
             {
@@ -12331,7 +12331,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (pressedLink)
                 Invalidate();
             else
-                RerenderNow();
+                RepaintControlNow(pressedFrame?.Document ?? _document, pressedEl);
         }
 
         if (_fieldDragging)
@@ -17205,6 +17205,23 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void RerenderNow()
     {
         InvalidateDisplayLists();
+        PaintNow();
+    }
+
+    /// <summary>Press/release feedback that only redraws around one control.</summary>
+    private void RepaintControlNow(DomDocument? document, DomElement control)
+    {
+        if (document == null ||
+            !TryRepaintChangedAreas(document, new Dictionary<DomElement, int>(), [control]))
+            InvalidateDisplayLists();
+        // A frame-only repaint leaves the root list intact, so nothing else
+        // would trigger a republish.
+        _framePublishedForCurrentLists = false;
+        PaintNow();
+    }
+
+    private void PaintNow()
+    {
         // On the engine thread the batch-end publish repaints; forcing a
         // paint here would show the old frame.
         if (InvokeRequired) { InvalidateFromBatch(); return; }
