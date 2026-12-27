@@ -4303,6 +4303,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         using var timing = Retro96.DebugLog.Time("paint");
         // Scrolling and reflow move boxes, so the covers only last one paint.
         _occluders = null;
+        ScrollBarCache.Clear();
         base.OnPaintSurface(e);
 
         if (!_vsyncConfigured)
@@ -5480,6 +5481,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // selected span cost spans x boxes, which took seconds on large tables.
     private static Occluders? _occluders;
 
+    // Measuring a scroll box walks its whole subtree, and every selected span
+    // and occluder inside it asks. Cleared on each paint.
+    private static readonly Dictionary<LayoutBox, OverflowScrollMetrics> ScrollBarCache = new();
+
     private sealed class Occluders
     {
         public readonly LayoutBox Root;
@@ -5603,7 +5608,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 clip.Offset(offsetX - outerScrollX, offsetY - outerScrollY);
                 if (style.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
                 {
-                    var metrics = ancestor.GetOverflowScrollMetrics();
+                    if (!ScrollBarCache.TryGetValue(ancestor, out var metrics))
+                        ScrollBarCache[ancestor] = metrics = ancestor.GetOverflowScrollMetrics();
                     if (metrics.HasVerticalScrollbar)
                         clip.Width = Math.Max(0f, clip.Width - 14f);
                     if (metrics.HasHorizontalScrollbar)
@@ -7627,6 +7633,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         // The box keeps the wheel even at its end, so the page doesn't move under it.
         bool sideways = (ModifierKeys & Keys.Shift) == Keys.Shift;
+
         if (_rootBox != null && OverflowBoxTakesWheel(_rootBox, x, y, sideways))
         {
             TryScrollOverflowBox(_rootBox, x, y, e.Delta, sideways);
