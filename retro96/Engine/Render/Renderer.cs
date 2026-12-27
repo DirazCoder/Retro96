@@ -1538,6 +1538,7 @@ public class Renderer : IDisposable
 
         float dx = 0f, dy = 0f;
         BlockPicture? cached = null;
+        string missReason = "no picture";
         if (_reusableBlocks!.Remove(block, out var previous))
         {
             dx = block.X - previous.X;
@@ -1545,12 +1546,17 @@ public class Renderer : IDisposable
             if (previous.Key == key && OnPixelGrid(dx) && OnPixelGrid(dy))
                 cached = previous;
             else
+            {
+                missReason = previous.Key != key ? "key changed" : "off pixel grid";
                 previous.Picture.Dispose();
+            }
         }
 
         if (cached == null)
         {
-            using var timing = Retro96.DebugLog.Time("rec-block");
+            // TODO: drop the detail once the repeat re-records are explained.
+            using var timing = Retro96.DebugLog.Time(
+                $"rec-block <{block.Element?.TagName}> y={block.Y:0} h={block.Height:0} {missReason}");
             var bounds = SKRect.Create(block.BorderRect.X, block.BorderRect.Y,
                 block.BorderRect.Width, block.BorderRect.Height);
             bounds.Union(CompositedPageCache.SubtreeBounds(block));

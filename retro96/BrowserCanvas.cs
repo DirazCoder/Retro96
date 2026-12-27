@@ -7876,8 +7876,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             : Color.FromArgb(0xE0, 0xE0, 0xE0);
         Color fieldForeground = style != null && style.OwnColor ? style.Color : Color.Black;
         using (var background = new SolidBrush(fieldBackground))
-            g.FillRectangle(background, face.X + 2 - scrollX, face.Y + 2 - scrollY,
-                Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
+            g.FillRectangle(background, face.X - scrollX, face.Y - scrollY,
+                face.Width, face.Height);
         using (var foreground = new SolidBrush(fieldForeground))
             Engine.Render.TextareaOverlay.DrawLines(g.Canvas, text, font, lines, foreground.Prepare(antialias: true),
                 textX, textY, geo.TextWidth, font.GetHeight(), scrollLine, visibleLines + 1);
@@ -9647,8 +9647,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void RepaintFocusedField()
     {
         var el = _focusedInput;
-        var doc = _document;
-        if (el == null || doc == null || _focusedInputFrame != null)
+        var frame = _focusedInputFrame;
+        var doc = frame?.Document ?? _document;
+        if (el == null || doc == null)
         {
             RequestRerender();
             return;
@@ -9666,13 +9667,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 RerenderOnEngine();
                 return;
             }
+            // A frame-only repaint leaves the root list intact, so nothing
+            // else would trigger a republish.
+            if (frame != null) _framePublishedForCurrentLists = false;
             InvalidateFromBatch();
         });
     }
 
     // A background image can't be repainted by the overlay's flat fill.
     private bool OverlayOwnsFieldText(DomElement el) =>
-        el.TagName == "input" && _focusedInputFrame == null &&
+        el.TagName is "input" or "textarea" && _focusedInputFrame == null &&
         string.IsNullOrEmpty(el.Style?.BackgroundImage);
 
     // ── Field text helpers ────────────────────────────────────────────────
