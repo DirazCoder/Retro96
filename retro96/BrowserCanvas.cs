@@ -10607,7 +10607,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     /// <summary>Re-records one document's display list but keeps every tile
     /// that the style change didn't touch.</summary>
-    private bool TryRepaintChangedAreas(DomDocument doc, Dictionary<DomElement, int> stylesBefore)
+    private bool TryRepaintChangedAreas(DomDocument doc, Dictionary<DomElement, int> stylesBefore,
+                                        IReadOnlyCollection<DomElement>? alsoRepaint = null)
     {
         if (_displayListsDirty) return false;
 
@@ -10620,13 +10621,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             root = view.RootBox;
         }
         if (root == null ||
-            !PaintDiff.TryGetDirtyRects(root, stylesBefore, out var dirty))
+            !PaintDiff.TryGetDirtyRects(root, stylesBefore, out var dirty, alsoRepaint))
             return false;
 
         if (view == null)
         {
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
+            _rootCompositor?.MarkContentStale();
             DiscardRootTiles(dirty);
         }
         else
@@ -10672,6 +10674,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             doc.HoveredElement != null &&
             StyleResolver.HasLayoutAffectingHoverRule(doc);
         var previousHovered = doc.HoveredElement;
+        var previousActive = doc.ActiveElement;
+        var previousFocused = doc.FocusedElement;
         doc.HoveredElement = hovered;
         doc.ActiveElement = active;
         doc.FocusedElement = focused;
@@ -10701,9 +10705,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // reflow path. Hover rules that affect geometry still reflow below.
         if (!relayout)
         {
-            // Focus rings and pressed controls paint from more than computed
-            // style, so only a pure hover change is safe to redraw in part.
             Dictionary<DomElement, int>? stylesBefore = null;
+
+            // Focus rings, ALINK and pressed controls paint from more than
+            // computed style, so these are redrawn even if no style changed.
+            var stateElements = new List<DomElement>();
+            if (activeChanged) { stateElements.Add(previousActive!); stateElements.Add(active!); }
+            if (focusedChanged) { stateElements.Add(previousFocused!); stateElements.Add(focused!); }
+            stateElements.RemoveAll(element => element is null || element.TagName is "html" or "body");
 
             if (stateCanRestyle || hoverStyleChanged)
             {
@@ -10728,6 +10737,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         ? StyleResolver.HoverChangeRoots(previousHovered, hovered)
                             .SelectMany(root => root.ElementDescendants())
                         : doc.ElementDescendants());
+                }
+                else
+                {
+                    stylesBefore = PaintDiff.Snapshot(doc.ElementDescendants());
                 }
 
                 try
@@ -10765,7 +10778,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 using (Retro96.DebugLog.Time("hover-repaint"))
                 {
-                    if (stylesBefore == null || !TryRepaintChangedAreas(doc, stylesBefore))
+                    if (stylesBefore == null ||
+                        !TryRepaintChangedAreas(doc, stylesBefore, stateElements))
                         InvalidateDisplayLists();
                 }
                 Invalidate();

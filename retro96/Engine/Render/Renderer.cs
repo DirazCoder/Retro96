@@ -1496,7 +1496,12 @@ public class Renderer : IDisposable
         if (!isDecorationFragment && !ShouldConcealEmptyCell(box) &&
             !(box.BoxType == BoxType.Inline && IsBorderedInline(box.Element)))
         {
-            PaintBackground(g, box, images);
+            // PaintDecoratedInlines already filled these behind the whole
+            // line; filling per word again paints over the previous glyphs.
+            if (!(box.BoxType == BoxType.Inline && box.TextRun != null &&
+                  box.Element is { } owner && IsFilledInline(owner) &&
+                  owner.Style!.BackgroundImage == null))
+                PaintBackground(g, box, images);
             PaintBorder(g, box);
             // CSS2 outline (Task 9) — drawn after the border, out of flow
             // (never affects layout).
@@ -1679,9 +1684,7 @@ public class Renderer : IDisposable
             for (var e = child.Element; e != null && !ReferenceEquals(e, block.Element);
                  e = e.Parent as DomElement)
             {
-                // A run's own background is already painted with its box.
-                if (!IsBorderedInline(e) &&
-                    (ReferenceEquals(e, child.Element) || !IsFilledInline(e)))
+                if (!IsBorderedInline(e) && !IsFilledInline(e))
                     continue;
                 lines ??= new();
                 if (!lines.TryGetValue(e, out var rects)) lines[e] = rects = new();
@@ -1702,8 +1705,15 @@ public class Renderer : IDisposable
                 continue;
             if (!IsBorderedInline(e))
             {
-                foreach (var line in rects)
-                    g.FillRectangle(FillPaintFor(s.BackgroundColor), line);
+                for (int i = 0; i < rects.Count; i++)
+                {
+                    var c = rects[i];
+                    g.FillRectangle(FillPaintFor(s.BackgroundColor), RectangleF.FromLTRB(
+                        c.Left - (i == 0 ? s.PaddingLeft : 0f),
+                        c.Top - s.PaddingTop,
+                        c.Right + (i == rects.Count - 1 ? s.PaddingRight : 0f),
+                        c.Bottom + s.PaddingBottom));
+                }
                 continue;
             }
             for (int i = 0; i < rects.Count; i++)
@@ -2919,8 +2929,13 @@ public class Renderer : IDisposable
             return;
         }
 
-        using var pen = CreateStrokePaint(color, w);
-        g.DrawRectangle(pen, x, y, width, height);
+        // Filled, not stroked: fills snap to pixels the same way the control's
+        // face does, while an antialiased stroke leaves a seam between them.
+        using var fill = CreateFillPaint(color);
+        g.FillRectangle(fill, rect.X - w, rect.Y - w, rect.Width + 2f * w, w);
+        g.FillRectangle(fill, rect.X - w, rect.Bottom, rect.Width + 2f * w, w);
+        g.FillRectangle(fill, rect.X - w, rect.Y, w, rect.Height);
+        g.FillRectangle(fill, rect.Right, rect.Y, w, rect.Height);
     }
 
     private static void PaintFocusedElementOutline(

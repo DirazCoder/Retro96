@@ -63,7 +63,8 @@ internal static class PaintDiff
     /// <summary>Returns false when the change can't be bounded to a set of
     /// rectangles and the whole page has to be redrawn.</summary>
     public static bool TryGetDirtyRects(LayoutBox root,
-        Dictionary<DomElement, int> before, out List<RectangleF> dirty)
+        Dictionary<DomElement, int> before, out List<RectangleF> dirty,
+        IReadOnlyCollection<DomElement>? alsoRepaint = null)
     {
         dirty = [];
         var changed = new HashSet<DomElement>();
@@ -76,6 +77,8 @@ internal static class PaintDiff
                 return false;
             changed.Add(element);
         }
+        if (alsoRepaint != null)
+            changed.UnionWith(alsoRepaint);
 
         var painted = new HashSet<DomElement>();
         var pending = new Stack<(LayoutBox Box, bool Inside, bool Scrolled)>();

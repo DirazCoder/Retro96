@@ -628,6 +628,13 @@ public sealed class CompositedPageCache : IDisposable
             Math.Max(1f, page.Width), Math.Max(1f, page.Height));
     }
 
+    private bool _contentStale;
+
+    /// <summary>Forces every chunk to re-record on the next frame. The chunk
+    /// keys stop partway through large pages, so a restyle can go unnoticed.
+    /// The caller must discard the tiles it changed.</summary>
+    public void MarkContentStale() => _contentStale = true;
+
     /// <summary>Records a paint-only restyle of an element (the
     /// twinkling-star pattern). Frequently restyled elements get promoted
     /// too — the raster re-renders the element's own pixels only, not the
@@ -724,15 +731,20 @@ public sealed class CompositedPageCache : IDisposable
         foreach (var chunk in _chunks)
         {
             if (chunk.Element != null && _layers.ContainsKey(chunk.Element)) continue;
-            if (!chunk.Dirty) { _chunksReused++; continue; }
+            if (!chunk.Dirty && !_contentStale) { _chunksReused++; continue; }
 
+            // A stale-only re-record adds no changed area: that would throw
+            // away the whole page's tiles for the base chunk.
+            bool boundsChanged = chunk.Dirty;
             var oldBounds = chunk.Picture != null ? chunk.Bounds : SKRect.Empty;
             RecordChunk(chunk, rootBox, document, fonts, images,
                 viewportWidth, viewportHeight, hoveredElement, blinkVisible, focusedElement);
             _chunksRecorded++;
+            if (!boundsChanged) continue;
             if (!oldBounds.IsEmpty) _changedAreas.Add(oldBounds);
             _changedAreas.Add(chunk.Bounds);
         }
+        _contentStale = false;
 
         // Rasterize layers whose CONTENT changed (moves do not re-raster).
         RasterizeChangedLayers(document, fonts, images, hoveredElement, blinkVisible, focusedElement);
