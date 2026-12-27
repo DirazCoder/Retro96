@@ -24,6 +24,10 @@ internal static class Cscript
     private static readonly Regex ErrorLine = new(
         @"\((\d+), \d+\) Microsoft VBScript (?:runtime|compilation) error: (.*)");
 
+    // cscript can quote the operand as '[string: "c"]' where Retro96 says 'c'.
+    private static string Normalize(string description) =>
+        Regex.Replace(description.Trim(), @"'\[string: ""(.*?)""\]'", "'$1'");
+
     public static (string Output, string Err) Run(string source)
     {
         var path = Path.Combine(Path.GetTempPath(), $"retro96-{Guid.NewGuid():N}.vbs");
@@ -62,7 +66,7 @@ internal static class Cscript
                 output = output[..reportStart].TrimEnd('\n');
             }
             var err = error.Length == 0 ? "none"
-                : match.Success ? $"{match.Groups[1].Value}|{match.Groups[2].Value.Trim()}"
+                : match.Success ? $"{match.Groups[1].Value}|{Normalize(match.Groups[2].Value)}"
                 : error;
             return (output, err);
         }

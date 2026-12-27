@@ -25,7 +25,8 @@ public sealed partial class VbsRandomDifferentialTests
         private readonly Random _r;
         private readonly StringBuilder _sb = new();
         private readonly string[] _vars = { "a", "b", "c", "d" };
-        private int _labelDepth;
+        // VBScript rejects a nested For that reuses an outer control variable
+        private readonly HashSet<string> _loopVars = new();
 
         public Generator(int seed) => _r = new Random(seed);
 
@@ -85,12 +86,15 @@ public sealed partial class VbsRandomDifferentialTests
                 }
                 case 4:
                 {
-                    string v = _vars[_r.Next(_vars.Length)];
+                    var free = _vars.Where(name => !_loopVars.Contains(name)).ToArray();
+                    string v = free[_r.Next(free.Length)];
+                    _loopVars.Add(v);
                     Indent(depth);
                     _sb.AppendLine($"For {v} = 1 To {_r.Next(1, 6)}{( _r.Next(3) == 0 ? $" Step {_r.Next(1, 3)}" : "")}");
                     Statements(depth + 1);
                     Indent(depth);
                     _sb.AppendLine("Next");
+                    _loopVars.Remove(v);
                     break;
                 }
                 case 5:
