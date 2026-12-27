@@ -4346,29 +4346,64 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _rootAnimatedSubtrees.AddRange(CollectAnimatedSubtrees(_rootBox));
             _rootAnimatedSubtreesCached = true;
         }
-        foreach (var box in _rootAnimatedSubtrees)
+        if (!_rootAnimatedImagesCached && _rootBox != null)
         {
-            if (box.Width <= 0f || box.Height <= 0f) continue;
-            try
-            {
-                var bounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
-                    box.BorderRect.Width, box.BorderRect.Height);
-                using var recorder = new SKPictureRecorder();
-                renderer.RenderAnimatedBoxToCanvas(recorder.BeginRecording(bounds), box,
+            _rootAnimatedImages.Clear();
+            _rootAnimatedImages.AddRange(CollectAnimatedImageBoxes(_rootBox, _document));
+            _rootAnimatedImagesCached = true;
+        }
+        foreach (var box in _rootAnimatedSubtrees)
+            RecordAnimatedLayer(result, null, box, canvas =>
+                renderer.RenderAnimatedBoxToCanvas(canvas, box,
                     _document, _fontCache, _imageCache,
                     _lastHoveredElement, _blinkVisible,
-                    _focusedInputFrame == null ? _focusedInput : null, gpuContext);
-                var picture = recorder.EndRecording();
-                if (picture != null)
-                    result.Add(new PublishedFrame.AnimatedLayer(
-                        null, bounds, SharedPicture.Adopt(picture)));
-            }
-            catch (Exception ex)
-            {
-                Retro96.DebugLog.WriteException("RecordAnimatedLayers", ex);
-            }
+                    _focusedInputFrame == null ? _focusedInput : null, gpuContext));
+        // The display lists skip animated GIFs, so these layers are the
+        // only place they get drawn.
+        foreach (var box in _rootAnimatedImages)
+            RecordAnimatedLayer(result, null, box, canvas =>
+                renderer.RenderAnimatedImageToCanvas(canvas, box,
+                    _document, _imageCache, _fontCache, gpuContext));
+
+        foreach (var (frameBox, view) in _frames.ToArray())
+        {
+            if (_frameAnimatedSubtrees.TryGetValue(view, out var subtrees))
+                foreach (var box in subtrees)
+                    RecordAnimatedLayer(result, frameBox, box, canvas =>
+                        renderer.RenderAnimatedBoxToCanvas(canvas, box,
+                            view.Document, _fontCache, _imageCache,
+                            view.Document.HoveredElement, _blinkVisible,
+                            view.Document.FocusedElement, gpuContext));
+            if (_frameAnimatedImages.TryGetValue(view, out var images))
+                foreach (var box in images)
+                    RecordAnimatedLayer(result, frameBox, box, canvas =>
+                        renderer.RenderAnimatedImageToCanvas(canvas, box,
+                            view.Document, _imageCache, _fontCache, gpuContext));
         }
         return result;
+    }
+
+    private static void RecordAnimatedLayer(List<PublishedFrame.AnimatedLayer> layers,
+        LayoutBox? ownerFrameBox, LayoutBox box, Action<SKCanvas> render)
+    {
+        if (box.Width <= 0f || box.Height <= 0f ||
+            box.EffectiveStyle?.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
+            return;
+        try
+        {
+            var bounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
+                box.BorderRect.Width, box.BorderRect.Height);
+            using var recorder = new SKPictureRecorder();
+            render(recorder.BeginRecording(bounds));
+            var picture = recorder.EndRecording();
+            if (picture != null)
+                layers.Add(new PublishedFrame.AnimatedLayer(
+                    ownerFrameBox, bounds, SharedPicture.Adopt(picture)));
+        }
+        catch (Exception ex)
+        {
+            Retro96.DebugLog.WriteException("RecordAnimatedLayers", ex);
+        }
     }
 
     /// <summary>Flattens the wheel-scrollable overflow boxes into frame
@@ -5041,7 +5076,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                             layer.Box.Y - scrollY,
                             Math.Max(0f, layer.Box.Width),
                             Math.Max(0f, layer.Box.Height));
-                        PaintFrameLayer(canvas, layer, destRect,
+                        PaintFrameLayer(canvas, layer, frame.AnimatedLayers, destRect,
                             new RectangleF(0, 0, logicalVw, logicalVh), zoom, currentGpuContext);
                     }
 
@@ -5049,19 +5084,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     foreach (var animated in frame.AnimatedLayers)
                     {
                         var dest = animated.DestRect;
-                        if (dest.Right <= scrollX || dest.Bottom <= scrollY ||
+                        if (animated.OwnerFrameBox != null ||
+                            dest.Right <= scrollX || dest.Bottom <= scrollY ||
                             dest.Left >= scrollX + logicalVw || dest.Top >= scrollY + logicalVh)
                             continue;
-                        int state = canvas.Save();
-                        try
-                        {
-                            canvas.Translate(-scrollX, -scrollY);
-                            canvas.DrawPicture(animated.Picture.Picture);
-                        }
-                        finally
-                        {
-                            canvas.RestoreToCount(state);
-                        }
+                        canvas.DrawPicture(animated.Picture.Picture);
                     }
                 }
                 finally
@@ -5144,7 +5171,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// <summary>Composes one nested frame layer from the published
     /// snapshot.</summary>
     private void PaintFrameLayer(
-        SKCanvas canvas, PublishedFrame.FrameLayer layer, RectangleF destRect,
+        SKCanvas canvas, PublishedFrame.FrameLayer layer,
+        IReadOnlyList<PublishedFrame.AnimatedLayer> animatedLayers, RectangleF destRect,
         RectangleF ancestorClip, float zoom, GRContext? gpuContext)
     {
         var frameBox = layer.Box;
@@ -5166,6 +5194,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         layer.PictureSize.Width, layer.PictureSize.Height,
                         zoom, _zoomRasterTimer.Enabled))
                     DrawPictureViaViewport(canvas, shared.Picture, gpuContext);
+                foreach (var animated in animatedLayers)
+                    if (ReferenceEquals(animated.OwnerFrameBox, frameBox))
+                        canvas.DrawPicture(animated.Picture.Picture);
             }
             finally
             {
@@ -15326,10 +15357,23 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _animationNextDueTicks = now + stepTicks;
         }
 
-        // Animated layers (marquee/GIF/blink phase) are re-recorded per
-        // publish, so every animation tick needs a fresh publication.
-        _framePublishedForCurrentLists = false;
-        Invalidate();
+        PublishAnimationFrame();
+    }
+
+    private volatile bool _animationPublishQueued;
+
+    // Animated layers are recorded at publish time and only an engine batch
+    // publishes. One queued batch at most, so a slow page can't back up.
+    private void PublishAnimationFrame()
+    {
+        if (_animationPublishQueued) return;
+        _animationPublishQueued = true;
+        bool queued = RunOnEngine(() =>
+        {
+            _animationPublishQueued = false;
+            _framePublishedForCurrentLists = false;
+        });
+        if (!queued) _animationPublishQueued = false;
     }
 
     private bool HasEnabledBlinkContent()
@@ -15373,10 +15417,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         // The cached page picture intentionally excludes blink subtrees.
-        // Blink visibility is baked into the published pictures, so the
-        // next paint re-publishes with the toggled phase.
-        _framePublishedForCurrentLists = false;
-        Invalidate();
+        // Blink visibility is baked into the published pictures.
+        PublishAnimationFrame();
     }
 
     // The text caret is drawn in OnPaintSurface from Environment.TickCount, so making
