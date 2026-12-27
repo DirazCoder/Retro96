@@ -191,12 +191,53 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     /// <summary>Runs work on the engine thread (inline in headless mode).
     /// The ONLY routing point for engine work; keep every new engine-side
-    /// entry going through this so the flip stays total.</summary>
+    /// entry going through this so the flip stays total. Engine batches end
+    /// with a publish when the frame went stale, so the UI always has a
+    /// frame consistent with the engine state that produced it.</summary>
     internal bool RunOnEngine(Action work)
     {
         if (IsDisposed) return false;
-        return _engineDispatcher.Run(work);
+        return _engineDispatcher.Run(() =>
+        {
+            work();
+            // Outermost batch only: nested inline calls (re-entrancy) would
+            // otherwise publish mid-batch, handing the UI half-done state.
+            if (Environment.CurrentManagedThreadId == _engineBatchOwnerThread)
+                return;
+            _engineBatchOwnerThread = Environment.CurrentManagedThreadId;
+            try
+            {
+                if (!_framePublishedForCurrentLists)
+                    PublishFrame();
+            }
+            finally
+            {
+                _engineBatchOwnerThread = -1;
+            }
+            if (_framePublishedForCurrentLists && _publishNeedsInvalidate)
+            {
+                _publishNeedsInvalidate = false;
+                InvalidateFromEngine();
+            }
+        });
     }
+
+    private int _engineBatchOwnerThread = -1;
+    private volatile bool _publishNeedsInvalidate;
+
+    /// <summary>Invalidate callable from the engine thread: marshals to the
+    /// UI thread via BeginInvoke; direct when already there.</summary>
+    private void InvalidateFromEngine()
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        if (!InvokeRequired) { Invalidate(); return; }
+        try { BeginInvoke(Invalidate); }
+        catch (InvalidOperationException) { /* handle torn down under us */ }
+    }
+
+    /// <summary>Public wrapper so the shell (Form1) can post engine
+    /// batches (the navigation tail) through the same ordering point.</summary>
+    public bool RunEngineWork(Action work) => RunOnEngine(work);
 
     /// <summary>Cooperative stop: cancels the page's scripts and shuts the
     /// engine thread down. Call from tab close / navigation teardown.</summary>
@@ -4888,7 +4929,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // concurrent publish cannot dispose pictures under us. Until the
         // engine moves to its own thread, the publisher is this same
         // thread, but the protocol is identical.
-        PublishFrameIfStale();
         var frame = _publisher.Current;
         if (frame == null)
         {
@@ -5004,17 +5044,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // the page transform is restored, preventing thumb/page phase mismatch.
         PaintTopLevelScrollbars(canvas, clientW, clientH, viewportW, viewportH);
         e.Surface.Flush();
-    }
-
-    /// <summary>Publishes when the display lists changed since the last
-    /// publish (or never published). On the single-threaded bridge this is
-    /// the repaint trigger itself; once the engine owns a thread, the
-    /// engine publishes and this becomes a no-op on the UI side.</summary>
-    private void PublishFrameIfStale()
-    {
-        if (_framePublishedForCurrentLists)
-            return;
-        PublishFrame();
     }
 
     /// <summary>Tile-rasterized blit of a shared picture. Same cache and
