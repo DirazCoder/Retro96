@@ -228,27 +228,8 @@ public static class LayoutInvalidation
         PropagateToAncestors(element);
     }
 
-    // Containment (CSS containmen-inspired): a box whose size cannot depend
-    // on its content stops the upward propagation — with both dimensions
-    // authored AND the box positioned, no geometry above can change
-    // (absolute descendants also resolve against it, so nothing escapes).
-    private static bool ContainsOwnGeometry(DomElement element)
-    {
-        if (element.TagName is "body" or "html" or "td" or "th" or "tr" or
-            "table" or "tbody" or "thead" or "tfoot" or "caption" or "col" or
-            "colgroup" or "frameset" or "frame")
-            return false;
-
-        var style = element.Style;
-        if (style == null || style.Position == PositionValue.Static)
-            return false;
-
-        bool widthFixed = style.Width.HasValue || style.WidthPercent.HasValue ||
-                          element.HasAttr("width");
-        bool heightFixed = style.Height.HasValue || element.HasAttr("height");
-        return widthFixed && heightFixed;
-    }
-
+    // Marks must reach body even through fixed-size positioned boxes: the
+    // incremental pass walks top-down and reuses any clean subtree whole.
     private static void PropagateToAncestors(DomNode node)
     {
         var document = node.OwnerDocument();
@@ -257,8 +238,6 @@ public static class LayoutInvalidation
 
         for (var parent = node.Parent; parent is DomElement ancestor; parent = parent.Parent)
         {
-            if (ContainsOwnGeometry(ancestor))
-                return;
             var box = Dirty.GetOrCreateValue(ancestor);
             if (box.Value == LayoutDirtyKind.Self)
                 break;  // already as dirty as it gets; ancestors are covered
