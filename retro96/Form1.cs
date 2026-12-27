@@ -1464,7 +1464,14 @@ public partial class Form1 : Form
 
         RegisterBindings(document, interpreter!, state!);
 
-        BeginInvoke(() =>
+        // Page install + onload + frames are ENGINE work (SetPage, script
+        // dispatch, display-list recording). Post the whole batch through
+        // the canvas's engine dispatcher; the batch-end publish hands the UI
+        // a frame built from fully-installed state. Generation staleness is
+        // checked inside the batch (the fields are volatile-ish longs; the
+        // engine may read them cross-thread without a torn read in
+        // practice, and a stale batch is dropped, never half-applied).
+        _canvas.RunEngineWork(() =>
         {
             if (myGeneration != _navGeneration)
             {
@@ -1481,10 +1488,8 @@ public partial class Form1 : Form
             }
             catch (Exception ex)
             {
-                // An exception escaping this BeginInvoke used to hit the
-                // bare message loop AFTER SetPage had already nulled the
-                // bitmap — the classic "completely blank page" with no
-                // explanation. Render an era-style error page instead.
+                // A render failure must surface as an era-style error page,
+                // not a dead canvas. Same contract as before the flip.
                 DebugLog.WriteException($"UpdatePage gen={myGeneration}", ex);
                 _ = RenderErrorAsync(ErrorPage.NetworkError(url.ToAbsolute(),
                     $"Layout error: {ex.Message}"), myGeneration);
@@ -3122,7 +3127,7 @@ public partial class Form1 : Form
             var root = LayoutEngineApi.BuildLayoutTree(document, sz.Width, sz.Height);
             RegisterBindings(document, interpreter, state);
 
-            BeginInvoke(() =>
+            _canvas.RunEngineWork(() =>
             {
                 if (myGeneration != _navGeneration)
                 {
