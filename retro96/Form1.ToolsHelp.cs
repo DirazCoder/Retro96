@@ -21,6 +21,7 @@ public partial class Form1
             if (MessageBox.Show(this, "Clear browsing history, cookies, and cached page resources?", "Retro96", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             _historyStore.Clear();
             _cookieStore.ClearAll();
+            CookieDatabase.Clear();
             _imageCache.Clear();
             _resourceLoader?.ClearHistory();
             BuildHistoryMenu();

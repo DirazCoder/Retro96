@@ -94,6 +94,7 @@
        assembly to PluginAssemblyLoadContext for the shared API type identity. -->
   <ItemGroup>
     <PackageReference Include="AngleSharp" Version="1.11.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     <PackageReference Include="Scintilla5.NET" Version="7.1.1" />
     <PackageReference Include="SkiaSharp" Version="4.153.1" />
     <PackageReference Include="SkiaSharp.Views.WindowsForms" Version="4.153.1" />

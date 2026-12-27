@@ -294,7 +294,8 @@ public partial class Form1 : Form
     private long _navGeneration;
 
     // Engine components
-    private readonly CookieStore _cookieStore = new();
+    private readonly CookieStore _cookieStore;
+    private readonly System.Windows.Forms.Timer _cookieSaveTimer = new() { Interval = 30_000 };
     private readonly ImageCache _imageCache = new();
     private readonly FontCache _fontCache = new();
     private ResourceLoader? _resourceLoader;
@@ -461,6 +462,10 @@ public partial class Form1 : Form
     internal Form1(UserSettings settings)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        // A window that discards its state gets a private jar that never reaches disk.
+        _cookieStore = _settings.DiscardPageStateOnClose ? new CookieStore() : CookieDatabase.Jar;
+        _cookieSaveTimer.Tick += (_, _) => PersistCookies();
+        _cookieSaveTimer.Start();
         _highDpiScaleModeActive = _settings.HighDpiScaleMode;
         BrowserRuntime.Apply(_settings);
         InitializeComponent();
@@ -512,6 +517,8 @@ public partial class Form1 : Form
                 _canvas.ClearForNavigation();
                 _cookieStore.ClearAll();
             }
+            _cookieSaveTimer.Dispose();
+            PersistCookies();
             _pluginManager?.RaiseHostShuttingDown();
             _pluginManager?.Dispose();
             _pluginManager = null;
@@ -1318,6 +1325,9 @@ public partial class Form1 : Form
             return;
         }
     }
+
+    private void PersistCookies() =>
+        CookieDatabase.Save(keep: !_settings.DiscardPageStateOnClose);
 
     private void SaveHomeCustomization(string formBody)
     {

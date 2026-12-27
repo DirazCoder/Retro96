@@ -465,6 +465,28 @@ public sealed class CookieStore
 
     // ------------------------------------------------------------ lifecycle ---
 
+    /// <summary>Cookies with an expiry date; session cookies end with the process.</summary>
+    public List<Cookie> PersistentCookies()
+    {
+        lock (_sync)
+        {
+            PurgeExpiredUnsafe();
+            return _cookies.Values.SelectMany(bucket => bucket).Where(c => c.Expires != null).ToList();
+        }
+    }
+
+    /// <summary>Puts back a cookie that was already validated when it was first set.</summary>
+    public void Restore(Cookie cookie)
+    {
+        lock (_sync)
+        {
+            if (!_cookies.TryGetValue(cookie.Domain, out var bucket))
+                _cookies[cookie.Domain] = bucket = new List<Cookie>();
+            bucket.RemoveAll(c => MatchesIdentity(c, cookie.Name, cookie.Path));
+            bucket.Add(cookie);
+        }
+    }
+
     /// <summary>Number of live cookies (expired ones are purged first).</summary>
     public int Count
     {
