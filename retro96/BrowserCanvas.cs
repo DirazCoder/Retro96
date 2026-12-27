@@ -227,7 +227,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 long versionBefore = _publisher.CurrentVersion;
                 work();
-                if (!_framePublishedForCurrentLists)
+                // Moves and partial repaints only drop the cached page, so
+                // that counts as stale too.
+                if (!_framePublishedForCurrentLists || _rootDisplayList == null)
                     PublishFrame();
                 // A repaint requested during work() can run before the publish
                 // above and draw the old frame, so every new frame asks again.
@@ -1663,7 +1665,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (promotedAny)
             RequestRerender();
         else
-            Invalidate();
+        {
+            // Layers are recorded at publish time, so a repaint alone would
+            // redraw the old positions.
+            _framePublishedForCurrentLists = false;
+            InvalidateFromBatch();
+        }
         return true;
     }
 
@@ -2030,7 +2037,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         // The batch won't publish until the dialog closes, so show what the
         // script has changed so far.
-        if (!_framePublishedForCurrentLists)
+        if (!_framePublishedForCurrentLists || _rootDisplayList == null)
         {
             PublishFrame();
             InvalidateFromEngine();
