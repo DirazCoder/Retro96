@@ -162,7 +162,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Transitional: per-frame-view tile caches used to be keyed by FrameView;
     // frame layers arrive per publish now, so this is a single reuse slot
     // until the per-box raster cache lands with the engine thread.
-    private RasterizedDisplayList? _frameRasterizedPlaceholder;
+    // One tile cache per frame, valid only for the picture it was cut from.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<
+        LayoutBox, (SharedPicture Source, RasterizedDisplayList? Tiles)> _frameTiles = new();
+    // Engine-side: a frame's picture including its nested frames, reused while
+    // the key matches so animation ticks don't throw the tiles away.
+    private readonly Dictionary<FrameView, (List<object> Key, SharedPicture Picture)> _composedFrames = new();
 
     // ── published-frame protocol (engine → UI) ───────────────────────
     // The UI thread paints ONLY from the last published frame; it never
@@ -909,8 +914,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
         _rootRasterizedDisplayList = null;
-        _frameRasterizedPlaceholder?.Dispose();
-        _frameRasterizedPlaceholder = null;
+        DropFrameTiles();
         _rootCompositor?.Dispose();
         _rootCompositor = null;
         _compositorRenderer = null;
@@ -995,6 +999,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return boxes;
     }
 
+    private void DropFrameTiles()
+    {
+        foreach (var box in _frameTiles.Keys)
+            if (_frameTiles.TryRemove(box, out var entry))
+                entry.Tiles?.Dispose();
+    }
+
     private void DiscardRootTiles(IEnumerable<RectangleF> areas)
     {
         lock (_staleTileAreas) _staleTileAreas.AddRange(areas);
@@ -1008,8 +1019,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
         _rootRasterizedDisplayList = null;
-        _frameRasterizedPlaceholder?.Dispose();
-        _frameRasterizedPlaceholder = null;
+        DropFrameTiles();
         // Navigation/wholesale relayout: every chunk and layer from the old
         // page is invalid.
         _rootCompositor?.Reset();
@@ -4247,14 +4257,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _rootDisplayListSize.Width, _rootDisplayListSize.Height));
 
             // Nested frames: same recording rules, their own scroll offsets.
+            foreach (var view in _composedFrames.Keys.Where(v => !_frames.ContainsValue(v)).ToList())
+                if (_composedFrames.Remove(view, out var stale))
+                    stale.Picture.Dispose();
+
             foreach (var (box, view) in _frames.ToArray())
             {
-                var framePicture = GetFrameDisplayList(view, null);
+                var framePicture = ComposeFramePicture(view);
                 if (framePicture == null) continue;
                 _frameDisplayListSizes.TryGetValue(view, out var size);
                 builder.AddFrame(new PublishedFrame.FrameLayer(
                     box,
-                    SharedPicture.Adopt(framePicture),
+                    framePicture,
                     new SKSize(size.Width, size.Height),
                     view.Scroll.X, view.Scroll.Y,
                     view.ScrollingEnabled));
@@ -4637,11 +4651,95 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// The frame views come and go with publications, so the raster cache is
     /// keyed by the box the layer was recorded for.</summary>
     private bool DrawRasterizedFrameDisplayList(
-        SKCanvas canvas, SharedPicture picture, GRContext? gpuContext,
+        SKCanvas canvas, LayoutBox frameBox, SharedPicture picture, GRContext? gpuContext,
         float width, float height, float zoom, bool reuseTileZoom)
     {
-        return DrawRasterizedDisplayList(canvas, picture.Picture, gpuContext,
-            width, height, zoom, reuseTileZoom, ref _frameRasterizedPlaceholder);
+        _frameTiles.TryGetValue(frameBox, out var entry);
+        var tiles = entry.Tiles;
+        if (tiles != null && !ReferenceEquals(entry.Source, picture))
+        {
+            tiles.Dispose();
+            tiles = null;
+        }
+        bool drawn = DrawRasterizedDisplayList(canvas, picture.Picture, gpuContext,
+            width, height, zoom, reuseTileZoom, ref tiles);
+        _frameTiles[frameBox] = (picture, tiles);
+        return drawn;
+    }
+
+    /// <summary>The published picture for a top-level frame. The caller owns
+    /// one reference.</summary>
+    private SharedPicture? ComposeFramePicture(FrameView view)
+    {
+        var own = GetFrameDisplayList(view, null);
+        if (own == null) return null;
+
+        var key = new List<object>();
+        AddFrameKey(view, key, 0);
+        if (_composedFrames.TryGetValue(view, out var cached))
+        {
+            if (cached.Key.SequenceEqual(key))
+            {
+                cached.Picture.AddRef();
+                return cached.Picture;
+            }
+            cached.Picture.Dispose();
+        }
+
+        var size = _frameDisplayListSizes.GetValueOrDefault(view);
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(
+            SKRect.Create(0f, 0f, Math.Max(1f, size.Width), Math.Max(1f, size.Height)), useRTree: true);
+        RecordFrameTree(canvas, view, 0);
+        var shared = SharedPicture.Adopt(recorder.EndRecording());
+        _composedFrames[view] = (key, shared);
+        shared.AddRef();
+        return shared;
+    }
+
+    // Everything RecordFrameTree draws from, so a change in any of it re-records.
+    private void AddFrameKey(FrameView view, List<object> key, int depth)
+    {
+        if (GetFrameDisplayList(view, null) is { } picture) key.Add(picture);
+        if (_pressedControl != null) key.Add(_pressedControl);
+        if (depth >= 8) return;
+        foreach (var (box, child) in view.ChildFrames)
+        {
+            key.Add(box.BorderRect);
+            key.Add(child.Scroll);
+            AddFrameKey(child, key, depth + 1);
+        }
+    }
+
+    private void RecordFrameTree(SKCanvas canvas, FrameView view, int depth)
+    {
+        if (GetFrameDisplayList(view, null) is { } picture)
+            canvas.DrawPicture(picture);
+
+        var overlays = GetOverlayBoxes(view.RootBox);
+        Renderer.PaintLegacyTableBorders(canvas, view.RootBox, overlays);
+        Renderer.PaintNativeControlBorders(canvas, view.RootBox, _pressedControl,
+            redrawAuthoredBorders: IsGestureZoomActive,
+            focusedElement: _focusedInputFrame == view ? _focusedInput : null,
+            overlayBoxes: overlays);
+
+        if (depth >= 8) return;
+        foreach (var (box, child) in view.ChildFrames)
+        {
+            var rect = new RectangleF(box.X, box.Y,
+                Math.Max(0f, box.Width), Math.Max(0f, box.Height));
+            int state = canvas.Save();
+            canvas.ClipRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
+            canvas.Translate(rect.X - child.Scroll.X, rect.Y - child.Scroll.Y);
+            RecordFrameTree(canvas, child, depth + 1);
+            canvas.RestoreToCount(state);
+
+            if (child.FrameBorder)
+            {
+                using var g = Graphics.FromCanvas(canvas);
+                PaintFrameBorder(g, rect);
+            }
+        }
     }
 
     private static bool DrawRasterizedDisplayList(
@@ -5255,7 +5353,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 canvas.Translate(-layer.ScrollX, -layer.ScrollY);
                 var shared = layer.Picture;
-                if (!DrawRasterizedFrameDisplayList(canvas, shared, gpuContext,
+                if (!DrawRasterizedFrameDisplayList(canvas, frameBox, shared, gpuContext,
                         layer.PictureSize.Width, layer.PictureSize.Height,
                         zoom, _zoomRasterTimer.Enabled))
                     DrawPictureViaViewport(canvas, shared.Picture, gpuContext);
