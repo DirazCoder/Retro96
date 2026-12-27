@@ -152,6 +152,8 @@ public static class TableLayout
         var minW = new float[colCount];
         var prefW = new float[colCount];
         var hasAuthoredWidth = new bool[colCount];
+        // What content alone needs, ignoring authored cell widths.
+        var contentMinW = new float[colCount];
 
         float spacing0 = cellSpacingX * (colCount + 1);
         float chrome0 = tableFrameWidth;
@@ -180,6 +182,7 @@ public static class TableLayout
 
                 float? expl = ResolveCellWidth(cell.Box.Element, percentBase,
                     horizontalPadding, horizontalBorders);
+                float contentMinC = minC;
                 if (expl.HasValue)
                 {
                     minC = Math.Max(minC, expl.Value);
@@ -188,6 +191,7 @@ public static class TableLayout
 
                 if (col < colCount)
                 {
+                    contentMinW[col] = Math.Max(contentMinW[col], contentMinC);
                     hasAuthoredWidth[col] |= expl.HasValue;
                     minW[col] = Math.Max(minW[col], minC);
                     prefW[col] = Math.Max(prefW[col], prefC);
@@ -212,6 +216,7 @@ public static class TableLayout
 
                 float? expl = ResolveCellWidth(cell.Box.Element, percentBase,
                     horizontalPadding, horizontalBorders);
+                float contentMinC = minC;
                 if (expl.HasValue)
                 {
                     // In a table with its own width="", a spanning cell's width
@@ -233,6 +238,12 @@ public static class TableLayout
                     minSum += minW[c];
                     prefSum += prefW[c];
                 }
+
+                float contentDeficit = contentMinC - interColumnSpacing;
+                for (int c = cell.Col; c < end; c++)
+                    contentDeficit -= contentMinW[c];
+                if (contentDeficit > 0.5f)
+                    DistributeColspanDeficit(contentMinW, hasAuthoredWidth, cell.Col, end, contentDeficit);
 
                 float minDeficit = minC - minSum - interColumnSpacing;
                 if (minDeficit > 0.5f)
@@ -284,12 +295,15 @@ public static class TableLayout
         float chromeW = tableFrameWidth;
         float totalMin = minW.Sum() + spacing + chromeW;
         float totalPref = prefW.Sum() + spacing + chromeW;
+        for (int c = 0; c < colCount; c++)
+            contentMinW[c] = Math.Min(contentMinW[c], minW[c]);
+        float totalContentMin = contentMinW.Sum() + spacing + chromeW;
 
         float tableW;
         if (tableWidthAttr.HasValue)
             // As in old browsers, width="" never squeezes columns below their
             // minimum (e.g. width="1" around a 649px cell). Fixed layout is exempt.
-            tableW = Math.Max(Math.Max(1f, tableWidthAttr.Value), fixedLayout ? 0f : totalMin);
+            tableW = Math.Max(Math.Max(1f, tableWidthAttr.Value), fixedLayout ? 0f : totalContentMin);
         else if (cssWidthPercent is { } cssPct)
             tableW = Math.Max(1f, tableAvail * cssPct / 100f);
         else if (cssWidthPx is { } cssPx)
@@ -327,7 +341,17 @@ public static class TableLayout
             colW = (float[])minW.Clone();
             float availableColumns = innerW;
             float minimumColumns = colW.Sum();
-            if (minimumColumns > availableColumns + 0.5f && minimumColumns > 0f)
+            float contentColumns = contentMinW.Sum();
+            if (tableWidthAttr.HasValue && minimumColumns > availableColumns + 0.5f &&
+                minimumColumns > contentColumns && availableColumns >= contentColumns - 0.5f)
+            {
+                // Authored cell widths give way first; content keeps its room.
+                float keep = Math.Clamp((availableColumns - contentColumns)
+                                        / (minimumColumns - contentColumns), 0f, 1f);
+                for (int c = 0; c < colW.Length; c++)
+                    colW[c] = contentMinW[c] + (colW[c] - contentMinW[c]) * keep;
+            }
+            else if (minimumColumns > availableColumns + 0.5f && minimumColumns > 0f)
             {
                 float scale = availableColumns / minimumColumns;
                 for (int c = 0; c < colW.Length; c++)
@@ -1916,7 +1940,8 @@ public static class TableLayout
                     ? CachedCellMin(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right)
                     : CachedCellPref(entry.Box, pad.Left + pad.Right, brd.Left + brd.Right);
                 float? expl = ResolveCellWidth(entry.Box.Element, 0f, pad.Left + pad.Right, brd.Left + brd.Right);
-                if (expl.HasValue) cellW = Math.Max(cellW, expl.Value);
+                if (expl.HasValue && !(min && attrPx.HasValue))
+                    cellW = Math.Max(cellW, expl.Value);
                 colW[entry.Col] = Math.Max(colW[entry.Col], cellW);
             }
         }
