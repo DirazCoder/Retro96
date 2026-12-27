@@ -165,6 +165,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // frame; cleared by anything that invalidates the display lists so the
     // next paint-visible point republishes.
     private bool _framePublishedForCurrentLists;
+    // UI→engine scroll hand-off with version guards (see ScrollSync). The
+    // UI scrolls the last frame immediately and posts the offset; the
+    // publisher adopts it so the next frame carries it.
+    private readonly ScrollSync _scrollSync = new();
 
     // ── compositor (RETRO96_COMPOSITE_LAYERS, default on) ────────────
     // One persistent cache per canvas: chunks survive across frames and
@@ -3944,6 +3948,16 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         if (_document == null || _rootBox == null)
             return;
+
+        // Adopt the UI's scroll offset first: the frame we publish must
+        // carry the position the user actually sees, not the pre-wheel one.
+        // Tickets older than the frame being superseded are dropped by the
+        // version guard (they described a document that no longer exists).
+        if (_scrollSync.TryTakeEngineOffset(_publisher.CurrentVersion, out var sx, out var sy))
+        {
+            _scrollOffset.X = sx;
+            _scrollOffset.Y = sy;
+        }
 
         try
         {
@@ -8199,6 +8213,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float deltaY = (e.Delta / 120f) * 80f;
         if (Math.Abs(deltaY) < 0.01f) deltaY = Math.Sign(e.Delta) * 2f;
         _scrollOffset.Y = Math.Clamp(_scrollOffset.Y - deltaY, 0f, max);
+        // The offset now describes the last published frame; hand it to the
+        // engine side so the next publish keeps the user's position instead
+        // of snapping back to the pre-wheel offset.
+        _scrollSync.PostUiOffset(_publisher.CurrentVersion, _scrollOffset.X, _scrollOffset.Y);
         Invalidate();
     }
 
