@@ -100,6 +100,15 @@ public sealed class VbsSession : IDisposable
     /// the last error under On Error Resume Next).</summary>
     public VbsErrObject Err => _interpreter.Err;
 
+    /// <summary>Time budget per top-level Run/Call, in milliseconds; zero or
+    /// negative disables the limit. Infinite-loop protection for hosted
+    /// pages — the engine cuts the script off with a timeout error.</summary>
+    public int TimeLimitMs
+    {
+        get => _interpreter.TimeLimitMs;
+        set => _interpreter.TimeLimitMs = value;
+    }
+
     /// <summary>Output forwarding — only available when the host derives from
     /// SandboxedVbsHost (the default). Other hosts wire output themselves.</summary>
     public event Action<string>? Output
@@ -176,6 +185,12 @@ public sealed class VbsSession : IDisposable
             error = VbsEngine.ToErrorInfo(ex);
             return false;
         }
+        catch (VbsTimeoutException)
+        {
+            error = new VbsErrorInfo(0, "Script execution timed out.",
+                "Retro96 engine", 0);
+            return false;
+        }
     }
 
     /// <summary>Compiles and runs another block, preserving this session's state.</summary>
@@ -213,6 +228,12 @@ public sealed class VbsSession : IDisposable
         catch (VbsSyntaxException ex)
         {
             error = VbsEngine.ToErrorInfo(ex);
+            return false;
+        }
+        catch (VbsTimeoutException)
+        {
+            error = new VbsErrorInfo(0, "Script execution timed out.",
+                "Retro96 engine", 0);
             return false;
         }
     }

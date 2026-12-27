@@ -137,3 +137,12 @@ public class VbsRuntimeException : Exception
             : errSource;
     }
 }
+
+/// <summary>Engine execution limit — thrown when a script exceeds its time
+/// budget (infinite-loop protection). Deliberately NOT a
+/// VbsRuntimeException so `On Error Resume Next` cannot swallow it.</summary>
+public sealed class VbsTimeoutException : Exception
+{
+    public VbsTimeoutException()
+        : base("Script execution timed out.") { }
+}

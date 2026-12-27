@@ -102,6 +102,48 @@ public sealed class VbsInterpreter
 {
     private const int MaxCallDepth = 300;
 
+    // ── Execution limits (all tiers honour these) ────────────────────────
+    // A countdown decremented at every loop back-edge and procedure entry;
+    // when it hits zero the elapsed time is checked against the budget.
+    // Keeps infinite loops from hanging the host without paying a clock
+    // read per iteration. The timeout is a VbsTimeoutException, which On
+    // Error Resume Next cannot swallow.
+    private const int CheckInterval = 512;
+    private long _budgetStartMs;
+    private int _checkCountdown = CheckInterval;
+
+    /// <summary>Time budget per top-level entry (Run/Call), in
+    /// milliseconds. Default 30s — generous for era scripts, still cuts
+    /// infinite loops. Zero or negative disables the limit.</summary>
+    public int TimeLimitMs { get; set; } = 30_000;
+
+    /// <summary>Back-edge / call countdown checkpoint. Called by every
+    // loop iteration of every statement form and by procedure entries —
+    // the VM and JIT tiers call the same method so all tiers share one
+    // budget.</summary>
+    internal void Tick()
+    {
+        if (--_checkCountdown > 0) return;
+        _checkCountdown = CheckInterval;
+        if (TimeLimitMs > 0 && Environment.TickCount64 - _budgetStartMs > TimeLimitMs)
+            throw new VbsTimeoutException();
+    }
+
+    private void ResetBudget() =>
+        _budgetStartMs = Environment.TickCount64;
+
+    /// <summary>Stack guard for procedure entries: maps CLR stack
+    // exhaustion to VBScript error 28 before it can kill the process.</summary>
+    private static void EnsureStack()
+    {
+        try { System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack(); }
+        catch (System.InsufficientExecutionStackException)
+        {
+            throw new VbsRuntimeException(VbsErrorNumbers.OutOfStackSpace,
+                "Out of stack space");
+        }
+    }
+
     private readonly VbsScript _script;
     private readonly Dictionary<string, VbsCell> _globals = new(StringComparer.OrdinalIgnoreCase);
     // Host names a script may reuse for its own variables, Subs or Dims.
@@ -164,6 +206,7 @@ public sealed class VbsInterpreter
     public void Run(VbsScript script)
     {
         ArgumentNullException.ThrowIfNull(script);
+        ResetBudget();
         if (!ReferenceEquals(script, _script))
             RegisterProcedures(script);
 
@@ -193,6 +236,7 @@ public sealed class VbsInterpreter
     /// <summary>Host-call a procedure by name with by-value arguments.</summary>
     public VbsVariant CallProcedure(string name, params VbsVariant[] args)
     {
+        ResetBudget();
         if (!_procedures.TryGetValue(name, out var proc))
             throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
                 $"Sub or Function not defined: '{name}'");
@@ -206,10 +250,12 @@ public sealed class VbsInterpreter
     internal VbsVariant CallProcedureCells(VbsProcedure proc, VbsCell?[] args)
     {
         ArgumentNullException.ThrowIfNull(proc);
+        ResetBudget();
         if (args.Length != proc.Params.Count)
             throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
                 $"Wrong number of arguments: '{proc.Name}'");
 
+        EnsureStack();
         if (++_callDepth > MaxCallDepth)
         {
             _callDepth--;
@@ -785,6 +831,7 @@ public sealed class VbsInterpreter
         cell.Value = from;
         while (true)
         {
+            Tick();
             var cont = VbsOps.Compare(cell.Value, to, cmp);
             if (cont.Type != VbVarType.Boolean || !cont.AsBoolean()) break;
             try
@@ -824,6 +871,7 @@ public sealed class VbsInterpreter
         var cell = ResolveCellForWrite(stmt.Variable, f);
         foreach (var item in items)
         {
+            Tick();
             cell.Value = item;
             try
             {
@@ -840,6 +888,7 @@ public sealed class VbsInterpreter
     {
         while (true)
         {
+            Tick();
             if (stmt.Top != null && !TestPasses(stmt.Top, f)) break;
             try
             {
@@ -861,8 +910,12 @@ public sealed class VbsInterpreter
 
     private void ExecWhile(VbsWhileStatement stmt, VbsFrame f)
     {
-        while (EvalExpr(stmt.Condition, f).IsConditionTrue())
+        while (true)
+        {
+            Tick();
+            if (!EvalExpr(stmt.Condition, f).IsConditionTrue()) break;
             ExecuteStatementList(stmt.Body, f);
+        }
     }
 
     private void ExecExit(VbsExitStatement stmt)
@@ -1256,6 +1309,8 @@ public sealed class VbsInterpreter
             throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
                 $"Wrong number of arguments: '{proc.Name}'");
 
+        Tick();
+        EnsureStack();
         if (++_callDepth > MaxCallDepth)
         {
             _callDepth--;
@@ -1313,6 +1368,8 @@ public sealed class VbsInterpreter
             throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
                 $"Wrong number of arguments: '{proc.Name}'");
 
+        Tick();
+        EnsureStack();
         if (++_callDepth > MaxCallDepth)
         {
             _callDepth--;
