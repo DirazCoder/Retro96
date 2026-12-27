@@ -3633,11 +3633,6 @@ public class JsInterpreter
         return result;
     }
 
-    // Lets the host service input while a long script holds its thread.
-    // OBSOLETE once the engine owns a thread (the UI pumps itself); the
-    // engine-thread migration replaces this with real message processing.
-    internal static Action? Breather;
-
     /// <summary>Cooperative cancellation. Set by the host to abort the
     /// running script (tab close, navigation, stop button). Checked from
     /// CheckTimeout — the one choke point every tier funnels through
@@ -3664,7 +3659,6 @@ public class JsInterpreter
         _timeoutCheckCountdown = 64;
         if (_cancelRequested)
             throw new JsCancelledException();
-        Breather?.Invoke();
         if (_stopwatch.ElapsedMilliseconds > _timeLimitMs)
             throw new JsTimeoutException();
     }
