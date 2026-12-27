@@ -1977,9 +1977,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// Subclasses (tests) override the dialog itself, not this plumbing.</summary>
     private T ShowDialogBlockingEngine<T>(Func<T> showDialog)
     {
-        // Inline mode (headless tests / pre-flip): direct call.
+        // Parse-time scripts still run on the UI thread. Posting the dialog
+        // and waiting for it from there would deadlock the window.
         if (ReferenceEquals(_engineDispatcher, Engine.Threading.EngineDispatcher.Inline) ||
-            !IsHandleCreated || IsDisposed)
+            !IsHandleCreated || IsDisposed || !InvokeRequired)
         {
             return showDialog();
         }

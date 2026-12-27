@@ -1433,14 +1433,14 @@ public partial class Form1 : Form
             html = DecodeBody(success, metaCharset);
         }
 
-        BeginInvoke(() => _statusLabel.Text = "Parsing…");
+        ShowLoadStage("Parsing…");
 
         _pluginManager?.RaiseLoadProgress(url.ToAbsolute(), 0.8);
         success.Headers.TryGetValue("last-modified", out var lastMod);
         var (document, interpreter, state) = PrepareScripting(url, html, lastMod);
         state.Referrer = _referrerUrl ?? "";
 
-        BeginInvoke(() => _statusLabel.Text = "Fetching stylesheets…");
+        ShowLoadStage("Fetching stylesheets…");
         ApplyPageStyleSelection(document);
         HttpLinkHeaderParser.AddStylesheetLinks(document,
             success.Headers.TryGetValue("link", out string? linkHeader) ? linkHeader : null);
@@ -1459,7 +1459,7 @@ public partial class Form1 : Form
         Size canvasSize = GetCanvasSize();
         ResolveDocumentStyles(document, canvasSize.Width);
 
-        BeginInvoke(() => _statusLabel.Text = "Laying out…");
+        ShowLoadStage("Laying out…");
         _pluginManager?.RaiseLoadProgress(url.ToAbsolute(), 0.9);
 
         var rootBox = LayoutEngineApi.BuildLayoutTree(
@@ -3277,6 +3277,14 @@ public partial class Form1 : Form
         try { BeginInvoke(action); }
         catch (InvalidOperationException) { /* handle torn down under us */ }
     }
+
+    // Paints right away: a posted update would not show until the UI thread
+    // was idle, so a hang during parsing still read as "Connecting…".
+    private void ShowLoadStage(string stage) => OnUiThread(() =>
+    {
+        _statusLabel.Text = stage;
+        _statusLabel.Owner?.Update();
+    });
 
     private void OnCanvasStatusChanged(string status) =>
         BeginInvoke(() => _statusLabel.Text = status);
