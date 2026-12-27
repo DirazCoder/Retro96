@@ -8755,51 +8755,23 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         else if (e.KeyCode == Keys.Tab)
         {
             // FIX: Shift+Tab cycled FORWARD too — now it cycles backwards,
-            // and disabled controls are skipped.
-            MoveFocusToNextControl(e.Shift ? -1 : 1);
+            // and disabled controls are skipped. Focus order walks the box
+            // tree: engine work.
+            bool backwards = e.Shift;
+            RunOnEngine(() => MoveFocusToNextControl(backwards ? -1 : 1));
             e.Handled = true;
         }
         else if (e.KeyCode == Keys.Enter && _focusedInput != null)
         {
-            if (_focusedInput.TagName == "textarea")
-            {
-                // Enter is claimed by IsInputKey, so WinForms does not
-                // reliably follow it with KeyPress. Insert the textarea
-                // newline here instead of waiting for a character event.
-                var js = _focusedInputFrame?.Interpreter ?? _jsInterpreter;
-                var evt = js?.CreateKeyEvent("Enter", 13);
-                var down = js?.FireEvent(_focusedInput, "onkeydown", evt);
-                var press = js?.FireEvent(_focusedInput, "onkeypress", evt);
-                bool cancelled =
-                    (down is JsValue { Type: JsType.Boolean } downB && !downB.ToBoolean()) ||
-                    (press is JsValue { Type: JsType.Boolean } pressB && !pressB.ToBoolean());
-                if (!cancelled)
-                    FieldInsertText("\n");
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-            }
-            else if (IsEditableField(_focusedInput))
-            {
-                // Let page scripts see the key even with no <form> around the input
-                // (the common "text box + JS button" pattern). Returning false cancels.
-                var js = _focusedInputFrame?.Interpreter ?? _jsInterpreter;
-                var evt = js?.CreateKeyEvent("Enter", 13);
-                var down = js?.FireEvent(_focusedInput, "onkeydown", evt);
-                var press = js?.FireEvent(_focusedInput, "onkeypress", evt);
-                bool cancelled =
-                    (down is JsValue { Type: JsType.Boolean } downB && !downB.ToBoolean()) ||
-                    (press is JsValue { Type: JsType.Boolean } pressB && !pressB.ToBoolean());
-
-                // Era "form element pointer": the enclosing form may be a
-                // foster-parented one (the <form>-between-table-and-rows
-                // idiom) — FindEnclosingForm honours FormOwner.
-                var form = FindEnclosingForm(_focusedInput);
-                if (!cancelled && form != null)
-                    SubmitForm(form, null);
-
-                e.Handled = true;
-                e.SuppressKeyPress = true;
-            }
+            // Key events go to the page's interpreter and the field text
+            // lives in the DOM: engine work. The key is claimed now; the
+            // insertion/submit runs engine-side (script cancellation is
+            // honored there — a page returning false just cancels the DOM
+            // default, it cannot resurrect the keystroke).
+            var focused = _focusedInput;
+            RunOnEngine(() => RunFieldEnterKey(focused));
+            e.Handled = true;
+            e.SuppressKeyPress = true;
         }
         else if (e.KeyCode == Keys.Enter &&
                  FindFocusedDocument() is
@@ -8943,6 +8915,31 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // In particular Ctrl+A must never fall through into the character path.
         e.SuppressKeyPress = true;
         e.Handled = true;
+    }
+
+    /// <summary>Engine-side Enter handling for a focused field: fires
+    /// onkeydown/onkeypress (cancelable), inserts the newline, or submits
+    /// the enclosing form. Runs inside an engine batch.</summary>
+    private void RunFieldEnterKey(DomElement? focused)
+    {
+        if (focused == null || !ReferenceEquals(focused, _focusedInput)) return;
+        var js = _focusedInputFrame?.Interpreter ?? _jsInterpreter;
+        var evt = js?.CreateKeyEvent("Enter", 13);
+        var down = js?.FireEvent(focused, "onkeydown", evt);
+        var press = js?.FireEvent(focused, "onkeypress", evt);
+        bool cancelled =
+            (down is JsValue { Type: JsType.Boolean } downB && !downB.ToBoolean()) ||
+            (press is JsValue { Type: JsType.Boolean } pressB && !pressB.ToBoolean());
+        if (focused.TagName == "textarea")
+        {
+            if (!cancelled)
+                FieldInsertText("\n");
+            return;
+        }
+        if (!IsEditableField(focused)) return;
+        var form = FindEnclosingForm(focused);
+        if (!cancelled && form != null)
+            SubmitForm(form, null);
     }
 
     private void OnEmbeddedKeyDown(object? sender, KeyEventArgs e)
