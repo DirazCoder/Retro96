@@ -32,6 +32,12 @@ public static class HitTester
             box.Height + box.PaddingTop + box.PaddingBottom));
     }
 
+    // Children of a scrolled box are laid out where they were before scrolling.
+    private static (float X, float Y) InnerScroll(LayoutBox box) =>
+        box.Element?.Style?.Overflow is OverflowValue.Scroll or OverflowValue.Auto
+            ? (box.ScrollOffsetX, box.ScrollOffsetY)
+            : (0f, 0f);
+
     // Topmost first. Runs on every mouse move, so never look up a child's index here.
     private static IEnumerable<LayoutBox> PaintOrder(LayoutBox box)
     {
@@ -61,9 +67,13 @@ public static class HitTester
         // Outside the clip no child can be hit, so don't walk them.
         if (VisibleAt(childClip, x, y))
         {
+            var (dx, dy) = InnerScroll(box);
+            var shifted = childClip is { } c
+                ? new RectangleF(c.X + dx, c.Y + dy, c.Width, c.Height)
+                : childClip;
             foreach (var child in PaintOrder(box))
             {
-                var hit = ElementAtCore(child, x, y, childClip);
+                var hit = ElementAtCore(child, x + dx, y + dy, shifted);
                 if (hit != null) return hit;
             }
         }
@@ -84,9 +94,13 @@ public static class HitTester
 
         if (VisibleAt(childClip, x, y))
         {
+            var (dx, dy) = InnerScroll(box);
+            var shifted = childClip is { } c
+                ? new RectangleF(c.X + dx, c.Y + dy, c.Width, c.Height)
+                : childClip;
             foreach (var child in PaintOrder(box))
             {
-                var hit = DeepestCore(child, x, y, childClip);
+                var hit = DeepestCore(child, x + dx, y + dy, shifted);
                 if (hit != null) return hit;
             }
         }
@@ -107,9 +121,13 @@ public static class HitTester
 
         if (VisibleAt(childClip, x, y))
         {
+            var (dx, dy) = InnerScroll(box);
+            var shifted = childClip is { } c
+                ? new RectangleF(c.X + dx, c.Y + dy, c.Width, c.Height)
+                : childClip;
             foreach (var child in PaintOrder(box))
             {
-                var hit = TextCore(child, x, y, childClip);
+                var hit = TextCore(child, x + dx, y + dy, shifted);
                 if (hit != null) return hit;
             }
         }

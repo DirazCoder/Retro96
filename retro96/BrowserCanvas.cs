@@ -11283,8 +11283,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (controlBox != null)
             {
                 var hitRect = controlBox.BorderRect;
-                if (hitRect.Contains(x, y))
-                    return new TextSelectionHit(controlBox, GetControlTextOffset(controlBox, x, y));
+                var (cx, cy) = ToBoxSpace(controlBox, x, y);
+                if (hitRect.Contains(cx, cy))
+                    return new TextSelectionHit(controlBox, GetControlTextOffset(controlBox, cx, cy));
             }
 
             // Common case: the deepest hit is already the text fragment. Avoid a
@@ -11302,10 +11303,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                             return new TextSelectionHit(deepest, GetTextOffsetAtPoint(deepest, x - animatedX));
                     }
                 }
-                else if (ClipOverlayRectToAncestors(deepest, rect, 0f, 0f).Contains(x, y))
+                else
                 {
-                    return new TextSelectionHit(deepest,
-                        GetTextOffsetAtPoint(deepest, x + InnerScrollX(deepest)));
+                    var (bx, by) = ToBoxSpace(deepest, x, y);
+                    if (rect.Contains(bx, by))
+                        return new TextSelectionHit(deepest, GetTextOffsetAtPoint(deepest, bx));
                 }
             }
 
@@ -11315,8 +11317,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (candidate.BoxType != BoxType.Replaced || !IsPageSelectableControl(candidate.Element))
                     continue;
                 var hitRect = candidate.BorderRect;
-                if (hitRect.Contains(x, y))
-                    return new TextSelectionHit(candidate, GetControlTextOffset(candidate, x, y));
+                var (cx, cy) = ToBoxSpace(candidate, x, y);
+                if (hitRect.Contains(cx, cy))
+                    return new TextSelectionHit(candidate, GetControlTextOffset(candidate, cx, cy));
                 break;
             }
         }
@@ -11340,11 +11343,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (box != null && IsSelectionEligibleBox(box))
         {
             if (!TryGetSelectionAnimationOffset(box, root, out float boxAnimationX)) return null;
-            var shifted = box.BorderRect;
-            shifted.X += boxAnimationX;
-            if (!ClipOverlayRectToAncestors(box, shifted, 0f, 0f).Contains(x, y)) return null;
-            return new TextSelectionHit(box,
-                GetTextOffsetAtPoint(box, x - boxAnimationX + InnerScrollX(box)));
+            var (bx, by) = ToBoxSpace(box, x, y);
+            var visibleRect = box.BorderRect;
+            visibleRect.X += boxAnimationX;
+            if (!visibleRect.Contains(bx, by)) return null;
+            return new TextSelectionHit(box, GetTextOffsetAtPoint(box, bx - boxAnimationX));
         }
 
         return null;
@@ -11414,16 +11417,6 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         int length = GetSelectionBoxTextLength(best);
         int offset = x <= bestLeft ? 0 : length;
         return new TextSelectionHit(best, offset);
-    }
-
-    private static float InnerScrollX(LayoutBox box)
-    {
-        float scroll = 0f;
-        for (var current = box; current != null; current = current.Parent)
-            if (ReferenceEquals(current.Element?.LayoutBox, current) &&
-                current.Element?.Style?.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
-                scroll += current.ScrollOffsetX;
-        return scroll;
     }
 
     private static bool IsSelectionAnimated(DomElement? element)
