@@ -947,7 +947,16 @@ public sealed class VbsParser
     {
         while (CheckPunct("("))
         {
+            int open = _pos;
             var args = ParseParenArgs();
+
+            // `Echo (a) & b`: the parentheses only start the first bare
+            // argument, so reread them as part of that expression.
+            if (!isSet && args.Count == 1 && AtBinaryOperator())
+            {
+                _pos = open;
+                break;
+            }
 
             // `a.Item("x").Value = y`: the call is only a step in a longer chain.
             if (CheckPunct("."))
@@ -1017,6 +1026,15 @@ public sealed class VbsParser
     private bool AtStatementBoundary() =>
         Peek() is VbsEofToken or VbsEndOfLineToken ||
         CheckPunct(":") || CheckKw("ELSE");
+
+    // '=' is left out: after `name(x)` it means assignment.
+    private bool AtBinaryOperator() => Peek() switch
+    {
+        VbsPunctToken p => p.Text is "&" or "+" or "-" or "*" or "/" or "\\" or "^"
+            or "<>" or "<" or ">" or "<=" or ">=",
+        VbsKeywordToken k => k.Keyword is "MOD" or "AND" or "OR" or "XOR" or "EQV" or "IMP" or "IS",
+        _ => false,
+    };
 
     /// <summary>Parenthesized argument list. Leading commas produce an Empty
     /// literal so `GetObject(, "ProgID")` (omitted first argument) parses.</summary>

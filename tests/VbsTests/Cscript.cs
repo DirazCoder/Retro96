@@ -24,9 +24,10 @@ internal static class Cscript
     private static readonly Regex ErrorLine = new(
         @"\((\d+), \d+\) Microsoft VBScript (?:runtime|compilation) error: (.*)");
 
-    // cscript can quote the operand as '[string: "c"]' where Retro96 says 'c'.
+    // The two engines name different things after "Type mismatch" (a variable
+    // on one side, its value on the other), so that suffix is not compared.
     private static string Normalize(string description) =>
-        Regex.Replace(description.Trim(), @"'\[string: ""(.*?)""\]'", "'$1'");
+        Regex.Replace(description.Trim(), @"^(Type mismatch): '.*'$", "$1");
 
     public static (string Output, string Err) Run(string source)
     {
@@ -88,7 +89,7 @@ internal static class Cscript
         if (err != "none" && err != "timeout")
         {
             var parts = err.Split('|');
-            err = $"{parts[^1]}|{string.Join('|', parts[1..^2])}";
+            err = $"{parts[^1]}|{Normalize(string.Join('|', parts[1..^2]))}";
         }
         var real = Run(source);
         return real == (output, err) ? null
