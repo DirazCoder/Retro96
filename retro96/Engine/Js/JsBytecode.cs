@@ -2,7 +2,7 @@ namespace Retro96.Engine.Js;
 
 /// <summary>
 /// Compact bytecode for the Retro96 JS engine (Phase 2 of the tiering
-/// plan, docs/js-vm-design.md). One flat byte stream per function/program,
+/// plan). One flat byte stream per function/program,
 /// a constant pool, resolved identifier sites, static jumps and an
 /// exception-handler region table.
 ///

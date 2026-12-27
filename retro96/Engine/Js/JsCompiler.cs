@@ -3,7 +3,7 @@ using System.Collections.Generic;
 namespace Retro96.Engine.Js;
 
 /// <summary>
-/// AST → bytecode (Phase 2 of docs/js-vm-design.md). Compilation is purely
+/// AST → bytecode (Phase 2 of the tiering plan). Compilation is purely
 /// structural: every decision the tree-walking interpreter makes from the
 /// AST shape (reference-before-RHS ordering, receiver rules, era error
 /// message wording, navigation hooks, arguments syncing, for-in key

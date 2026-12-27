@@ -5,7 +5,7 @@ using System.Runtime.CompilerServices;
 namespace Retro96.Engine.Js;
 
 /// <summary>
-/// The bytecode VM (Phase 2 of docs/js-vm-design.md).
+/// The bytecode VM (Phase 2 of the tiering plan).
 ///
 /// Every opcode routes its runtime work through the same machinery the
 /// tree-walking interpreter uses — JsScope chains (with/eval/arguments
@@ -348,8 +348,8 @@ internal sealed class JsVm
 
     // ────────────────────────────────────────────────────────────────
     // JIT tier (Phase 4): entry-point hot counting, compiled
-    // invocation and OSR transfer. See JsJit for the compiler and
-    // docs/js-vm-design.md §6.
+    // invocation and OSR transfer. See JsJit for the
+    // compiler.
     // ────────────────────────────────────────────────────────────────
 
     /// <summary>Per-engine JIT compile budget. Each DynamicMethod's first

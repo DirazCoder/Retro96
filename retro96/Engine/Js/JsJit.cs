@@ -14,7 +14,7 @@ namespace Retro96.Engine.Js;
 internal delegate void JsJitEntry(JsInterpreter interp, JsVm.Frame f);
 
 /// <summary>
-/// The JIT tier (Phase 4 of docs/js-vm-design.md).
+/// The JIT tier (Phase 4 of the tiering plan).
 ///
 /// A TEMPLATE JIT: <see cref="System.Reflection.Emit.DynamicMethod"/> IL
 /// emitted per bytecode instruction of the same <see cref="JsFunctionCode"/>

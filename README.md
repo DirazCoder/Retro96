@@ -53,7 +53,7 @@ network -> HTML/CSS parse -> DOM + scripts -> style -> layout -> SKPicture displ
 
 **Caches.** Fonts, decoded images (duplicate requests are merged, failures back off) and HTTP responses (LRU, 128 entries or 16 MB).
 
-**Scripting.** JavaScript has three tiers: a tree-walking reference interpreter, a bytecode VM and a JIT. The browser uses the JIT by default. See [the VM design notes](docs/js-vm-design.md).
+**Scripting.** JavaScript has three tiers: a tree-walking reference interpreter, a bytecode VM and a JIT. The browser uses the JIT by default.
 
 To rule out an optimisation while debugging, set `RETRO96_INCREMENTAL_LAYOUT=0`, `RETRO96_COMPOSITE_LAYERS=0` or `RETRO96_JS_TIER=interpreter`.
 
