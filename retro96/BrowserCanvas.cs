@@ -7389,15 +7389,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // visible mask glyph outside the highlight. Repainting the content face
         // when a selection exists keeps the masked text, its character advances,
         // and the selection rectangle on exactly the same coordinate system.
-        bool paintLiveFieldText = needsTextRepaint || selEnd > selStart;
+        bool paintLiveFieldText = OverlayOwnsFieldText(el) ||
+            needsTextRepaint || selEnd > selStart;
         using var focusedTextFormat = NewFieldFormat(noWrap: true);
         focusedTextFormat.LineAlignment = StringAlignment.Center;
 
         if (paintLiveFieldText)
         {
             using (var background = new SolidBrush(fieldBackground))
-                g.FillRectangle(background, face.X + 2 - scrollX, face.Y + 2 - scrollY,
-                    Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
+                g.FillRectangle(background, face.X - scrollX, face.Y - scrollY,
+                    face.Width, face.Height);
 
             float visibleLeft = face.X + 2 - scrollX;
             float visibleRight = face.Right - 2 - scrollX;
@@ -9654,6 +9655,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         RunOnEngine(() =>
         {
+            // The overlay draws over the recorded text; blur re-records it.
+            if (OverlayOwnsFieldText(el))
+            {
+                InvalidateFromBatch();
+                return;
+            }
             if (!TryRepaintChangedAreas(doc, new Dictionary<DomElement, int>(), [el]))
             {
                 RerenderOnEngine();
@@ -9662,6 +9669,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             InvalidateFromBatch();
         });
     }
+
+    // A background image can't be repainted by the overlay's flat fill.
+    private bool OverlayOwnsFieldText(DomElement el) =>
+        el.TagName == "input" && _focusedInputFrame == null &&
+        string.IsNullOrEmpty(el.Style?.BackgroundImage);
 
     // ── Field text helpers ────────────────────────────────────────────────
 
