@@ -1202,7 +1202,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Anything else marked dirty changed in a way this can't see.
         foreach (var element in document.ElementDescendants())
             if (LayoutInvalidation.GetDirty(element) == LayoutDirtyKind.Self && !changed.Contains(element))
-                return false;
+                return PatchBail("unreported change", element);
 
         foreach (var element in changed)
             if (!TryPatchElement(document, element))
@@ -1219,14 +1219,15 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private bool TryPatchElement(DomDocument document, DomElement element)
     {
-        if (element.ElementChildren().Any()) return false;
+        if (element.ElementChildren().Any()) return PatchBail("has child elements", element);
         // An inline element has no box of its own; its text sits in the parent's.
         var container = element.LayoutBox ?? (element.Parent as DomElement)?.LayoutBox;
-        if (container?.Element == null || !IsSizeIndependentOfText(container)) return false;
+        if (container?.Element == null) return PatchBail("no box", element);
+        if (!IsSizeIndependentOfText(container)) return PatchBail("size may depend on text", element);
 
         var root = container;
         while (root.Parent != null) root = root.Parent;
-        if (!ReferenceEquals(root, _rootBox)) return false;
+        if (!ReferenceEquals(root, _rootBox)) return PatchBail("box not in live tree", element);
 
         float viewportWidth = 0f;
         for (var box = container; box != null && viewportWidth <= 0f; box = box.Parent)
@@ -1234,7 +1235,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (viewportWidth <= 0f ||
             !Engine.Css.StyleResolver.TryResolveElement(element, document, viewportWidth) ||
             element.Style is not { } style)
-            return false;
+            return PatchBail("restyle failed", element);
 
         var boxes = container.Descendants().Prepend(container).ToList();
         // Row alignment gives cells a cloned style, which keeps the old colours.
@@ -1251,7 +1252,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         var runs = boxes.Where(box => ReferenceEquals(box.Element, element) &&
             !string.IsNullOrWhiteSpace(box.TextRun)).ToList();
         if (text.Length == 0 && runs.Count == 0) return true;
-        if (runs.Count != 1 || text.Length == 0 || text.Any(char.IsWhiteSpace)) return false;
+        if (runs.Count != 1 || text.Length == 0 || text.Any(char.IsWhiteSpace))
+            return PatchBail($"{runs.Count} text runs for '{text}'", element);
 
         var run = runs[0];
         if (run.TextRun == text) return true;
@@ -1260,14 +1262,14 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (boxes.Any(box => !ReferenceEquals(box, run) &&
                 (!string.IsNullOrWhiteSpace(box.TextRun) || box.BoxType == BoxType.Replaced) &&
                 box.Y < run.Y + run.Height && box.Y + box.Height > run.Y))
-            return false;
+            return PatchBail("shares its line", element);
 
         var runStyle = run.StyleOverride ?? style;
         if (runStyle.TextTransform != TextTransform.None ||
             Math.Abs(InlineLayout.MeasureTextWidth(run.TextRun!, runStyle) - run.Width) > 1f)
-            return false;
+            return PatchBail("old width does not match", element);
         float width = InlineLayout.MeasureTextWidth(text, runStyle);
-        if (width > container.Width) return false;
+        if (width > container.Width) return PatchBail("new text does not fit", element);
 
         var align = (container.StyleOverride ?? container.Element.Style)?.TextAlign;
         if (align == TextAlign.Center) run.X += (run.Width - width) / 2f;
@@ -1275,6 +1277,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         run.TextRun = text;
         run.Width = width;
         return true;
+    }
+
+    // The note shows up in the timing log, on the reflow that follows.
+    private static bool PatchBail(string why, DomElement element)
+    {
+        Retro96.DebugLog.Note($"patch bail: {why} on {element.GetAttr("id") ?? element.TagName}");
+        return false;
     }
 
     // False when some ancestor shrink-wraps its contents.
