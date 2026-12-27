@@ -33,6 +33,30 @@ Old pages often checked which browser they were running in. You can pick how Ret
 
 Plugins are `.r96p` packages that run in a sandboxed process and only get the permissions you approve. Build them with the [Retro96 Plugin SDK](https://github.com/DirazCoder/Retro96-plugin-sdk).
 
+## Architecture
+
+```
+network -> HTML/CSS parse -> DOM + scripts -> style -> layout -> SKPicture display lists
+                         engine thread                             |
+                                                         published frame
+                                                                   v
+                              UI thread: GPU tiles and layers -> screen
+```
+
+**Threads.** Each window has one long-lived engine thread that owns the DOM, scripts, style, layout, timers and display-list recording. It hands the UI thread immutable, reference-counted frames. The UI thread never waits on it: input goes into a queue (mouse moves and resizes collapse to the latest value), and scrolling moves the last frame right away.
+
+**Incremental layout.** DOM changes mark nodes dirty. Only those get restyled and laid out again; a clean box is reused if its containing width and height haven't changed, and is just moved if something above it grew. Framesets, some float changes and table column re-measuring fall back to a full layout.
+
+**Compositing.** Positioned content is recorded as separate paint chunks, so only dirty chunks are re-recorded. An element that script keeps moving can be promoted to its own bitmap layer, which is then moved without repainting. Layers are capped at 48 and 192 MB.
+
+**GPU and culling.** SkiaSharp draws through an OpenGL surface. Display lists are rasterized into 512 px tiles, only for the visible area plus a margin, and reused while you scroll. A style change that only affects paint redraws the tiles under it. Inside clipped containers, subtrees that are out of view are skipped.
+
+**Caches.** Fonts, decoded images (duplicate requests are merged, failures back off) and HTTP responses (LRU, 128 entries or 16 MB).
+
+**Scripting.** JavaScript has three tiers: a tree-walking reference interpreter, a bytecode VM and a JIT. The browser uses the JIT by default. See [the VM design notes](docs/js-vm-design.md).
+
+To rule out an optimisation while debugging, set `RETRO96_INCREMENTAL_LAYOUT=0`, `RETRO96_COMPOSITE_LAYERS=0` or `RETRO96_JS_TIER=interpreter`.
+
 ## Building
 
 You need Windows and the .NET 11 SDK.
