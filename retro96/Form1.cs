@@ -3885,12 +3885,12 @@ public partial class Form1 : Form
 <HEAD>
 <TITLE>Retro96</TITLE>
 <STYLE TYPE=""text/css"">
-#gear { position: absolute; top: 8px; right: 12px; font-family: ""Segoe UI Symbol""; font-size: 18pt; text-decoration: none; }
+#gear { position: absolute; top: 8px; right: 12px; }
 __STYLE__
 </STYLE>
 </HEAD>
 <BODY BGCOLOR=""__BACKGROUND__"" TEXT=""__TEXT__"" LINK=""#0000EE"" VLINK=""#551A8B"" ALINK=""#FF0000"">
-<A ID=""gear"" HREF=""retro96:customise"" TITLE=""Customise this page"">&#9881;</A>
+<A ID=""gear"" HREF=""retro96:customise"" TITLE=""Customise this page""><IMG SRC=""data:image/png;base64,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"" WIDTH=""24"" HEIGHT=""24"" BORDER=""0"" ALT=""Settings""></A>
 <CENTER>
 <TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""0"" CELLSPACING=""0"">
 <TR><TD ALIGN=""LEFT"">
