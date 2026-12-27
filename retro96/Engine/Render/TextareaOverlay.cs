@@ -101,14 +101,29 @@ public static class TextareaOverlay
         int last = visibleLineCount == int.MaxValue
             ? lines.Count
             : Math.Min(lines.Count, first + Math.Max(0, visibleLineCount));
-        for (int line = first; line < last; line++)
+        // No pixel snapping: the cached page and the live focused overlay must
+        // place glyphs identically at any scale, or the text shifts on focus.
+        var sk = font.SkFont;
+        var saved = (sk.Edging, sk.Hinting, sk.Subpixel, sk.BaselineSnap);
+        sk.Edging = SKFontEdging.Antialias;
+        sk.Hinting = SKFontHinting.None;
+        sk.Subpixel = true;
+        sk.BaselineSnap = false;
+        try
         {
-            var (start, end) = lines[line];
-            if (end <= start || start < 0 || end > text.Length) continue;
-            float drawY = y + (line - scrollLine) * lineHeight;
-            float baseline = drawY + font.AscentPx;
-            canvas.DrawText(text[start..end], x, baseline,
-                SKTextAlign.Left, font.SkFont, paint);
+            for (int line = first; line < last; line++)
+            {
+                var (start, end) = lines[line];
+                if (end <= start || start < 0 || end > text.Length) continue;
+                float drawY = y + (line - scrollLine) * lineHeight;
+                float baseline = drawY + font.AscentPx;
+                canvas.DrawText(text[start..end], x, baseline,
+                    SKTextAlign.Left, sk, paint);
+            }
+        }
+        finally
+        {
+            (sk.Edging, sk.Hinting, sk.Subpixel, sk.BaselineSnap) = saved;
         }
     }
 
