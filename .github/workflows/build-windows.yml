@@ -1,0 +1,53 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Build configuration
+        type: choice
+        options: [Release, Debug]
+        default: Release
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.rid }} (${{ inputs.configuration }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        rid: [win-x64, win-arm64]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 11.0.x
+
+      # Folder publish on purpose: the plugin sandbox copies the whole app
+      # directory into its AppContainer and expects the exe to be in it.
+      # Debug overrides the csproj, which otherwise strips PDBs, stack traces
+      # and exception messages in every configuration.
+      - name: Publish
+        shell: pwsh
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+          RID: ${{ matrix.rid }}
+        run: |
+          $extra = if ($env:CONFIGURATION -eq 'Debug') {
+            '-p:PublishReadyToRun=false', '-p:DebugType=portable', '-p:DebugSymbols=true',
+            '-p:StackTraceSupport=true', '-p:UseSystemResourceKeys=false'
+          } else {
+            '-p:PublishReadyToRun=true', '-p:TieredPGO=true'
+          }
+          dotnet publish retro96/Retro96.csproj -c $env:CONFIGURATION -r $env:RID --self-contained true -p:PublishAot=false -p:PublishTrimmed=false -p:PublishSingleFile=false @extra -o publish
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Retro96-${{ matrix.rid }}-${{ inputs.configuration }}
+          path: publish/
+          if-no-files-found: error
