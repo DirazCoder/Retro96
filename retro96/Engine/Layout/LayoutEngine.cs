@@ -1756,6 +1756,12 @@ public static class LayoutEngine
 
             float collapsedMargin = CollapseMargins(prevMarginBottom, child.MarginTop);
 
+            // body's top margin collapses with that of its first block (CSS 2.1 8.3.1);
+            // body already sits at its own margin, so only the excess is added.
+            if (box.Element?.TagName == "body" && currentY == contentY &&
+                box.PaddingTop == 0f && box.BorderTop == 0f)
+                collapsedMargin = CollapseMargins(box.MarginTop, collapsedMargin) - box.MarginTop;
+
             float placedX = contentX + child.MarginLeft;
             float placedY = currentY + collapsedMargin;
             if (child.MovesAsSubtree)
