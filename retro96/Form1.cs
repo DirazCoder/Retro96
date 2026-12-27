@@ -1784,6 +1784,21 @@ public partial class Form1 : Form
             // script execution blocks tokenization at its source position.
             // Await the asynchronous, deduplicated resource loader from a
             // worker so a WinForms synchronization context cannot deadlock.
+            // The resource loader is HTTP-only, so local pages read from disk.
+            // Gated on where the page came from: a web page must not reach
+            // local files through <base href="file:">.
+            if (string.Equals(document.DocumentUrl?.Scheme, "file", StringComparison.OrdinalIgnoreCase))
+            {
+                var target = ParsedUrl.Parse(FileUrls.Resolve(document.BaseUrl, sourceUrl));
+                if (target.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? path = FileUrls.LocalPathFromFileUrl(target);
+                    return path != null && File.Exists(path)
+                        ? BodyDecoder.Decode(File.ReadAllBytes(path), null)
+                        : null;
+                }
+            }
+
             string key = document.BaseUrl.Resolve(sourceUrl).ToAbsolute();
             if (!_prefetchedScripts.Remove(key, out var task))
                 task = Task.Run(() => _resourceLoader.FetchAsync(

@@ -99,6 +99,7 @@ public static class HtmlParser
         var doc = new DomDocument(cookies)
         {
             BaseUrl = baseUrl,
+            DocumentUrl = baseUrl,
             Charset = "iso-8859-1",
             ScriptingEnabled = scripting
         };

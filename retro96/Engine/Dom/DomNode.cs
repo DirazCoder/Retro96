@@ -377,6 +377,8 @@ public class DomDocument : DomNode
 
     public string       Title        { get; set; } = "";
     public ParsedUrl?   BaseUrl      { get; set; }
+    // Where the document was loaded from; unlike BaseUrl, <base> cannot move it.
+    public ParsedUrl?   DocumentUrl  { get; init; }
     public float        TextSizeScale { get; set; } = 1f;
     public string       BaseTarget   { get; set; } = "";
     public string       Charset      { get; set; } = "iso-8859-1";
