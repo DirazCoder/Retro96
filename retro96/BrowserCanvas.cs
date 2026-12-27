@@ -1194,7 +1194,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Returning false is always safe: the caller then reflows everything.
     public bool TryPatchTextAndColors(DomDocument document, HashSet<DomElement> changed)
     {
-        if (!ReferenceEquals(document, _document) || _rootBox == null || _batchingReflow ||
+        if (!ReferenceEquals(document, _document) || _rootBox == null || _reflowQueued ||
             LayoutInvalidation.IsStyleRulesChanged(document))
             return false;
         using var timing = Retro96.DebugLog.Time("patch-text");
