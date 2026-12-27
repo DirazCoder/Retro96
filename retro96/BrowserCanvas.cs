@@ -236,6 +236,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         catch (InvalidOperationException) { /* handle torn down under us */ }
     }
 
+    /// <summary>Capture toggle usable from engine batches: direct on the
+    /// UI thread, marshalled when called from the engine thread.</summary>
+    private void SetCaptureFromBatch(bool capture)
+    {
+        if (!InvokeRequired) { Capture = capture; return; }
+        if (!IsHandleCreated || IsDisposed) return;
+        try { BeginInvoke(() => Capture = capture); }
+        catch (InvalidOperationException) { }
+    }
+
     /// <summary>Invalidate usable INSIDE engine batches: same-thread calls
     /// invalidate directly (the UI thread); engine-thread calls coalesce to
     /// one marshalled invalidate at batch end (RunOnEngine).</summary>
@@ -10310,6 +10320,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_openSelectMenu != null && !_openSelectMenu.IsDisposed)
             CloseOpenSelectMenu();
 
+        // Everything from here reads the box tree (hit tests, press states,
+        // :active restyle, selection anchors): engine work. Fast-path UI
+        // captures (scrollbar drags) return without queuing.
+        RunOnEngine(() => RunMouseDownBatch(e));
+    }
+
+    private void RunMouseDownBatch(MouseEventArgs e)
+    {
         var currentDocument = _document;
         if (e.Button != MouseButtons.Left || _rootBox == null || currentDocument == null)
             return;
@@ -11488,10 +11506,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     {
         base.OnMouseUp(e);
 
+        // UI-owned capture releases first (scrollbar drags); the rest is
+        // engine work (click dispatch, press-state clear, selection).
+        RunOnEngine(() => RunMouseUpBatch(e));
+    }
+
+    private void RunMouseUpBatch(MouseEventArgs e)
+    {
         if (_overflowDragElement != null)
         {
             _overflowDragElement = null;
-            Capture = false;
+            SetCaptureFromBatch(false);
             return;
         }
 
@@ -11499,7 +11524,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _topScrollbarDragAxis = null;
             _topScrollbarGrabOffset = 0f;
-            Capture = false;
+            SetCaptureFromBatch(false);
             Invalidate();
             return;
         }
@@ -11509,7 +11534,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _frameScrollbarDragBox = null;
             _frameScrollbarDragView = null;
             _frameScrollbarMouseDownHandled = false;
-            Capture = false;
+            SetCaptureFromBatch(false);
             Invalidate();
             return;
         }
@@ -11517,7 +11542,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_frameScrollbarMouseDownHandled)
         {
             _frameScrollbarMouseDownHandled = false;
-            Capture = false;
+            SetCaptureFromBatch(false);
             return;
         }
 
@@ -11525,7 +11550,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _textareaHorizontalScrollbarDragging = false;
             _textareaHorizontalScrollbarDragFrame = null;
-            Capture = false;
+            SetCaptureFromBatch(false);
             PersistFocusedTextareaScrollState();
             return;
         }
@@ -11534,7 +11559,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _textareaScrollbarDragging = false;
             _textareaScrollbarDragFrame = null;
-            Capture = false;
+            SetCaptureFromBatch(false);
             PersistFocusedTextareaScrollState();
             return;
         }
@@ -11544,7 +11569,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _selectScrollbarDragging = false;
             _selectScrollbarDragSelect = null;
             _selectScrollbarDragFrame = null;
-            Capture = false;
+            SetCaptureFromBatch(false);
             return;
         }
 
@@ -11559,7 +11584,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             float py = e.Y / EffectiveZoom + PaintScrollY;
             if (TryGetEmbeddedBox(embed, out var eb))
                 SendEmbeddedInput(embed, MakeEmbeddedMouseEvent(EmbeddedInputEventKind.MouseUp, e, eb, px, py));
-            Capture = false;
+            SetCaptureFromBatch(false);
             return;
         }
 
@@ -11568,7 +11593,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             string action = _embeddedMidiPressedAction;
             _embeddedMidiPressedAction = null;
             _embeddedMidiVolumeDragging = false;
-            Capture = false;
+            SetCaptureFromBatch(false);
             if (e.Button == MouseButtons.Left && action != "none")
                 EmbeddedMidiControlRequested?.Invoke(action);
             return;
@@ -11582,7 +11607,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         bool wasSelecting = _selecting;
         _selecting = false;
-        Capture = false;
+        SetCaptureFromBatch(false);
 
         // Release any pressed button bevel and clear :active in the same
         // document that received the mouse-down.
