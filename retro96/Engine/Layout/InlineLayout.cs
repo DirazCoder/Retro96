@@ -1796,7 +1796,7 @@ public static class InlineLayout
         return null;
     }
 
-    private static string TransformText(string text, TextTransform transform) =>
+    internal static string TransformText(string text, TextTransform transform) =>
         transform switch
         {
             TextTransform.Uppercase => text.ToUpperInvariant(),

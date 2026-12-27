@@ -1449,6 +1449,11 @@ public static class HtmlParser
 
             var parent = _current!;
 
+            // Whitespace between <html> and <head> is not a node, so
+            // documentElement.firstChild is HEAD.
+            if (parent == _html && parent.Children.Count == 0 && IsAllHtmlWhitespace(data))
+                return;
+
             switch (parent.TagName)
             {
                 case "title":

@@ -3640,6 +3640,31 @@ public static class DomBindings
             return bounds;
         }
 
+        // innerText as rendered: text-transform applied, :before/:after
+        // content included. DomElement.InnerText stays the raw source text.
+        private static void AppendRenderedText(DomElement element, System.Text.StringBuilder sb)
+        {
+            var style = element.Style;
+            AppendGenerated(style?.GeneratedBefore, sb);
+            foreach (var child in element.Children)
+            {
+                if (child is DomText text)
+                    sb.Append(style == null ? text.Data
+                        : Retro96.Engine.Layout.InlineLayout.TransformText(text.Data, style.TextTransform));
+                else if (child is DomElement elem && elem.TagName is not ("style" or "script" or
+                         "noscript" or "xml" or "comment" or "noembed" or "nolayer" or "server"))
+                    AppendRenderedText(elem, sb);
+            }
+            AppendGenerated(style?.GeneratedAfter, sb);
+        }
+
+        private static void AppendGenerated(ComputedStyle? pseudo, System.Text.StringBuilder sb)
+        {
+            if (pseudo?.ResolvedGeneratedContentText is { } content &&
+                pseudo.Display != Css.DisplayValue.None)
+                sb.Append(Retro96.Engine.Layout.InlineLayout.TransformText(content, pseudo.TextTransform));
+        }
+
         private (double Width, double Height) ClientMetrics()
         {
             var box = _element.Box;
@@ -4065,8 +4090,14 @@ public static class DomBindings
                         return JsValue.From(sb.ToString());
                     }
                 case "innerText":
-                case "text":
                 case "outerText":
+                    {
+                        EnsureLayoutForGeometryRead();
+                        var rendered = new System.Text.StringBuilder();
+                        AppendRenderedText(_element, rendered);
+                        return JsValue.From(rendered.ToString());
+                    }
+                case "text":
                     return JsValue.From(_element.InnerText);
                 case "outerHTML":
                     {
