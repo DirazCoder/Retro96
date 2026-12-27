@@ -6423,7 +6423,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     var (start, _) = geo.Lines[line];
                     float cx = textX + Measure(start, caret);
                     float caretY = textY + (line - scrollLine) * lineHeight;
-                    using var caretPen = new Pen(Color.Black, 1);
+                    using var caretPen = new Pen(foregroundColor, 1);
                     g.DrawLine(caretPen, cx, caretY, cx, caretY + lineHeight);
                 }
 
@@ -6694,7 +6694,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             var (start, _) = lines[line];
             float cx = textX + Measure(start, caret);
             float caretY = textY + (line - scrollLine) * lineHeight;
-            using var caretPen = new Pen(Color.Black, 1);
+            using var caretPen = new Pen(fieldForeground, 1);
             g.DrawLine(caretPen, cx, caretY, cx, caretY + lineHeight);
         }
         g.Restore(oldClip);
