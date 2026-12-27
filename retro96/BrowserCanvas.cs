@@ -5064,6 +5064,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             int top = row * TileSize;
             if (!rasterized.Tiles.TryGetValue((column, row), out var tile))
             {
+                // TODO: drop once the slow full-viewport frames are explained.
+                using var tileTiming = Retro96.DebugLog.Time(
+                    $"raster-tile {column},{row} cached={rasterized.Tiles.Count}");
                 var info = new SKImageInfo(
                     Math.Min(TileSize, pixelWidth - left), Math.Min(TileSize, pixelHeight - top),
                     SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -9674,10 +9677,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         });
     }
 
-    // A background image can't be repainted by the overlay's flat fill.
     private bool OverlayOwnsFieldText(DomElement el) =>
-        el.TagName is "input" or "textarea" && _focusedInputFrame == null &&
-        string.IsNullOrEmpty(el.Style?.BackgroundImage);
+        el.TagName is "input" or "textarea" && _focusedInputFrame == null;
 
     // ── Field text helpers ────────────────────────────────────────────────
 
