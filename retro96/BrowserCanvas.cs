@@ -655,6 +655,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     // Status-bar text dedupe (stop event spam 20×/sec + every mouse move).
     private string _lastStatus = "";
+    // What the bar shows away from links, and what a link's "return true" asked for.
+    private string _pageStatus = "";
+    private string _linkStatus = "";
+    private DomElement? _linkStatusElement;
+    private readonly ConditionalWeakTable<JsInterpreter, string> _seenStatus = new();
 
     // Textarea line-break cache — the blink timer repaints every 500 ms
     // and caret moves re-query; re-breaking a 4 KB textarea each time
@@ -4201,6 +4206,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     public void ClearForNavigation()
     {
+        _pageStatus = "";
+        _linkStatusElement = null;
         // Engine-owned interaction state (focus, press, selection) — route
         // through the engine dispatcher. Inline in headless mode and after
         // ShutdownEngine (dispatcher resets to Inline), queued when called
@@ -11415,7 +11422,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 var baseUrl = doc.BaseUrl;
                 string href = hoverAnchor.GetAttr("href")!;
-                SetStatus(baseUrl != null && baseUrl.Scheme == "file"
+                SetStatus(ReferenceEquals(element, _linkStatusElement) ? _linkStatus
+                    : baseUrl != null && baseUrl.Scheme == "file"
                     ? FileUrls.Resolve(baseUrl, href)
                     : baseUrl?.Resolve(href).ToAbsolute() ?? "");
             }
@@ -11438,12 +11446,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 : (_rootBox != null && HitTestTextBox(_rootBox, x, y) != null));
         Cursor = overText ? Cursors.IBeam : Cursors.Default;
 
-        // Do not erase window.status on every mouse move. Legacy sites use
-        // window.status as a marquee-like ticker and update it from a timer.
-        var statusJs = hoverFrame?.Interpreter ?? _jsInterpreter;
-        var statusValue = statusJs?.WindowObject?.Get("status") is { Type: JsType.String } sv
-            ? sv.GetString() : "";
-        SetStatus(statusValue ?? "");
+        SetStatus(RestingStatus(hoverFrame?.Interpreter ?? _jsInterpreter));
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
@@ -11966,6 +11969,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     oldJs?.FireEvent(_lastHoveredElement, "onmouseout",
                         CreatePagedMouseEvent(oldJs, "onmouseout", oldClientX, oldClientY, 0, oldFrame));
                 }
+                SyncPageStatus(oldJs);
                 bool hoverRelayout = !skipHoverRelayout &&
                     !IsZoomInteractionStabilizing &&
                     _selAnchor == null && _selFocus == null && !_selectAllPage;
@@ -11986,14 +11990,29 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     hoverClientX = (int)Math.Round(frameHit.ViewX);
                     hoverClientY = (int)Math.Round(frameHit.ViewY);
                 }
+                JsValue? handled;
                 using (Retro96.DebugLog.Time("js-mouseover"))
                 {
-                    hoverJs?.FireEvent(element, "onmouseover",
+                    handled = hoverJs?.FireEvent(element, "onmouseover",
                         CreatePagedMouseEvent(hoverJs, "onmouseover", hoverClientX, hoverClientY, 0, hoverFrame));
                 }
-                var status = hoverJs?.WindowObject?.Get("status");
-                if (status is JsValue { Type: JsType.String } statusS && statusS.GetString().Length > 0)
-                    SetStatus(statusS.GetString());
+                var link = element.TagName == "a" ? element : FindAncestor(element, "a");
+                bool overLink = link != null && link.HasAttr("href");
+                _linkStatusElement = null;
+                if (overLink && hoverJs != null &&
+                    handled is { Type: JsType.Boolean } answer && answer.GetBool())
+                {
+                    _linkStatusElement = element;
+                    _linkStatus = WindowString(hoverJs, "status");
+                    _seenStatus.AddOrUpdate(hoverJs, _linkStatus);
+                    SetStatus(_linkStatus);
+                }
+                else
+                {
+                    SyncPageStatus(hoverJs);
+                    if (!overLink)
+                        SetStatus(RestingStatus(hoverJs));
+                }
             }
             _lastHoveredElement = element;
             _lastHoveredFrame = hoverFrame;
@@ -12993,7 +13012,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!_selecting && !_fieldDragging)
         {
             Cursor = Cursors.Default;
-            SetStatus("");
+            SetStatus(RestingStatus(_jsInterpreter));
         }
         if (_lastHoveredElement != null)
         {
@@ -16021,9 +16040,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         var statusJs = _lastHoveredFrame?.Interpreter ?? _jsInterpreter;
-        var status = statusJs?.WindowObject?.Get("status");
-        if (status is JsValue { Type: JsType.String } statusS && statusS.GetString().Length > 0)
-            SetStatus(statusS.GetString());
+        // Only a fresh write counts, or an old message would bury every link's address.
+        if (SyncPageStatus(statusJs))
+            SetStatus(RestingStatus(statusJs));
     }
 
     private static float NextZoomStep(float current, int direction)
@@ -16944,7 +16963,29 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     /// <summary>window.status / defaultStatus write target (IE5). Public
     /// so page script (VBS/JS bridges) can drive the status strip.</summary>
-    public void UpdateStatusText(string text) => SetStatus(text);
+    public void UpdateStatusText(string text)
+    {
+        _pageStatus = text;
+        SetStatus(text);
+    }
+
+    private static string WindowString(JsInterpreter? js, string name) =>
+        js?.WindowObject?.Get(name) is { Type: JsType.String } value ? value.GetString() : "";
+
+    // True when a script has written window.status since the last look.
+    private bool SyncPageStatus(JsInterpreter? js)
+    {
+        if (js == null) return false;
+        string now = WindowString(js, "status");
+        if (now == (_seenStatus.TryGetValue(js, out var seen) ? seen : ""))
+            return false;
+        _seenStatus.AddOrUpdate(js, now);
+        _pageStatus = now;
+        return true;
+    }
+
+    private string RestingStatus(JsInterpreter? js) =>
+        _pageStatus.Length > 0 ? _pageStatus : WindowString(js, "defaultStatus");
 
     private void SetStatus(string text)
     {
