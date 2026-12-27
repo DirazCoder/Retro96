@@ -279,15 +279,29 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         catch (InvalidOperationException) { /* handle torn down under us */ }
     }
 
-    /// <summary>Capture toggle usable from engine batches: direct on the
-    /// UI thread, marshalled when called from the engine thread.</summary>
-    private void SetCaptureFromBatch(bool capture)
+    private volatile bool _captureRequested;
+
+    // Mouse capture belongs to the UI thread: read from the engine thread,
+    // Control.Capture is always false and every drag is ignored.
+    private new bool Capture
     {
-        if (!InvokeRequired) { Capture = capture; return; }
-        if (!IsHandleCreated || IsDisposed) return;
-        try { BeginInvoke(() => Capture = capture); }
-        catch (InvalidOperationException) { }
+        get => InvokeRequired ? _captureRequested : base.Capture;
+        set
+        {
+            _captureRequested = value;
+            if (!InvokeRequired) { base.Capture = value; return; }
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                // The button may be up by the time this runs; capturing then
+                // would swallow the next click elsewhere in the window.
+                BeginInvoke(() => base.Capture = value && MouseButtons != MouseButtons.None);
+            }
+            catch (InvalidOperationException) { /* handle torn down under us */ }
+        }
     }
+
+    private void SetCaptureFromBatch(bool capture) => Capture = capture;
 
     /// <summary>Invalidate usable INSIDE engine batches: same-thread calls
     /// invalidate directly (the UI thread); engine-thread calls coalesce to
@@ -3877,18 +3891,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         view.ChildFrames.Clear();
     }
 
-    public void RecomposeFrameTree(FrameView view)
+    public void RecomposeFrameTree(FrameView view) => RunOnEngine(() =>
     {
-        if (view == null) { Invalidate(); return; }
-        if (TryFindFrameHost(view, out var parent, out var box) && box != null)
-        {
-            if (parent == null)
-                UpdateFrameMetrics(box, view);
-            else
-                UpdateFrameMetrics(box, view);
-        }
-        Invalidate();
-    }
+        if (view != null && TryFindFrameHost(view, out _, out var box) && box != null)
+            UpdateFrameMetrics(box, view);
+        // Published frames carry their own scroll offsets, so a repaint alone
+        // would draw the old position.
+        _framePublishedForCurrentLists = false;
+    });
 
     private static bool TryFindParentFrameRecursive(FrameView current, FrameView target,
                                                     out FrameView? parent, out LayoutBox? childBox)
@@ -8538,7 +8548,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     frameHit.View.Scroll.X = Math.Clamp(frameHit.View.Scroll.X - amount, 0f, metrics.MaxScrollX);
                 else
                     frameHit.View.Scroll.Y = Math.Clamp(frameHit.View.Scroll.Y - amount, 0f, metrics.MaxScrollY);
-                Invalidate();
+                RecomposeFrameTree(frameHit.View);
             }
             return;
         }
