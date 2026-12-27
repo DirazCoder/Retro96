@@ -183,6 +183,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Runs while a Ctrl+wheel/pinch gesture is still producing zoom changes.
     private readonly Timer _zoomRasterTimer = new() { Interval = 150 };
     private int _zoomWheelDelta;
+    // Zoom the cached page was recorded at. Renderer.DeviceScale can't stand in
+    // for it, because every paint overwrites that.
+    private float _recordedZoom = 1f;
     private readonly List<ToolStripDropDown> _contextMenus = new();
 
     private const int DeviceCapsVRefresh = 116;
@@ -545,7 +548,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             _zoomRasterTimer.Stop();
             // Borders are snapped to device pixels while recording, so a
             // picture recorded at another zoom paints them off the grid.
-            if (Renderer.DeviceScale != EffectiveZoom)
+            if (_recordedZoom != EffectiveZoom)
                 InvalidateDisplayLists();
             Invalidate();
         };
@@ -3991,6 +3994,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_displayListsDirty || _rootDisplayList == null)
         {
             _rootDisplayList?.Dispose();
+            _recordedZoom = EffectiveZoom;
             _rootDisplayList = BuildRootDisplayList(gpuContext);
             _displayListsDirty = _rootDisplayList == null;
         }
