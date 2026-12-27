@@ -72,7 +72,7 @@ public sealed record VbsNewExpr(int Line, string ClassName) : VbsExpr(Line);
 
 public sealed record VbsClassStatement(int Line, string Name, IReadOnlyList<VbsClassMemberDecl> Members) : VbsStmt(Line);
 
-public abstract record VbsClassMemberDecl(int Line);
+public abstract record VbsClassMemberDecl(int Line) : VbsNode(Line);
 
 /// <summary>Public/Private field declarations (`Public X, Y` / `Private A()`).
 /// Dim without a visibility keyword is accepted as Private (VB6/VBS-style).</summary>
@@ -102,7 +102,17 @@ public sealed record VbsNopStatement(int Line) : VbsStmt(Line);   // Stop
 // ── Expressions ─────────────────────────────────────────────────────────────
 
 public sealed record VbsLiteralExpr(int Line, VbsVariant Value) : VbsExpr(Line);
-public sealed record VbsNameExpr(int Line, string Name) : VbsExpr(Line);
+public sealed record VbsNameExpr(int Line, string Name) : VbsExpr(Line)
+{
+    /// <summary>Slot pre-resolution (name→slot tier): index into the
+    /// executing frame's slot array when this name is a declared local of
+    /// the procedure whose layout id matches. -1 = unresolved; a resolved
+    /// slot still falls back to the runtime chain while the slot cell is
+    /// null (its Dim has not executed). Written once by VbsSlotResolver;
+    /// idempotent because layouts are cached per declaration AST.</summary>
+    public int ResolvedSlot = -1;
+    public int ResolvedLayoutId;
+}
 
 /// <summary>Explicit parentheses — an argument that is ENTIRELY a paren group
 /// is passed ByVal even to a ByRef parameter.</summary>

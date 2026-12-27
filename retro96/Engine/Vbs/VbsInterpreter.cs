@@ -61,6 +61,22 @@ internal sealed class VbsFrame
     /// <summary>Objects of enclosing With blocks, outermost first. Unqualified
     /// `.Member` resolves against the innermost active With object.</summary>
     public List<VbsVariant>? WithStack;
+
+    // ── Slot-resolved locals (name→slot tier) ───────────────────────────
+    // Slots and Locals hold the SAME cell objects; the dictionary stays
+    // authoritative for dynamic access (Eval/Execute, ByRef binding, the
+    // Class_Terminate reachability scan). Null when the frame's code has
+    // no layout (Eval/Execute'd code, host-built frames).
+    public VbsSlotLayout? Layout;
+    public VbsCell?[]? Slots;
+    public int LayoutId;
+
+    /// <summary>Binds a parameter/local cell under both views.</summary>
+    internal void Bind(string name, VbsCell cell, int slot)
+    {
+        Locals[name] = cell;
+        if (slot >= 0 && Slots != null) Slots[slot] = cell;
+    }
 }
 
 internal sealed class VbsExitProcedureException : Exception { }
@@ -77,14 +93,19 @@ public sealed class VbsProcedure
     public bool IsFunction { get; }
     public List<(string Name, bool ByVal)> Params { get; }
     public List<VbsStmt> Body { get; }
+    /// <summary>Slot layout for this procedure's locals (params, implicit
+    /// return variable, Dim/Const/For names). Cached per declaration AST
+    /// node so the same script resolves identically everywhere.</summary>
+    public VbsSlotLayout Layout { get; }
 
-    public VbsProcedure(string name, bool isFunction,
+    public VbsProcedure(VbsNode decl, string name, bool isFunction,
                         List<(string, bool)> @params, List<VbsStmt> body)
     {
         Name = name;
         IsFunction = isFunction;
         Params = @params.Select(p => (p.Item1, p.Item2)).ToList();
         Body = body;
+        Layout = VbsSlotResolver.ForProcedure(decl, name, isFunction, Params, body);
     }
 }
 
@@ -210,7 +231,15 @@ public sealed class VbsInterpreter
         if (!ReferenceEquals(script, _script))
             RegisterProcedures(script);
 
-        var frame = new VbsFrame { Locals = _globals, IsGlobal = true };
+        var layout = VbsSlotResolver.ForGlobal(script);
+        var frame = new VbsFrame
+        {
+            Locals = _globals,
+            IsGlobal = true,
+            Layout = layout,
+            LayoutId = layout.Id,
+            Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
+        };
         ExecuteStatementList(script.Body, frame);
     }
 
@@ -219,7 +248,7 @@ public sealed class VbsInterpreter
         foreach (var stmt in script.Body.OfType<VbsSubStatement>())
         {
             if (_classes.ContainsKey(stmt.Name) ||
-                !_procedures.TryAdd(stmt.Name, new VbsProcedure(stmt.Name, stmt.IsFunction,
+                !_procedures.TryAdd(stmt.Name, new VbsProcedure(stmt, stmt.Name, stmt.IsFunction,
                     stmt.Params.Select(p => (p.Name, p.ByVal)).ToList(), stmt.Body.ToList())))
                 throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
                     $"Name redefined: '{stmt.Name}'", stmt.Line);
@@ -264,16 +293,24 @@ public sealed class VbsInterpreter
         }
         try
         {
-            var frame = new VbsFrame();
+            var layout = proc.Layout;
+            var frame = new VbsFrame
+            {
+                Layout = layout,
+                LayoutId = layout.Id,
+                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
+            };
             for (int i = 0; i < proc.Params.Count; i++)
-                frame.Locals[proc.Params[i].Name] =
-                    args[i] ?? new VbsCell(VbsVariant.Empty);
+                frame.Bind(proc.Params[i].Name,
+                    args[i] ?? new VbsCell(VbsVariant.Empty),
+                    layout.TryGetSlot(proc.Params[i].Name, out int pslot) ? pslot : -1);
 
             VbsCell? ret = null;
             if (proc.IsFunction)
             {
                 ret = new VbsCell();
-                frame.Locals[proc.Name] = ret;
+                frame.Bind(proc.Name, ret,
+                    layout.TryGetSlot(proc.Name, out int rslot) ? rslot : -1);
                 frame.ReturnCell = ret;
             }
 
@@ -380,7 +417,8 @@ public sealed class VbsInterpreter
     {
         foreach (var decl in stmt.Decls)
         {
-            if (f.Locals.ContainsKey(decl.Name))
+            int slot = SlotOf(f, decl.Name);
+            if ((slot >= 0 && f.Slots![slot] != null) || f.Locals.ContainsKey(decl.Name))
                 throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
                     $"Name redefined: '{decl.Name}'", stmt.Line);
 
@@ -398,7 +436,7 @@ public sealed class VbsInterpreter
                 var lens = EvaluateArrayLengths(decl.Bounds, f, stmt.Line);
                 value = VbsVariant.Of(VbsArray.Allocate(false, lens));
             }
-            f.Locals[decl.Name] = new VbsCell(value);
+            f.Bind(decl.Name, new VbsCell(value), slot);
         }
     }
 
@@ -406,12 +444,21 @@ public sealed class VbsInterpreter
     {
         foreach (var decl in stmt.Decls)
         {
-            if (f.Locals.ContainsKey(decl.Name))
+            int slot = SlotOf(f, decl.Name);
+            if ((slot >= 0 && f.Slots![slot] != null) || f.Locals.ContainsKey(decl.Name))
                 throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
                     $"Name redefined: '{decl.Name}'", stmt.Line);
-            f.Locals[decl.Name] = new VbsCell(EvalExpr(decl.Value, f));
+            f.Bind(decl.Name, new VbsCell(EvalExpr(decl.Value, f)), slot);
         }
     }
+
+    /// <summary>Slot index of a declared name in the executing frame's
+    /// layout, or -1 when the frame has no layout or the name is not a
+    /// declared local of its code.</summary>
+    private static int SlotOf(VbsFrame f, string name) =>
+        f.Layout != null && f.Slots != null && f.Layout.TryGetSlot(name, out int slot)
+            ? slot
+            : -1;
 
     private void ExecReDim(VbsReDimStatement stmt, VbsFrame f)
     {
@@ -593,7 +640,7 @@ public sealed class VbsInterpreter
         {
             case VbsNameExpr n:
             {
-                var cell = ResolveCellForWrite(n.Name, f);
+                var cell = ResolveCellForWrite(n, f);
                 if (cell.Value.Type == VbVarType.Array && value.Type != VbVarType.Array)
                     throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch,
                         $"Type mismatch: '{n.Name}'");
@@ -1022,6 +1069,11 @@ public sealed class VbsInterpreter
 
     private VbsVariant EvalName(VbsNameExpr e, VbsFrame f)
     {
+        int slot = e.ResolvedSlot;
+        if (slot >= 0 && f.LayoutId == e.ResolvedLayoutId &&
+                f.Slots![slot] is { } resolvedCell)
+            return resolvedCell.Value;
+
         if (TryFindCell(e.Name, f, out var cell))
             return cell.Value;
 
@@ -1138,7 +1190,7 @@ public sealed class VbsInterpreter
                 return builtin(_ctx, vals);
             }
 
-            if (TryFindCell(n, f, out var cell))
+            if (TryFindCell(name, f, out var cell))
             {
                 var v = cell.Value;
                 if (v.Type == VbVarType.Array)
@@ -1281,7 +1333,7 @@ public sealed class VbsInterpreter
             {
                 return new VbsCell(EvalExpr(argExpr, caller));
             }
-            if (TryFindCell(n.Name, caller, out var found))
+            if (TryFindCell(n, caller, out var found))
                 return found;
         }
 
@@ -1319,7 +1371,13 @@ public sealed class VbsInterpreter
         }
         try
         {
-            var frame = new VbsFrame();
+            var layout = proc.Layout;
+            var frame = new VbsFrame
+            {
+                Layout = layout,
+                LayoutId = layout.Id,
+                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
+            };
 
             for (int i = 0; i < proc.Params.Count; i++)
             {
@@ -1327,16 +1385,19 @@ public sealed class VbsInterpreter
                 // ByRef binds the caller's storage: a plain variable's cell,
                 // or a LIVE cell over an array element. ByVal, `(x)` and any
                 // other expression evaluate to a fresh value cell.
-                frame.Locals[pname] = !byval
-                    ? BindArgCell(argExprs[i], caller, byrefAllowed)
-                    : new VbsCell(EvalExpr(argExprs[i], caller));
+                frame.Bind(pname,
+                    !byval
+                        ? BindArgCell(argExprs[i], caller, byrefAllowed)
+                        : new VbsCell(EvalExpr(argExprs[i], caller)),
+                    layout.TryGetSlot(pname, out int pslot) ? pslot : -1);
             }
 
             VbsCell? ret = null;
             if (proc.IsFunction)
             {
                 ret = new VbsCell();
-                frame.Locals[proc.Name] = ret;      // implicit return variable
+                frame.Bind(proc.Name, ret,     // implicit return variable
+                    layout.TryGetSlot(proc.Name, out int rslot) ? rslot : -1);
                 frame.ReturnCell = ret;
             }
 
@@ -1378,22 +1439,32 @@ public sealed class VbsInterpreter
         }
         try
         {
-            var frame = new VbsFrame { Me = me };
+            var layout = proc.Layout;
+            var frame = new VbsFrame
+            {
+                Me = me,
+                Layout = layout,
+                LayoutId = layout.Id,
+                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
+            };
             for (int i = 0; i < proc.Params.Count; i++)
             {
                 var (pname, byval) = proc.Params[i];
                 // ByVal parameters copy the incoming cell's value — the
                 // dispatcher may still hand us the caller's live cell.
-                frame.Locals[pname] = args[i] is { } cell
-                    ? (byval ? new VbsCell(cell.Value) : cell)
-                    : new VbsCell(VbsVariant.Empty);
+                frame.Bind(pname,
+                    args[i] is { } cell
+                        ? (byval ? new VbsCell(cell.Value) : cell)
+                        : new VbsCell(VbsVariant.Empty),
+                    layout.TryGetSlot(pname, out int pslot) ? pslot : -1);
             }
 
             VbsCell? ret = null;
             if (proc.IsFunction)   // Function or Property Get: name = return var
             {
                 ret = new VbsCell();
-                frame.Locals[proc.Name] = ret;
+                frame.Bind(proc.Name, ret,
+                    layout.TryGetSlot(proc.Name, out int rslot) ? rslot : -1);
                 frame.ReturnCell = ret;
             }
 
@@ -1476,6 +1547,20 @@ public sealed class VbsInterpreter
 
     // ── Scope helpers ───────────────────────────────────────────────────────
 
+    /// <summary>Node-aware lookup: the pre-resolved slot short-circuits the
+    /// string chain when this node's layout matches the frame's.</summary>
+    private bool TryFindCell(VbsNameExpr e, VbsFrame f, out VbsCell cell)
+    {
+        int slot = e.ResolvedSlot;
+        if (slot >= 0 && f.LayoutId == e.ResolvedLayoutId &&
+                f.Slots![slot] is { } resolved)
+        {
+            cell = resolved;
+            return true;
+        }
+        return TryFindCell(e.Name, f, out cell);
+    }
+
     private bool TryFindCell(string name, VbsFrame f, out VbsCell cell)
     {
         if (f.Locals.TryGetValue(name, out var localCell))
@@ -1498,13 +1583,31 @@ public sealed class VbsInterpreter
         return false;
     }
 
+    /// <summary>Node-aware write resolution (slot fast path).</summary>
+    private VbsCell ResolveCellForWrite(VbsNameExpr e, VbsFrame f)
+    {
+        int slot = e.ResolvedSlot;
+        if (slot >= 0 && f.LayoutId == e.ResolvedLayoutId &&
+                f.Slots![slot] is { } resolved)
+            return resolved;
+        return ResolveCellForWrite(e.Name, f);
+    }
+
     /// <summary>
     /// Cell for an assignment: existing declaration first (procedure-local,
     /// class field, then global). Undeclared: Option Explicit -> 500; otherwise
     /// implicit — local when inside a procedure, global at script level.
+    /// A pre-resolved but un-executed slot (Dim later in the code, or a For
+    /// variable not yet seen) does NOT shadow an existing global — the
+    /// dictionary chain decides, exactly as before slots existed. An
+    /// implicitly created local fills its slot so later accesses are fast.
     /// </summary>
     private VbsCell ResolveCellForWrite(string name, VbsFrame f)
     {
+        int slot = -1;
+        if (f.Layout != null && f.Slots != null && f.Layout.TryGetSlot(name, out slot) &&
+            f.Slots[slot] is { } found)
+            return found;
         if (f.Locals.TryGetValue(name, out var cell)) return cell;
         if (f.Me != null && f.Me.Fields.TryGetValue(name, out var meCell)) return meCell;
         if (_globals.TryGetValue(name, out cell)) return cell;
@@ -1516,6 +1619,7 @@ public sealed class VbsInterpreter
             _globals[name] = cell;
         else
             f.Locals[name] = cell;
+        if (slot >= 0) f.Slots![slot] = cell;   // same cell under both views
         return cell;
     }
 }

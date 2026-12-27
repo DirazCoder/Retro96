@@ -56,7 +56,7 @@ internal sealed class VbsClass
 
                 case VbsClassMethodDecl m:
                 {
-                    var proc = new VbsProcedure(m.Name, m.IsFunction,
+                    var proc = new VbsProcedure(m, m.Name, m.IsFunction,
                         m.Params.Select(p => (p.Name, p.ByVal)).ToList(), m.Body.ToList());
                     if (m.Name.Equals("Class_Initialize", StringComparison.OrdinalIgnoreCase))
                     {
@@ -106,7 +106,7 @@ internal sealed class VbsClass
                     }
                     // A Get is function-like (the property name is its return
                     // variable); Let/Set are Sub-like, value as last parameter.
-                    var proc = new VbsProcedure(p.Name, p.Kind == VbsPropertyKind.Get,
+                    var proc = new VbsProcedure(p, p.Name, p.Kind == VbsPropertyKind.Get,
                         p.Params.Select(pr => (pr.Name, pr.ByVal)).ToList(), p.Body.ToList());
                     var slot = new VbsClassMethod(proc, p.IsPublic);
                     if (p.IsDefault)
