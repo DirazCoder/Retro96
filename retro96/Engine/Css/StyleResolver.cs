@@ -361,10 +361,14 @@ public static class StyleResolver
     internal static bool TryResolveHoverChange(
         DomDocument doc, DomElement? previous, DomElement? current, float viewportWidth)
     {
-        if (!CanRestyleSubtrees(doc, viewportWidth))
-            return false;
+        return CanRestyleSubtrees(doc, viewportWidth) &&
+            TryResolveSubtrees(doc, HoverRestyleRoots(doc, previous, current), viewportWidth);
+    }
 
-        foreach (var root in HoverRestyleRoots(doc, previous, current))
+    internal static bool TryResolveSubtrees(
+        DomDocument doc, IEnumerable<DomElement> roots, float viewportWidth)
+    {
+        foreach (var root in roots)
         {
             if (!TryResolveElement(root, doc, viewportWidth)) return false;
             // Generated content is only filled in by a document resolve.
@@ -388,6 +392,30 @@ public static class StyleResolver
                 roots.AddRange(parent.ElementChildren().SkipWhile(child => child != root).Skip(1));
         }
         // Moving between neighbours lists one of them twice.
+        return roots.Distinct().ToList();
+    }
+
+    /// <summary>The subtrees a focus move can restyle. :focus also matches
+    /// ancestors here, so each side starts at the outermost element a :focus
+    /// rule fits, which is usually the control itself.</summary>
+    internal static List<DomElement> FocusRestyleRoots(
+        DomDocument doc, DomElement? previous, DomElement? current)
+    {
+        var roots = new List<DomElement>();
+        EnsureAuthorRuleCache(doc, out _);
+        if (!HoverRuleCache.TryGetValue(doc, out var entry)) return roots;
+
+        foreach (var element in new[] { previous, current })
+        {
+            if (element == null) continue;
+            var root = HoveredElementAndAncestors(element).LastOrDefault(node =>
+                entry.StateSelectors.Any(rule => rule.Selector.StateCompoundFits(node, "focus")));
+            if (root == null) continue;
+
+            roots.Add(root);
+            if (root.Parent is DomElement parent && CanAffectSiblings(root, doc))
+                roots.AddRange(parent.ElementChildren().SkipWhile(child => child != root).Skip(1));
+        }
         return roots.Distinct().ToList();
     }
 

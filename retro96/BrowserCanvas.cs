@@ -10556,6 +10556,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         js ??= _jsInterpreter;
         bool alreadyFocused = ReferenceEquals(_focusedInput, el);
         var focusDoc = frameView?.Document ?? _document;
+        // UpdateCssInteractionState repaints the control only when CSS focus moves.
+        bool needsOwnRepaint = !alreadyFocused &&
+            ReferenceEquals(focusDoc?.FocusedElement, el);
 
         if (!alreadyFocused)
         {
@@ -10587,7 +10590,19 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _focusedInputFrame = frameView;
         RememberDefault(el);
         _fieldCaret = _fieldSelAnchor = Math.Clamp(caretPos, 0, GetFieldText(el).Length);
-        RequestRerender();
+
+        // Frame pictures are recorded whole, so they still need a rerender. At
+        // top level, a full rerender here rebuilt the page twice and held back
+        // the focus ring.
+        if (frameView != null || focusDoc == null)
+        {
+            RequestRerender();
+            return;
+        }
+        if (needsOwnRepaint &&
+            !TryRepaintChangedAreas(focusDoc, new Dictionary<DomElement, int>(), [el]))
+            InvalidateDisplayLists();
+        InvalidateFromBatch();
     }
 
     private void BlurField(bool updateCssFocus = true)
@@ -10778,22 +10793,22 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     styleViewportWidth = Math.Max(1f, frameKey.Width);
                 }
 
-                // A hover change that restyles only some subtrees only needs
-                // those compared.
-                bool scopedDiff = false;
-                if (hoverStyleChanged && !activeChanged && !focusedChanged)
+                // A hover or focus change that restyles only some subtrees
+                // only needs those resolved and compared.
+                List<DomElement>? restyleRoots = null;
+                if (!activeChanged && hoverStyleChanged != focusedChanged &&
+                    StyleResolver.CanRestyleSubtrees(doc, styleViewportWidth))
                 {
-                    scopedDiff = StyleResolver.CanRestyleSubtrees(doc, styleViewportWidth);
-                    stylesBefore = PaintDiff.Snapshot(scopedDiff
-                        ? StyleResolver.HoverRestyleRoots(doc, previousHovered, hovered)
-                            .SelectMany(root => root.ElementDescendants().Prepend(root))
-                            .Distinct()
-                        : doc.ElementDescendants());
+                    restyleRoots = focusedChanged
+                        ? StyleResolver.FocusRestyleRoots(doc, previousStateFocused, focused)
+                        : StyleResolver.HoverRestyleRoots(doc, previousHovered, hovered);
                 }
-                else
-                {
-                    stylesBefore = PaintDiff.Snapshot(doc.ElementDescendants());
-                }
+                bool scopedDiff = restyleRoots != null;
+                stylesBefore = PaintDiff.Snapshot(restyleRoots != null
+                    ? restyleRoots
+                        .SelectMany(root => root.ElementDescendants().Prepend(root))
+                        .Distinct()
+                    : doc.ElementDescendants());
 
                 try
                 {
@@ -10803,9 +10818,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     // painting.
                     using (Retro96.DebugLog.Time("hover-style"))
                     {
-                        if (stateCanRestyle ||
-                            hoverStyleChanged && !StyleResolver.TryResolveHoverChange(
-                                doc, previousHovered, hovered, styleViewportWidth))
+                        bool needsDocumentResolve = restyleRoots != null
+                            ? !StyleResolver.TryResolveSubtrees(doc, restyleRoots, styleViewportWidth)
+                            : stateCanRestyle ||
+                              hoverStyleChanged && !StyleResolver.TryResolveHoverChange(
+                                  doc, previousHovered, hovered, styleViewportWidth);
+                        if (needsDocumentResolve)
                         {
                             // A document resolve can reach past the subtrees
                             // that were fingerprinted, so redraw everything.
