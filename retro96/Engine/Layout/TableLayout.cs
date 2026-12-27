@@ -1200,7 +1200,7 @@ public static class TableLayout
 
         if (box.BoxType == BoxType.Table)
         {
-            Layout(box, contentW, floats);
+            Layout(box, contentW);
         }
         else
         {

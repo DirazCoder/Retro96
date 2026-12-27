@@ -2100,7 +2100,7 @@ public static class LayoutEngine
         if (box.BoxType == BoxType.Table)
         {
             ResolvePercentWidth(box, containingWidth);
-            TableLayout.Layout(box, containingWidth, floats.Clone());
+            TableLayout.Layout(box, containingWidth);
         }
         else
         {
