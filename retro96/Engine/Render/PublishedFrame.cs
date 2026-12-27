@@ -184,7 +184,8 @@ public sealed class PublishedFrame : IDisposable
         SKSize PictureSize,
         float ScrollX,
         float ScrollY,
-        bool ScrollingEnabled);
+        bool ScrollingEnabled,
+        bool HasBorder);
 
     /// <summary>A per-tick animated region (marquee subtree, GIF, blink
     /// subtree) drawn on top of the root/frame pictures.</summary>

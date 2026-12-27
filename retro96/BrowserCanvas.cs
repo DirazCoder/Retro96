@@ -4272,7 +4272,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     framePicture,
                     new SKSize(size.Width, size.Height),
                     view.Scroll.X, view.Scroll.Y,
-                    view.ScrollingEnabled));
+                    view.ScrollingEnabled,
+                    view.FrameBorder));
             }
 
             // Fixed layer: recorded without scroll, replayed by the UI at
@@ -5365,6 +5366,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             finally
             {
                 canvas.RestoreToCount(contentState);
+            }
+
+            if (layer.HasBorder)
+            {
+                using var g = Graphics.FromCanvas(canvas);
+                PaintFrameBorder(g, new RectangleF(0, 0, frameBox.Width, frameBox.Height));
             }
         }
         finally
