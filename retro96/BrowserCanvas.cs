@@ -11302,9 +11302,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                             return new TextSelectionHit(deepest, GetTextOffsetAtPoint(deepest, x - animatedX));
                     }
                 }
-                else if (rect.Contains(x, y))
+                else if (ClipOverlayRectToAncestors(deepest, rect, 0f, 0f).Contains(x, y))
                 {
-                    return new TextSelectionHit(deepest, GetTextOffsetAtPoint(deepest, x));
+                    return new TextSelectionHit(deepest,
+                        GetTextOffsetAtPoint(deepest, x + InnerScrollX(deepest)));
                 }
             }
 
@@ -11339,10 +11340,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (box != null && IsSelectionEligibleBox(box))
         {
             if (!TryGetSelectionAnimationOffset(box, root, out float boxAnimationX)) return null;
-            var visibleRect = box.BorderRect;
-            visibleRect.X += boxAnimationX;
-            if (!visibleRect.Contains(x, y)) return null;
-            return new TextSelectionHit(box, GetTextOffsetAtPoint(box, x - boxAnimationX));
+            var shifted = box.BorderRect;
+            shifted.X += boxAnimationX;
+            if (!ClipOverlayRectToAncestors(box, shifted, 0f, 0f).Contains(x, y)) return null;
+            return new TextSelectionHit(box,
+                GetTextOffsetAtPoint(box, x - boxAnimationX + InnerScrollX(box)));
         }
 
         return null;
@@ -11387,10 +11389,13 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // jump backwards.
         LayoutBox? best = null;
         float bestScore = float.PositiveInfinity;
+        float bestLeft = 0f;
 
         foreach (var candidate in OrderedSelectionRangeBoxes(root))
         {
-            var rect = candidate.ContentRect;
+            // Where the text is on screen: inner scrolling moves it, and rows
+            // scrolled out of their box must not be picked.
+            var rect = ClipOverlayRectToAncestors(candidate, candidate.ContentRect, 0f, 0f);
             if (rect.Width <= 0.01f || rect.Height <= 0.01f) continue;
 
             float verticalGap = y < rect.Top ? rect.Top - y : y > rect.Bottom ? y - rect.Bottom : 0f;
@@ -11401,13 +11406,24 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 bestScore = score;
                 best = candidate;
+                bestLeft = rect.Left;
             }
         }
 
         if (best == null) return null;
         int length = GetSelectionBoxTextLength(best);
-        int offset = x <= best.ContentRect.Left ? 0 : length;
+        int offset = x <= bestLeft ? 0 : length;
         return new TextSelectionHit(best, offset);
+    }
+
+    private static float InnerScrollX(LayoutBox box)
+    {
+        float scroll = 0f;
+        for (var current = box; current != null; current = current.Parent)
+            if (ReferenceEquals(current.Element?.LayoutBox, current) &&
+                current.Element?.Style?.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
+                scroll += current.ScrollOffsetX;
+        return scroll;
     }
 
     private static bool IsSelectionAnimated(DomElement? element)
