@@ -2884,8 +2884,7 @@ public class Renderer : IDisposable
     // ── CSS2 outline (Task 9) ────────────────────────────────────────────
 
     /// <summary>
-    /// Paints a CSS outline ring around the border box. Dotted/dashed
-    /// outlines use round dots and CSS-scaled dashes.
+    /// Paints a CSS outline ring around the border box.
     /// </summary>
     private static void PaintOutline(SkiaRenderContext g, LayoutBox box)
     {
@@ -2910,20 +2909,17 @@ public class Renderer : IDisposable
             ? RelativeLuminance(background) < 0.5f ? Color.White : Color.Black
             : BorderColorOrBlack(style.OutlineColor);
 
-        if (style.OutlineStyle == BorderStyleValue.Dotted)
+        if (style.OutlineStyle is BorderStyleValue.Dotted or BorderStyleValue.Dashed)
         {
-            PaintDottedPerimeter(g, x - w / 2f, y - w / 2f,
-                width + w, height + w, w, color);
+            // Same dots and dashes as borders, on a ring just outside the box.
+            var ring = new RectangleF(x - w / 2f, y - w / 2f, width + w, height + w);
+            foreach (var side in new[] { BorderSide.Top, BorderSide.Right,
+                                         BorderSide.Bottom, BorderSide.Left })
+                PaintSimpleSide(g, ring, w, style.OutlineStyle, color, side, w, w);
             return;
         }
 
-        float dash = w * 3f;
-        float gap = w * 2f;
-        using var dashEffect = style.OutlineStyle == BorderStyleValue.Dashed
-            ? SKPathEffect.CreateDash([dash, gap], 0f)
-            : null;
         using var pen = CreateStrokePaint(color, w);
-        pen.PathEffect = dashEffect;
         g.DrawRectangle(pen, x, y, width, height);
     }
 
@@ -2978,106 +2974,6 @@ public class Renderer : IDisposable
         using var pen = CreateStrokePaint(focusColor, outlineWidth);
         pen.PathEffect = dash;
         g.DrawRectangle(pen, x, y, width, height);
-    }
-
-    private readonly record struct DottedPathSegment(
-        float Length, PointF Start, PointF End, PointF Center,
-        float Radius, float StartAngle, float SweepAngle, bool IsArc);
-
-    private static void PaintDottedPerimeter(
-        SkiaRenderContext g, float x, float y, float width, float height,
-        float diameter, Color color)
-    {
-        if (width <= 0f || height <= 0f || diameter <= 0f)
-            return;
-
-        float cornerExtent = Math.Min(diameter * 2f, Math.Min(width, height) / 2f);
-        float radius = Math.Max(0f, cornerExtent - diameter / 2f);
-        var segments = new List<DottedPathSegment>(8);
-
-        void AddLine(PointF start, PointF end)
-        {
-            float dx = end.X - start.X;
-            float dy = end.Y - start.Y;
-            float length = MathF.Sqrt(dx * dx + dy * dy);
-            if (length > 0.001f)
-                segments.Add(new DottedPathSegment(
-                    length, start, end, default, 0f, 0f, 0f, false));
-        }
-
-        void AddArc(PointF center, float startAngle, float sweepAngle)
-        {
-            if (radius <= 0.001f)
-                return;
-            float length = radius * MathF.Abs(sweepAngle) * MathF.PI / 180f;
-            float startRadians = startAngle * MathF.PI / 180f;
-            float endRadians = (startAngle + sweepAngle) * MathF.PI / 180f;
-            var start = new PointF(
-                center.X + radius * MathF.Cos(startRadians),
-                center.Y + radius * MathF.Sin(startRadians));
-            var end = new PointF(
-                center.X + radius * MathF.Cos(endRadians),
-                center.Y + radius * MathF.Sin(endRadians));
-            segments.Add(new DottedPathSegment(
-                length, start, end, center, radius, startAngle, sweepAngle, true));
-        }
-
-        float right = x + width;
-        float bottom = y + height;
-        AddLine(new PointF(x + cornerExtent, y + diameter / 2f),
-            new PointF(right - cornerExtent, y + diameter / 2f));
-        AddArc(new PointF(right - cornerExtent, y + cornerExtent), -90f, 90f);
-        AddLine(new PointF(right - diameter / 2f, y + cornerExtent),
-            new PointF(right - diameter / 2f, bottom - cornerExtent));
-        AddArc(new PointF(right - cornerExtent, bottom - cornerExtent), 0f, 90f);
-        AddLine(new PointF(right - cornerExtent, bottom - diameter / 2f),
-            new PointF(x + cornerExtent, bottom - diameter / 2f));
-        AddArc(new PointF(x + cornerExtent, bottom - cornerExtent), 90f, 90f);
-        AddLine(new PointF(x + diameter / 2f, bottom - cornerExtent),
-            new PointF(x + diameter / 2f, y + cornerExtent));
-        AddArc(new PointF(x + cornerExtent, y + cornerExtent), 180f, 90f);
-
-        float perimeter = segments.Sum(segment => segment.Length);
-        if (perimeter <= 0.001f)
-            return;
-
-        int dotCount = Math.Max(1, (int)MathF.Round(perimeter / (diameter * 2f)));
-        float pitch = perimeter / dotCount;
-        using var brush = CreateFillPaint(color);
-
-        for (int i = 0; i < dotCount; i++)
-        {
-            float offset = (i + 0.5f) * pitch;
-            foreach (var segment in segments)
-            {
-                if (offset > segment.Length)
-                {
-                    offset -= segment.Length;
-                    continue;
-                }
-
-                float fraction = offset / segment.Length;
-                float dotX, dotY;
-                if (segment.IsArc)
-                {
-                    float angle = (segment.StartAngle +
-                        segment.SweepAngle * fraction) * MathF.PI / 180f;
-                    dotX = segment.Center.X + segment.Radius * MathF.Cos(angle);
-                    dotY = segment.Center.Y + segment.Radius * MathF.Sin(angle);
-                }
-                else
-                {
-                    dotX = segment.Start.X +
-                        (segment.End.X - segment.Start.X) * fraction;
-                    dotY = segment.Start.Y +
-                        (segment.End.Y - segment.Start.Y) * fraction;
-                }
-
-                g.FillEllipse(brush, dotX - diameter / 2f,
-                    dotY - diameter / 2f, diameter, diameter);
-                break;
-            }
-        }
     }
 
     /// <summary>
