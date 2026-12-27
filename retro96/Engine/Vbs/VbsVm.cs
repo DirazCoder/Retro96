@@ -779,7 +779,14 @@ internal sealed class VbsVm
                             return;
                         }
                     }
-                    if (false && state.TryFastCmp(out bool fastExit))
+                    // Classified loop heads (all-integral / all-double at
+                    // bind) compare raw values — a per-iteration type guard
+                    // on the control misses to the generic VbsOps.Compare
+                    // head, so semantics are the reference ones. (This was
+                    // left disabled behind `false &&` — re-enabled: the
+                    // bytecode tier paid a full generic variant compare per
+                    // iteration, losing 18-24% to the walker on hot loops.)
+                    if (state.TryFastCmp(out bool fastExit))
                     {
                         if (fastExit) next = I32(code, pc + 2);
                         break;

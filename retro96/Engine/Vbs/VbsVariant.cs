@@ -1,5 +1,6 @@
 using System;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace Retro96.Engine.Vbs;
 
@@ -53,7 +54,10 @@ public readonly struct VbsVariant
     public static VbsVariant Of(IVbsDispatchObject? v) => new(VbVarType.Object, 0, v);
     public static VbsVariant Of(VbsArray v) => new(VbVarType.Array, 0, v);
 
-    /// <summary>Integer -> Integer subtype if it fits, else Long; beyond Long -> Overflow.</summary>
+    /// <summary>Integer -> Integer subtype if it fits, else Long; beyond Long -> Overflow.
+    /// AggressiveInlining: this is the result constructor of every emitted
+    /// integral fast path in the JIT tier.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static VbsVariant FromLong(long v)
     {
         if (v is >= short.MinValue and <= short.MaxValue) return new(VbVarType.Integer, v, null);
@@ -88,12 +92,14 @@ public readonly struct VbsVariant
     /// <summary>Exact IEEE payload present (Single/Double).</summary>
     internal bool HasDoubleRaw => Type is VbVarType.Single or VbVarType.Double;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static VbsVariant FromRawDouble(double v) =>
         new(VbVarType.Double, BitConverter.DoubleToInt64Bits(v), null);
 
     /// <summary>Long value of an integral subtype WITHOUT checks — callers
     /// must have verified HasIntegralRaw. Boolean reads as 0/1 here; the
     /// math-visible -1/0 conversion happens in the operator layer.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal long MathIntegralValue() =>
         Type == VbVarType.Boolean ? (_raw != 0 ? -1 : 0) : _raw;
 

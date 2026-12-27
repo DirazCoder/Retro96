@@ -431,8 +431,12 @@ internal static class VbsCompiler
                 int jf = Jump(VbsOp.JmpFalse);
                 int bodyStart = Pc;
                 // A suppressed error in the condition counts as MET: the
-                // condition's opcode range resumes at the branch body.
-                AddRegion(condStart, condEnd, bodyStart, VbsHandlerRegion.KindResume,
+                // condition's opcode range resumes at the branch body. The
+                // range must include the JmpFalse itself — the bool
+                // conversion lives in its IsConditionTrue (e.g. error 13 on
+                // a non-numeric string), and a fault there must resume into
+                // the body exactly like a fault in the condition's ops.
+                AddRegion(condStart, Pc, bodyStart, VbsHandlerRegion.KindResume,
                     stmt.Line);
                 CompileStatementList(branch.Body);
                 if (i < stmt.Branches.Count - 1 || stmt.ElseBody != null)

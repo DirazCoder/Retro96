@@ -128,6 +128,35 @@ public sealed partial class VbsDifferentialTests : IDisposable
         "Dim i, j, s\ns = \"\"\nFor i = 1 To 3\nFor j = 1 To 3\nIf j = 2 Then Exit For\ns = s & i & j\nNext\ns = s & \";\"\nNext\nWScript.Echo s",
         "Dim i, j, s\ns = \"\"\nFor i = 1 To 3\nDo While j < 2\nj = j + 1\nIf i = 2 Then Exit Do\ns = s & i & j\nLoop\nj = 0\nNext\nWScript.Echo s",
 
+        // ── bare-variable conditions (fused JmpTrue/JmpFalse polarity) ──
+        "Dim x\nx = 5\nIf x Then WScript.Echo \"t\" Else WScript.Echo \"f\"",
+        "Dim x\nx = 0\nIf x Then WScript.Echo \"t\" Else WScript.Echo \"f\"",
+        "If Null Then WScript.Echo \"t\" Else WScript.Echo \"f\"",
+        "If Empty Then WScript.Echo \"t\" Else WScript.Echo \"f\"",
+        "Dim x\nx = 2.5\nIf x Then WScript.Echo \"t\" Else WScript.Echo \"f\"",
+        "Dim x\nx = \"TrUe\"\nIf x Then WScript.Echo \"t\" Else WScript.Echo \"f\"",
+        "Dim x\nx = \"hello\"\nOn Error Resume Next\nIf x Then WScript.Echo \"t\" Else WScript.Echo \"f\"\nWScript.Echo \":\" & Err.Number",
+        "Function C(v)\nIf v Then C = \"true\" Else C = \"false\"\nEnd Function\nWScript.Echo C(Null) & \" \" & C(Empty) & \" \" & C(0) & \" \" & C(7) & \" \" & C(-1)",
+        "Dim i\ni = 3\nDo While i\ni = i - 1\nLoop\nWScript.Echo i",
+        "Dim x, i, s\ns = \"\"\nx = 2\nFor i = 1 To 4\nIf x Then\ns = s & i\nIf i = 3 Then x = 0\nEnd If\nNext\nWScript.Echo s",
+
+        // ── fused arithmetic guard edges (integral/double/overflow/zero) ──
+        "Dim a, b\na = 2000000000\nb = 2000000000\nOn Error Resume Next\nWScript.Echo a + b & \":\" & Err.Number & \":\" & TypeName(a * b)",
+        "Dim a, b\na = 32767\nb = 1\nOn Error Resume Next\nWScript.Echo a * b & \":\" & TypeName(a * b) & \":\" & (a + b) & \":\" & TypeName(a + b)",
+        "Dim z, y\nz = 0\nOn Error Resume Next\ny = 5 / z\nWScript.Echo Err.Number\ny = 5 \\ z\nWScript.Echo Err.Number\ny = 5 Mod z\nWScript.Echo Err.Number",
+        "On Error Resume Next\nWScript.Echo 5 / 0 & \":\" & Err.Number\nWScript.Echo 5 \\ 0 & \":\" & Err.Number",
+        "Dim s, t\ns = CSng(0.5)\nt = s * 2\nWScript.Echo TypeName(t) & \":\" & t & \":\" & (s + 1)",
+        "Dim c, t\nc = CCur(\"1.25\")\nt = c + 1\nWScript.Echo TypeName(t) & \":\" & t & \":\" & (c * 2)",
+        "Dim d, t\nd = #1/15/2020#\nt = d + 1\nWScript.Echo TypeName(t) & \":\" & t & \":\" & (t > d)",
+        "Dim b, t\nb = True\nt = b + 1\nWScript.Echo t & \":\" & TypeName(t) & \":\" & (b And 2)",
+        "Dim e, t\ne = Empty\nt = e + 5\nWScript.Echo t & \":\" & TypeName(t) & \":\" & (e = 0) & \":\" & (e & \"x\")",
+        "Dim a, b, c, d, t\na = 7\nb = 3\nc = 10\nd = 2\nt = ((a + b) * (c - 2)) \\ (d + 1)\nWScript.Echo t & \":\" & ((a + b) * (c - 2)) Mod (d + 1)",
+        "Dim a, b, t\na = -7\nb = 2\nt = (a \\ b) & \":\" & (a Mod b) & \":\" & ((-a) \\ (-b)) & \":\" & ((-a) Mod (-b))\nWScript.Echo t",
+        "Dim s\ns = CSng(1.5)\nIf s > 1 Then WScript.Echo \"gt\" Else WScript.Echo \"le\"\nIf s = 1.5 Then WScript.Echo \"eq\"",
+        "Dim a, d\na = 7\nd = a ^ 0.5\nWScript.Echo TypeName(d) & \":\" & d - Int(d)\nOn Error Resume Next\nd = a ^ a\nWScript.Echo Err.Number",
+        "Dim i, t\nt = 0\nFor i = 1 To 100\nt = ((t + i * 2) Mod 97) \\ 1\nIf t > 40 Then t = t - 40\nNext\nWScript.Echo t",
+        "Dim x\nx = 5\nIf x > 3 And x < 10 Then WScript.Echo \"and\"\nIf x = 4 Or x = 5 Then WScript.Echo \"or\"",
+
         // ── procedures / ByRef ────────────────────────────────────────────
         "Sub S(x, y, ByVal z)\nx = x + 1\ny = y + 2\nz = z + 3\nEnd Sub\nDim a, b, c\na = 10\nb = 20\nc = 30\nS a, b, c\nWScript.Echo a & \",\" & b & \",\" & c",
         "Function F(x)\nx = x * 2\nF = x + 1\nEnd Function\nDim a\na = 5\nWScript.Echo F(a) & \":\" & a",
@@ -284,27 +313,39 @@ WScript.Echo F & "":"" & g",
     [Fact]
     public void BytecodeTierActuallyCompiles()
     {
-        VbsTierOptions.ExecutionTier = VbsExecutionTier.Bytecode;
-        VbsCompileStats.Reset();
-        var host = new RecordingHost();
-        using var session = VbsSession.Create(
-            "Function F(x)\n  F = x * 2\nEnd Function\nDim i, t\nt = 0\nFor i = 1 To 10\n  t = t + F(i)\nNext\nWScript.Echo t",
-            host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
-        session.Run();
-        Assert.True(VbsCompileStats.StatCompiled >= 1,
-            $"nothing compiled: compiles={VbsCompileStats.StatCompiles} compiled={VbsCompileStats.StatCompiled} " +
-            $"refused={VbsCompileStats.StatRefused} [{string.Join("; ", VbsCompileStats.Refusals.Keys)}]");
+        var savedTier = VbsTierOptions.ExecutionTier;
+        try
+        {
+            VbsTierOptions.ExecutionTier = VbsExecutionTier.Bytecode;
+            VbsCompileStats.Reset();
+            var host = new RecordingHost();
+            using var session = VbsSession.Create(
+                "Function F(x)\n  F = x * 2\nEnd Function\nDim i, t\nt = 0\nFor i = 1 To 10\n  t = t + F(i)\nNext\nWScript.Echo t",
+                host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+            session.Run();
+            Assert.True(VbsCompileStats.StatCompiled >= 1,
+                $"nothing compiled: compiles={VbsCompileStats.StatCompiles} compiled={VbsCompileStats.StatCompiled} " +
+                $"refused={VbsCompileStats.StatRefused} [{string.Join("; ", VbsCompileStats.Refusals.Keys)}]");
+        }
+        finally
+        {
+            VbsTierOptions.ExecutionTier = savedTier;   // never leak the tier into other tests
+        }
     }
 
     [Fact]
     public void JitTierCompilesAndRuns()
     {
-        VbsTierOptions.ExecutionTier = VbsExecutionTier.Jit;
-        VbsTierOptions.JitHotThreshold = 1;
-        VbsJit.ResetStats();
-        var host = new RecordingHost();
-        using var session = VbsSession.Create(
-            @"Function F(x)
+        var savedTier = VbsTierOptions.ExecutionTier;
+        var savedThreshold = VbsTierOptions.JitHotThreshold;
+        try
+        {
+            VbsTierOptions.ExecutionTier = VbsExecutionTier.Jit;
+            VbsTierOptions.JitHotThreshold = 1;
+            VbsJit.ResetStats();
+            var host = new RecordingHost();
+            using var session = VbsSession.Create(
+                @"Function F(x)
   Dim i, t
   t = 0
   For i = 1 To 100
@@ -316,13 +357,19 @@ Function F2(a, b)
   F2 = a * b + 1
 End Function
 WScript.Echo F(3)",
-            host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
-        session.Run();
-        Assert.True(VbsJit.StatCompiled >= 1,
-            $"JIT compiled nothing: compiles={VbsJit.StatCompiles} compiled={VbsJit.StatCompiled} " +
-            $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns}");
-        Assert.True(VbsJit.StatCompiledRuns >= 1, "JIT never ran");
-        Assert.Contains("15250", host.Lines);   // F(3) = sum(3i+1) i=1..100
+                host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+            session.Run();
+            Assert.True(VbsJit.StatCompiled >= 1,
+                $"JIT compiled nothing: compiles={VbsJit.StatCompiles} compiled={VbsJit.StatCompiled} " +
+                $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns}");
+            Assert.True(VbsJit.StatCompiledRuns >= 1, "JIT never ran");
+            Assert.Contains("15250", host.Lines);   // F(3) = sum(3i+1) i=1..100
+        }
+        finally
+        {
+            VbsTierOptions.ExecutionTier = savedTier;
+            VbsTierOptions.JitHotThreshold = savedThreshold;
+        }
     }
 
     [Fact]

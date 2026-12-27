@@ -82,6 +82,9 @@ internal static class VbsJit
                 throw new VbsJitRefusalException(
                     "call-forwarding body — the interpreter's call path is cheaper",
                     favorsAst: true);
+            if (VbsTierOptions.JitHotThreshold != 1 && IsBuiltinDenseBody(code))
+                throw new VbsJitRefusalException(
+                    "builtin-call-dense body — the VM's op loop wins");
             var entry = new Emitter(code).Emit();
             code.JitEntry = entry;
             System.Threading.Interlocked.Increment(ref StatCompiled);
@@ -153,6 +156,34 @@ internal static class VbsJit
         return total > 0 && calls >= 4 && calls * 10 > total * 4 && arith * 10 < total * 2;
     }
 
+    /// <summary>True when a body's op mix is dominated by builtin function
+    /// calls (conversions, string ops) the fusion peephole cannot cross —
+    /// every such statement pays the JIT's per-op frame machinery without
+    /// gaining anything over the VM's compact op loop. Measured on the
+    /// bench shapes: builtin/string bodies land at 8-9% builtin-invoke
+    /// density and run 8-38% faster left on the VM; call- and member-
+    /// dominated bodies (byref, dom) sit at 0% and the JIT wins. Skipped in
+    /// test mode so differential suites compile everything.</summary>
+    private static bool IsBuiltinDenseBody(VbsProcCode code)
+    {
+        var buf = code.Code;
+        var consts = code.Constants;
+        int pc = 0, total = 0, builtinInvokes = 0;
+        while (pc < buf.Length)
+        {
+            var op = (VbsOp)buf[pc];
+            if (op == VbsOp.Invoke)
+            {
+                var name = consts[buf[pc + 1] | (buf[pc + 2] << 8)] as string;
+                if (name != null && VbsBuiltins.Table.ContainsKey(name))
+                    builtinInvokes++;
+            }
+            total++;
+            pc += 1 + VbsBytecode.OperandSize(op);
+        }
+        return builtinInvokes >= 6 && builtinInvokes * 20 > total;   // > 5% density
+    }
+
     // ═════════════════════════════════════════════════════════════════════
 
     private sealed class Emitter
@@ -212,6 +243,16 @@ internal static class VbsJit
             nameof(VbsJitOps.FromRawDouble))!;
         private static readonly MethodInfo MiIsDouble = typeof(VbsJitOps).GetMethod(
             nameof(VbsJitOps.IsDouble))!;
+        private static readonly MethodInfo MiIsDoubleOrIntegral = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.IsDoubleOrIntegral))!;
+        private static readonly MethodInfo MiIsNumericRaw = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.IsNumericRaw))!;
+        private static readonly MethodInfo MiHasFloatRaw = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.HasFloatRaw))!;
+        private static readonly MethodInfo MiLoadLocalValue = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.LoadLocalValue))!;
+        private static readonly MethodInfo MiStoreLocalValue = typeof(VbsJitOps).GetMethod(
+            nameof(VbsJitOps.StoreLocalValue))!;
         private static readonly MethodInfo MiPow = typeof(Math).GetMethod(nameof(Math.Pow))!;
         private static readonly MethodInfo MiIsNaN = typeof(double).GetMethod(nameof(double.IsNaN))!;
         private static readonly MethodInfo MiIsInf = typeof(double).GetMethod(nameof(double.IsInfinity))!;
@@ -423,12 +464,834 @@ internal static class VbsJit
                 int opnd = p + 1;
                 if (_labels.TryGetValue(p, out var l0))
                     _il.MarkLabel(l0);
+                if (TryFuse(p, out int fusedLen))
+                {
+                    p += fusedLen;
+                    continue;
+                }
                 EmitOp(op, opnd, p);
                 p = opnd + VbsBytecode.OperandSize(op);
             }
             if (_labels.TryGetValue(_buf.Length, out var endL))
                 _il.MarkLabel(endL);
             _il.Emit(OpCodes.Ret);
+        }
+
+        // ═════════════════════════════════════════════════════════════════
+        // Peephole fusion: statement-level fast paths.
+        //
+        // The per-op template runs every operand through the frame stack
+        // array (a 24-byte VbsVariant copy each way) and a per-op SetPc —
+        // on arithmetic-heavy loops the walker's register-resident
+        // expression evaluation still wins despite the inline operator
+        // guards. The fusion peephole recognizes self-contained statement
+        // shapes in the op stream —
+        //
+        //   local/spill/const operands -> guarded Add/Sub/Mul/IntDiv/Mod/
+        //   Div/Pow/Cmp chains -> StLocal | JmpTrue | JmpFalse
+        //
+        // and emits them with operands in IL locals and constants as raw
+        // ldc values: no frame-stack traffic, no per-op SetPc, and a
+        // compare feeding a branch never materializes a Boolean variant.
+        //
+        // Safety rules, all enforced at match time:
+        //   • the window is self-contained — it starts with pushes and its
+        //     single consumer (store/branch) takes the relative stack depth
+        //     back to base, so no outside operand is consumed and nothing
+        //     is left staged;
+        //   • no pc inside the window (except the first) is an entry point
+        //     (branch target, loop head, handler-region boundary) — control
+        //     never enters the middle, so the window is straight-line IL;
+        //   • all window ops belong to one statement, so the single
+        //     SetPc(window start) attributes any fault to the same handler
+        //     region and resume target the per-op path would choose;
+        //   • every runtime guard misses to the same VbsOps helper the
+        //     per-op path calls, and loads/stores keep their
+        //     name-resolution fallbacks — behaviour cannot diverge.
+        // A fault mid-window leaves f.Sp at the statement base; every
+        // Resume target resets it anyway (statement boundaries have both
+        // stacks empty).
+        // ═════════════════════════════════════════════════════════════════
+
+        /// <summary>A fused operand reference (compile time only).</summary>
+        private sealed class FRef
+        {
+            public const byte KSlot = 0, KSpill = 1, KConstI = 2, KConstD = 3, KLocal = 4, KCmp = 5;
+            public byte Kind;
+            public int Slot;          // KSlot / KSpill / KLocal(fv index)
+            public string Name = "";  // KSlot
+            public long I;            // KConstI
+            public double D;          // KConstD
+            public byte Cmp;          // KCmp: operator byte
+            public FRef? L, R;        // KCmp: lazy compare operands
+        }
+
+        /// <summary>A planned emission step (compile time only).</summary>
+        private sealed class FStep
+        {
+            public const byte LoadSlot = 0, LoadSpill = 1, Arith = 2, MatCmp = 3, Store = 4, Branch = 5;
+            public byte Kind;
+            public int Fv;                     // result local (Load*/Arith/MatCmp)
+            public FRef A = null!, B = null!;  // Arith/MatCmp operands
+            public VbsOp Op;                   // Arith
+            public byte CmpOp;                 // MatCmp
+            public FRef Src = null!;           // Store/Branch source
+            public int Slot;                   // Store target
+            public string Name = "";           // Store target
+            public bool BrTrue;                // Branch polarity
+            public EmitLabel Target = default; // Branch target
+        }
+
+        private const int FvPool = 12;
+        private readonly LocalBuilder?[] _fv = new LocalBuilder?[FvPool];
+        private int _fvTop;
+
+        private LocalBuilder FvLocal(int i) =>
+            _fv[i] ??= _il.DeclareLocal(typeof(VbsVariant));
+
+        /// <summary>Matches a fused window starting at <paramref name="pc"/>.
+        /// On success the plan has been EMITTED and length is the window's
+        /// byte size; on failure nothing was emitted.</summary>
+        private bool TryFuse(int pc, out int length)
+        {
+            length = 0;
+            var first = (VbsOp)_buf[pc];
+            if (first is not (VbsOp.LdLocal or VbsOp.Ldc or VbsOp.LdI16 or VbsOp.Load))
+                return false;
+
+            const int MaxSlots = 10, MaxOps = 48;
+            var stack = new FRef[MaxSlots];
+            var plan = new List<FStep>(8);
+            int sp = 0, ops = 0, p = pc;
+            _fvTop = 0;
+
+            while (p < _buf.Length)
+            {
+                var op = (VbsOp)_buf[p];
+                int opnd = p + 1;
+                if (p != pc && _labels.ContainsKey(p))
+                    return false;   // control enters mid-window
+                if (++ops > MaxOps || sp >= MaxSlots && op is not (VbsOp.StLocal or VbsOp.JmpTrue or VbsOp.JmpFalse))
+                    return false;
+
+                switch (op)
+                {
+                    case VbsOp.LdLocal:
+                    {
+                        int slot = SlotAt(opnd);
+                        if (slot < 0) return false;
+                        stack[sp++] = new FRef { Kind = FRef.KSlot, Slot = slot, Name = NameAt(opnd + 2) };
+                        break;
+                    }
+                    case VbsOp.LdI16:
+                        stack[sp++] = new FRef { Kind = FRef.KConstI, I = (short)I16(opnd) };
+                        break;
+                    case VbsOp.Ldc:
+                    {
+                        if (_consts[U16(opnd)] is not VbsVariant c) return false;
+                        switch (c.Type)
+                        {
+                            case VbVarType.Integer: case VbVarType.Long:
+                            case VbVarType.Byte: case VbVarType.Boolean:
+                                stack[sp++] = new FRef { Kind = FRef.KConstI, I = c.MathIntegralValue() };
+                                break;
+                            case VbVarType.Double:
+                                // NaN literals cannot occur, but stay safe:
+                                // the fused NaN rule assumes non-NaN consts.
+                                if (double.IsNaN(c.RawDouble)) return false;
+                                stack[sp++] = new FRef { Kind = FRef.KConstD, D = c.RawDouble };
+                                break;
+                            default:
+                                return false;   // Single/String/Date/... stay per-op
+                        }
+                        break;
+                    }
+                    case VbsOp.Load:
+                        stack[sp++] = new FRef { Kind = FRef.KSpill, Slot = U16(opnd) };
+                        break;
+
+                    case VbsOp.Add: case VbsOp.Sub: case VbsOp.Mul:
+                    case VbsOp.IntDiv: case VbsOp.Mod: case VbsOp.Div: case VbsOp.Pow:
+                    {
+                        if (sp < 2) return false;
+                        var a = stack[sp - 2];
+                        var b = stack[sp - 1];
+                        // both constants: constant folding is not this
+                        // peephole's job — leave it to the per-op path
+                        if (a.Kind is FRef.KConstI or FRef.KConstD &&
+                            b.Kind is FRef.KConstI or FRef.KConstD)
+                            return false;
+                        a = PlanMaterialize(plan, a);
+                        b = PlanMaterialize(plan, b);
+                        if (a.Kind > FRef.KCmp || b.Kind > FRef.KCmp) return false;   // pool exhausted
+                        if (_fvTop >= FvPool) return false;
+                        int fv = _fvTop++;
+                        plan.Add(new FStep { Kind = FStep.Arith, Fv = fv, A = a, B = b, Op = op });
+                        stack[sp - 2] = new FRef { Kind = FRef.KLocal, Slot = fv };
+                        sp--;
+                        break;
+                    }
+                    case VbsOp.Cmp:
+                    {
+                        if (sp < 2) return false;
+                        // lazy: no step yet — the consumer decides whether
+                        // the compare becomes a raw branch or a variant
+                        stack[sp - 2] = new FRef { Kind = FRef.KCmp, Cmp = _buf[opnd], L = stack[sp - 2], R = stack[sp - 1] };
+                        sp--;
+                        break;
+                    }
+                    case VbsOp.StLocal:
+                    {
+                        if (sp != 1) return false;
+                        if ((_buf[opnd + 4] & 1) != 0) return false;   // Set assignment
+                        int slot = SlotAt(opnd);
+                        if (slot < 0) return false;
+                        var src = PlanMaterialize(plan, stack[0]);
+                        if (src.Kind > FRef.KCmp) return false;
+                        plan.Add(new FStep { Kind = FStep.Store, Src = src, Slot = slot, Name = NameAt(opnd + 2) });
+                        length = opnd + VbsBytecode.OperandSize(op) - pc;
+                        EmitFusedPlan(pc, plan);
+                        return true;
+                    }
+                    case VbsOp.JmpTrue: case VbsOp.JmpFalse:
+                    {
+                        if (sp != 1) return false;
+                        if (!_labels.TryGetValue(I32(opnd), out var lab)) return false;
+                        var src = stack[0];
+                        if (src.Kind == FRef.KCmp)
+                        {
+                            // the raw-branch fast path guards the operands
+                            src.L = PlanMaterialize(plan, src.L!);
+                            src.R = PlanMaterialize(plan, src.R!);
+                            if (src.L.Kind > FRef.KCmp || src.R.Kind > FRef.KCmp) return false;
+                        }
+                        else
+                        {
+                            src = PlanMaterialize(plan, src);
+                            if (src.Kind > FRef.KCmp) return false;
+                        }
+                        plan.Add(new FStep { Kind = FStep.Branch, Src = src, BrTrue = op == VbsOp.JmpTrue, Target = lab });
+                        length = opnd + VbsBytecode.OperandSize(op) - pc;
+                        EmitFusedPlan(pc, plan);
+                        return true;
+                    }
+                    default:
+                        return false;
+                }
+                p = opnd + VbsBytecode.OperandSize(op);
+            }
+            return false;
+        }
+
+        /// <summary>Plans the materialization of a slot/spill/lazy-cmp
+        /// operand into an IL local; consts and locals pass through.</summary>
+        private FRef PlanMaterialize(List<FStep> plan, FRef r)
+        {
+            switch (r.Kind)
+            {
+                case FRef.KLocal: case FRef.KConstI: case FRef.KConstD:
+                    return r;
+                case FRef.KSlot:
+                {
+                    if (_fvTop >= FvPool) return BadRef;
+                    int fv = _fvTop++;
+                    plan.Add(new FStep { Kind = FStep.LoadSlot, Fv = fv, Slot = r.Slot, Name = r.Name });
+                    return new FRef { Kind = FRef.KLocal, Slot = fv };
+                }
+                case FRef.KSpill:
+                {
+                    if (_fvTop >= FvPool) return BadRef;
+                    int fv = _fvTop++;
+                    plan.Add(new FStep { Kind = FStep.LoadSpill, Fv = fv, Slot = r.Slot });
+                    return new FRef { Kind = FRef.KLocal, Slot = fv };
+                }
+                case FRef.KCmp:
+                {
+                    var l = PlanMaterialize(plan, r.L!);
+                    var rr = PlanMaterialize(plan, r.R!);
+                    if (l.Kind > FRef.KCmp || rr.Kind > FRef.KCmp) return BadRef;   // pool exhausted
+                    if (_fvTop >= FvPool) return BadRef;
+                    int fv = _fvTop++;
+                    plan.Add(new FStep { Kind = FStep.MatCmp, Fv = fv, A = l, B = rr, CmpOp = r.Cmp });
+                    return new FRef { Kind = FRef.KLocal, Slot = fv };
+                }
+            }
+            return BadRef;
+        }
+
+        /// <summary>Sentinel that aborts matching when the local pool is
+        /// exhausted (checked by the callers).</summary>
+        private static readonly FRef BadRef = new() { Kind = 99 };
+
+        private void EmitFusedPlan(int pc, List<FStep> plan)
+        {
+            // one SetPc per window: every op belongs to the same statement,
+            // so any fault attributes to the same handler region/resume
+            // target the per-op emission would use
+            SetPc(pc);
+            foreach (var s in plan)
+                EmitFusedStep(s);
+        }
+
+        private void EmitFusedStep(FStep s)
+        {
+            switch (s.Kind)
+            {
+                case FStep.LoadSlot:
+                {
+                    var slow = _il.DefineLabel();
+                    var done = _il.DefineLabel();
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Ldfld, FiFrame);
+                    _il.Emit(OpCodes.Ldfld, FiSlots);
+                    _il.Emit(OpCodes.Stloc, _slots);
+                    _il.Emit(OpCodes.Ldloc, _slots);
+                    _il.Emit(OpCodes.Brfalse, slow);
+                    _il.Emit(OpCodes.Ldloc, _slots);
+                    _il.Emit(OpCodes.Ldc_I4, s.Slot);
+                    _il.Emit(OpCodes.Ldelem_Ref);
+                    _il.Emit(OpCodes.Stloc, _cell);
+                    _il.Emit(OpCodes.Ldloc, _cell);
+                    _il.Emit(OpCodes.Brfalse, slow);
+                    _il.Emit(OpCodes.Ldloc, _cell);
+                    _il.Emit(OpCodes.Callvirt, MiCellGet);
+                    _il.Emit(OpCodes.Stloc, FvLocal(s.Fv));
+                    _il.Emit(OpCodes.Br, done);
+                    _il.MarkLabel(slow);
+                    _il.Emit(OpCodes.Ldarg_0);
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Ldstr, s.Name);
+                    _il.Emit(OpCodes.Ldc_I4, s.Slot);
+                    _il.Emit(OpCodes.Call, MiLoadLocalValue);
+                    _il.Emit(OpCodes.Stloc, FvLocal(s.Fv));
+                    _il.MarkLabel(done);
+                    break;
+                }
+                case FStep.LoadSpill:
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Ldfld, FiSpill);
+                    _il.Emit(OpCodes.Ldc_I4, s.Slot);
+                    _il.Emit(OpCodes.Ldelem, typeof(VbsVariant));
+                    _il.Emit(OpCodes.Stloc, FvLocal(s.Fv));
+                    break;
+                case FStep.Arith:
+                    EmitFusedArith(s);
+                    break;
+                case FStep.MatCmp:
+                    EmitFusedCmpVariant(s);
+                    break;
+                case FStep.Store:
+                {
+                    // value into _v1
+                    if (s.Src.Kind == FRef.KLocal)
+                    {
+                        _il.Emit(OpCodes.Ldloc, FvLocal(s.Src.Slot));
+                        _il.Emit(OpCodes.Stloc, _v1);
+                    }
+                    else if (s.Src.Kind == FRef.KConstI)
+                    {
+                        _il.Emit(OpCodes.Ldc_I8, s.Src.I);
+                        _il.Emit(OpCodes.Call, MiFromLong);
+                        _il.Emit(OpCodes.Stloc, _v1);
+                    }
+                    else
+                    {
+                        _il.Emit(OpCodes.Ldc_R8, s.Src.D);
+                        _il.Emit(OpCodes.Call, MiFromRawDouble);
+                        _il.Emit(OpCodes.Stloc, _v1);
+                    }
+                    var slow = _il.DefineLabel();
+                    var done = _il.DefineLabel();
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Ldfld, FiFrame);
+                    _il.Emit(OpCodes.Ldfld, FiSlots);
+                    _il.Emit(OpCodes.Stloc, _slots);
+                    _il.Emit(OpCodes.Ldloc, _slots);
+                    _il.Emit(OpCodes.Brfalse, slow);
+                    _il.Emit(OpCodes.Ldloc, _slots);
+                    _il.Emit(OpCodes.Ldc_I4, s.Slot);
+                    _il.Emit(OpCodes.Ldelem_Ref);
+                    _il.Emit(OpCodes.Stloc, _cell);
+                    _il.Emit(OpCodes.Ldloc, _cell);
+                    _il.Emit(OpCodes.Brfalse, slow);
+                    _il.Emit(OpCodes.Ldloc, _cell);
+                    _il.Emit(OpCodes.Ldloc, _v1);
+                    _il.Emit(OpCodes.Callvirt, MiCellSet);
+                    _il.Emit(OpCodes.Br, done);
+                    _il.MarkLabel(slow);
+                    _il.Emit(OpCodes.Ldarg_0);
+                    _il.Emit(OpCodes.Ldarg_1);
+                    _il.Emit(OpCodes.Ldstr, s.Name);
+                    _il.Emit(OpCodes.Ldc_I4, s.Slot);
+                    _il.Emit(OpCodes.Ldloc, _v1);
+                    _il.Emit(OpCodes.Call, MiStoreLocalValue);
+                    _il.MarkLabel(done);
+                    break;
+                }
+                case FStep.Branch:
+                    EmitFusedBranch(s);
+                    break;
+            }
+        }
+
+        // ── fused operand emission ─────────────────────────────────────
+
+        /// <summary>Pushes the operand's raw long (integral guard passed).</summary>
+        private void EmitFLong(FRef r)
+        {
+            if (r.Kind == FRef.KConstI)
+            {
+                if (r.I >= int.MinValue && r.I <= int.MaxValue)
+                {
+                    _il.Emit(OpCodes.Ldc_I4, (int)r.I);
+                    _il.Emit(OpCodes.Conv_I8);
+                }
+                else
+                {
+                    _il.Emit(OpCodes.Ldc_I8, r.I);
+                }
+            }
+            else
+            {
+                _il.Emit(OpCodes.Ldloca, FvLocal(r.Slot));
+                _il.Emit(OpCodes.Call, MiMathIntegral);
+            }
+        }
+
+        /// <summary>Pushes the operand's raw double (double guard passed).</summary>
+        private void EmitFDouble(FRef r)
+        {
+            switch (r.Kind)
+            {
+                case FRef.KConstI:
+                    _il.Emit(OpCodes.Ldc_I8, r.I);
+                    _il.Emit(OpCodes.Conv_R8);
+                    break;
+                case FRef.KConstD:
+                    _il.Emit(OpCodes.Ldc_R8, r.D);
+                    break;
+                default:
+                    _il.Emit(OpCodes.Ldloca, FvLocal(r.Slot));
+                    _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                    break;
+            }
+        }
+
+        /// <summary>Pushes the operand as a variant value (slow-path calls).</summary>
+        private void EmitFVariant(FRef r)
+        {
+            switch (r.Kind)
+            {
+                case FRef.KConstI:
+                    _il.Emit(OpCodes.Ldc_I8, r.I);
+                    _il.Emit(OpCodes.Call, MiFromLong);
+                    break;
+                case FRef.KConstD:
+                    _il.Emit(OpCodes.Ldc_R8, r.D);
+                    _il.Emit(OpCodes.Call, MiFromRawDouble);
+                    break;
+                default:
+                    _il.Emit(OpCodes.Ldloc, FvLocal(r.Slot));
+                    break;
+            }
+        }
+
+        /// <summary>Guard: operand integral, else jump (consts pass).</summary>
+        private void EmitFGuardIntegral(FRef r, EmitLabel miss)
+        {
+            if (r.Kind == FRef.KLocal)
+            {
+                _il.Emit(OpCodes.Ldloca, FvLocal(r.Slot));
+                _il.Emit(OpCodes.Call, MiIsIntegral);
+                _il.Emit(OpCodes.Brfalse, miss);
+            }
+        }
+
+        /// <summary>Guard via a single-operand VbsJitOps predicate (consts pass).</summary>
+        private void EmitFGuard(FRef r, MethodInfo mi, EmitLabel miss)
+        {
+            if (r.Kind == FRef.KLocal)
+            {
+                _il.Emit(OpCodes.Ldloca, FvLocal(r.Slot));
+                _il.Emit(OpCodes.Call, mi);
+                _il.Emit(OpCodes.Brfalse, miss);
+            }
+        }
+
+        private static MethodInfo MiVbsOp(VbsOp op) => typeof(VbsOps).GetMethod(op switch
+        {
+            VbsOp.Add => nameof(VbsOps.Add),
+            VbsOp.Sub => nameof(VbsOps.Subtract),
+            VbsOp.Mul => nameof(VbsOps.Multiply),
+            VbsOp.Div => nameof(VbsOps.Divide),
+            VbsOp.Pow => nameof(VbsOps.Power),
+            VbsOp.IntDiv => nameof(VbsOps.IntDivide),
+            _ => nameof(VbsOps.Modulo),
+        })!;
+
+        /// <summary>Guarded arithmetic into fv — the same three-level guard
+        /// ladder as the per-op emitters (integral -> raw double -> helper),
+        /// with constants folded out of the guards.</summary>
+        private void EmitFusedArith(FStep s)
+        {
+            var op = s.Op;
+            var a = s.A;
+            var b = s.B;
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+            var fv = FvLocal(s.Fv);
+
+            if (op == VbsOp.Pow)
+            {
+                EmitFGuard(a, MiIsNumericRaw, slow);
+                EmitFGuard(b, MiIsNumericRaw, slow);
+                EmitFDouble(a);
+                EmitFDouble(b);
+                _il.Emit(OpCodes.Call, MiPow);
+                _il.Emit(OpCodes.Stloc, _vdA);
+                _il.Emit(OpCodes.Ldloc, _vdA);
+                _il.Emit(OpCodes.Call, MiIsNaN);
+                _il.Emit(OpCodes.Brtrue, slow);
+                _il.Emit(OpCodes.Ldloc, _vdA);
+                _il.Emit(OpCodes.Call, MiIsInf);
+                _il.Emit(OpCodes.Brtrue, slow);
+                _il.Emit(OpCodes.Ldloc, _vdA);
+                _il.Emit(OpCodes.Call, MiFromRawDouble);
+                _il.Emit(OpCodes.Stloc, fv);
+                _il.Emit(OpCodes.Br, done);
+            }
+            else if (op is VbsOp.IntDiv or VbsOp.Mod)
+            {
+                // integral only; zero divisor -> helper (error 11)
+                if (b.Kind == FRef.KConstI && b.I == 0)
+                {
+                    // always slow: the helper raises the error
+                }
+                else
+                {
+                    EmitFGuardIntegral(a, slow);
+                    EmitFGuardIntegral(b, slow);
+                    if (b.Kind == FRef.KLocal)
+                    {
+                        EmitFLong(b);
+                        _il.Emit(OpCodes.Ldc_I4_0);
+                        _il.Emit(OpCodes.Conv_I8);
+                        _il.Emit(OpCodes.Beq, slow);
+                    }
+                    EmitFLong(a);
+                    EmitFLong(b);
+                    _il.Emit(op == VbsOp.IntDiv ? OpCodes.Div : OpCodes.Rem);
+                    _il.Emit(OpCodes.Call, MiFromLong);
+                    _il.Emit(OpCodes.Stloc, fv);
+                    _il.Emit(OpCodes.Br, done);
+                }
+            }
+            else
+            {
+                // Add/Sub/Mul: integral (checked) then raw-double; Div: raw-double only
+                bool aD = a.Kind == FRef.KConstD, bD = b.Kind == FRef.KConstD;
+                bool aI = a.Kind == FRef.KConstI, bI = b.Kind == FRef.KConstI;
+                var tryDouble = _il.DefineLabel();
+                if (op != VbsOp.Div && !aD && !bD)
+                {
+                    EmitFGuardIntegral(a, tryDouble);
+                    EmitFGuardIntegral(b, tryDouble);
+                    var fastDone = _il.DefineLabel();
+                    _il.BeginExceptionBlock();
+                    EmitFLong(a);
+                    EmitFLong(b);
+                    _il.Emit(op switch
+                    {
+                        VbsOp.Add => OpCodes.Add_Ovf,
+                        VbsOp.Sub => OpCodes.Sub_Ovf,
+                        _ => OpCodes.Mul_Ovf,
+                    });
+                    _il.Emit(OpCodes.Call, MiFromLong);
+                    _il.Emit(OpCodes.Stloc, fv);
+                    _il.Emit(OpCodes.Leave, fastDone);
+                    _il.BeginCatchBlock(typeof(OverflowException));
+                    _il.Emit(OpCodes.Pop);
+                    _il.Emit(OpCodes.Leave, slow);
+                    _il.EndExceptionBlock();
+                    _il.MarkLabel(fastDone);
+                    _il.Emit(OpCodes.Br, done);
+                }
+                _il.MarkLabel(tryDouble);
+                // admitted iff both sides double-or-integral AND at least
+                // one side exactly Double — the const compositions decide
+                // which single guard (or none) is needed
+                if (aD) EmitFGuard(b, MiIsDoubleOrIntegral, slow);
+                else if (bD) EmitFGuard(a, MiIsDoubleOrIntegral, slow);
+                else if (aI) EmitFGuard(b, MiIsDouble, slow);
+                else if (bI) EmitFGuard(a, MiIsDouble, slow);
+                else
+                {
+                    _il.Emit(OpCodes.Ldloca, FvLocal(a.Slot));
+                    _il.Emit(OpCodes.Ldloca, FvLocal(b.Slot));
+                    _il.Emit(OpCodes.Call, MiIsDoubleArithPair);
+                    _il.Emit(OpCodes.Brfalse, slow);
+                }
+                if (op == VbsOp.Div)
+                {
+                    // zero divisor -> helper (error 11). A zero constant on
+                    // either numeric kind would bypass the runtime zero
+                    // check and yield Infinity instead of the error, so it
+                    // takes the helper too.
+                    bool bZeroConst = b.Kind == FRef.KConstI ? b.I == 0
+                        : b.Kind == FRef.KConstD && b.D == 0.0;
+                    if (bZeroConst) { /* fall to slow */ }
+                    else
+                    {
+                        if (b.Kind == FRef.KLocal)
+                        {
+                            _il.Emit(OpCodes.Ldloca, FvLocal(b.Slot));
+                            _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                            _il.Emit(OpCodes.Ldc_R8, 0.0);
+                            _il.Emit(OpCodes.Beq, slow);
+                        }
+                        EmitFDouble(a);
+                        EmitFDouble(b);
+                        _il.Emit(OpCodes.Div);
+                        _il.Emit(OpCodes.Call, MiFromRawDouble);
+                        _il.Emit(OpCodes.Stloc, fv);
+                        _il.Emit(OpCodes.Br, done);
+                    }
+                }
+                else
+                {
+                    EmitFDouble(a);
+                    EmitFDouble(b);
+                    _il.Emit(op switch
+                    {
+                        VbsOp.Add => OpCodes.Add,
+                        VbsOp.Sub => OpCodes.Sub,
+                        _ => OpCodes.Mul,
+                    });
+                    _il.Emit(OpCodes.Call, MiFromRawDouble);
+                    _il.Emit(OpCodes.Stloc, fv);
+                    _il.Emit(OpCodes.Br, done);
+                }
+            }
+
+            _il.MarkLabel(slow);
+            EmitFVariant(a);
+            EmitFVariant(b);
+            _il.Emit(OpCodes.Call, MiVbsOp(op));
+            _il.Emit(OpCodes.Stloc, fv);
+            _il.MarkLabel(done);
+        }
+
+        /// <summary>Guarded compare producing a Boolean variant into fv —
+        /// the materialized form of a lazy compare (same ladder as
+        /// EmitCmp).</summary>
+        private void EmitFusedCmpVariant(FStep s)
+        {
+            var a = s.A;
+            var b = s.B;
+            byte cmpOp = s.CmpOp;
+            var slow = _il.DefineLabel();
+            var done = _il.DefineLabel();
+            var fv = FvLocal(s.Fv);
+            var tryDouble = _il.DefineLabel();
+            bool aD = a.Kind == FRef.KConstD, bD = b.Kind == FRef.KConstD;
+            bool aI = a.Kind == FRef.KConstI, bI = b.Kind == FRef.KConstI;
+
+            if (!aD && !bD)
+            {
+                EmitFGuardIntegral(a, tryDouble);
+                EmitFGuardIntegral(b, tryDouble);
+                EmitFLong(a);
+                EmitFLong(b);
+                EmitCmpBranches(cmpOp, out var t, out var f);
+                _il.MarkLabel(t);
+                _il.Emit(OpCodes.Ldc_I4_1);
+                _il.Emit(OpCodes.Call, MiOfBool);
+                _il.Emit(OpCodes.Stloc, fv);
+                _il.Emit(OpCodes.Br, done);
+                _il.MarkLabel(f);
+                _il.Emit(OpCodes.Ldc_I4_0);
+                _il.Emit(OpCodes.Call, MiOfBool);
+                _il.Emit(OpCodes.Stloc, fv);
+                _il.Emit(OpCodes.Br, done);
+            }
+            _il.MarkLabel(tryDouble);
+
+            // IsDoubleCmpPair semantics: both sides numeric-raw, at least
+            // one side Single/Double; consts are never NaN
+            if (aD) EmitFGuard(b, MiIsNumericRaw, slow);
+            else if (bD) EmitFGuard(a, MiIsNumericRaw, slow);
+            else if (aI) EmitFGuard(b, MiHasFloatRaw, slow);
+            else if (bI) EmitFGuard(a, MiHasFloatRaw, slow);
+            else
+            {
+                _il.Emit(OpCodes.Ldloca, FvLocal(a.Slot));
+                _il.Emit(OpCodes.Ldloca, FvLocal(b.Slot));
+                _il.Emit(OpCodes.Call, MiIsDoubleCmpPair);
+                _il.Emit(OpCodes.Brfalse, slow);
+            }
+            // NaN on a local side: only <> is true
+            var nanRes = _il.DefineLabel();
+            if (a.Kind == FRef.KLocal)
+            {
+                _il.Emit(OpCodes.Ldloca, FvLocal(a.Slot));
+                _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                _il.Emit(OpCodes.Stloc, _vdA);
+                _il.Emit(OpCodes.Ldloc, _vdA);
+                _il.Emit(OpCodes.Call, MiIsNaN);
+                _il.Emit(OpCodes.Brtrue, nanRes);
+            }
+            if (b.Kind == FRef.KLocal)
+            {
+                _il.Emit(OpCodes.Ldloca, FvLocal(b.Slot));
+                _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                _il.Emit(OpCodes.Stloc, _vdB);
+                _il.Emit(OpCodes.Ldloc, _vdB);
+                _il.Emit(OpCodes.Call, MiIsNaN);
+                _il.Emit(OpCodes.Brtrue, nanRes);
+            }
+            if (a.Kind == FRef.KLocal) _il.Emit(OpCodes.Ldloc, _vdA); else EmitFDouble(a);
+            if (b.Kind == FRef.KLocal) _il.Emit(OpCodes.Ldloc, _vdB); else EmitFDouble(b);
+            EmitCmpBranches(cmpOp, out var dt, out var df);
+            _il.MarkLabel(dt);
+            _il.Emit(OpCodes.Ldc_I4_1);
+            _il.Emit(OpCodes.Call, MiOfBool);
+            _il.Emit(OpCodes.Stloc, fv);
+            _il.Emit(OpCodes.Br, done);
+            _il.MarkLabel(df);
+            _il.Emit(OpCodes.Ldc_I4_0);
+            _il.Emit(OpCodes.Call, MiOfBool);
+            _il.Emit(OpCodes.Stloc, fv);
+            _il.Emit(OpCodes.Br, done);
+            _il.MarkLabel(nanRes);
+            _il.Emit(cmpOp == 1 ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
+            _il.Emit(OpCodes.Call, MiOfBool);
+            _il.Emit(OpCodes.Stloc, fv);
+            _il.Emit(OpCodes.Br, done);
+
+            _il.MarkLabel(slow);
+            EmitFVariant(a);
+            EmitFVariant(b);
+            _il.Emit(OpCodes.Ldstr, CmpNames[cmpOp]);
+            _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.Compare))!);
+            _il.Emit(OpCodes.Stloc, fv);
+            _il.MarkLabel(done);
+        }
+
+        /// <summary>Branch consumer: a lazy compare becomes a raw guarded
+        /// branch (no Boolean variant at all); anything else is
+        /// IsConditionTrue on the materialized value.</summary>
+        private void EmitFusedBranch(FStep s)
+        {
+            var done = _il.DefineLabel();
+            if (s.Src.Kind == FRef.KCmp)
+            {
+                var c = s.Src;
+                var a = c.L!;
+                var b = c.R!;
+                byte cmpOp = c.Cmp;
+                var slow = _il.DefineLabel();
+                var tryDouble = _il.DefineLabel();
+                bool aD = a.Kind == FRef.KConstD, bD = b.Kind == FRef.KConstD;
+                bool aI = a.Kind == FRef.KConstI, bI = b.Kind == FRef.KConstI;
+
+                void Branch(bool cmpIsTrue)
+                {
+                    _il.Emit(OpCodes.Br, cmpIsTrue == s.BrTrue ? s.Target : done);
+                }
+
+                if (!aD && !bD)
+                {
+                    EmitFGuardIntegral(a, tryDouble);
+                    EmitFGuardIntegral(b, tryDouble);
+                    EmitFLong(a);
+                    EmitFLong(b);
+                    EmitCmpBranches(cmpOp, out var t, out var f);
+                    _il.MarkLabel(t);
+                    Branch(true);
+                    _il.MarkLabel(f);
+                    Branch(false);
+                }
+                _il.MarkLabel(tryDouble);
+                if (aD) EmitFGuard(b, MiIsNumericRaw, slow);
+                else if (bD) EmitFGuard(a, MiIsNumericRaw, slow);
+                else if (aI) EmitFGuard(b, MiHasFloatRaw, slow);
+                else if (bI) EmitFGuard(a, MiHasFloatRaw, slow);
+                else
+                {
+                    _il.Emit(OpCodes.Ldloca, FvLocal(a.Slot));
+                    _il.Emit(OpCodes.Ldloca, FvLocal(b.Slot));
+                    _il.Emit(OpCodes.Call, MiIsDoubleCmpPair);
+                    _il.Emit(OpCodes.Brfalse, slow);
+                }
+                var nanRes = _il.DefineLabel();
+                if (a.Kind == FRef.KLocal)
+                {
+                    _il.Emit(OpCodes.Ldloca, FvLocal(a.Slot));
+                    _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                    _il.Emit(OpCodes.Stloc, _vdA);
+                    _il.Emit(OpCodes.Ldloc, _vdA);
+                    _il.Emit(OpCodes.Call, MiIsNaN);
+                    _il.Emit(OpCodes.Brtrue, nanRes);
+                }
+                if (b.Kind == FRef.KLocal)
+                {
+                    _il.Emit(OpCodes.Ldloca, FvLocal(b.Slot));
+                    _il.Emit(OpCodes.Call, MiToDoubleRaw);
+                    _il.Emit(OpCodes.Stloc, _vdB);
+                    _il.Emit(OpCodes.Ldloc, _vdB);
+                    _il.Emit(OpCodes.Call, MiIsNaN);
+                    _il.Emit(OpCodes.Brtrue, nanRes);
+                }
+                if (a.Kind == FRef.KLocal) _il.Emit(OpCodes.Ldloc, _vdA); else EmitFDouble(a);
+                if (b.Kind == FRef.KLocal) _il.Emit(OpCodes.Ldloc, _vdB); else EmitFDouble(b);
+                EmitCmpBranches(cmpOp, out var dt, out var df);
+                _il.MarkLabel(dt);
+                Branch(true);
+                _il.MarkLabel(df);
+                Branch(false);
+                _il.MarkLabel(nanRes);
+                Branch(cmpOp == 1);
+
+                _il.MarkLabel(slow);
+                EmitFVariant(a);
+                EmitFVariant(b);
+                _il.Emit(OpCodes.Ldstr, CmpNames[cmpOp]);
+                _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.Compare))!);
+                _il.Emit(OpCodes.Stloc, _v1);
+                _il.Emit(OpCodes.Ldloca, _v1);
+                _il.Emit(OpCodes.Call, MiIsCond);
+                _il.Emit(s.BrTrue ? OpCodes.Brtrue : OpCodes.Brfalse, s.Target);
+                // falls through to done when the branch is not taken
+            }
+            else
+            {
+                // variant condition
+                if (s.Src.Kind == FRef.KLocal)
+                {
+                    _il.Emit(OpCodes.Ldloc, FvLocal(s.Src.Slot));
+                    _il.Emit(OpCodes.Stloc, _v1);
+                }
+                else if (s.Src.Kind == FRef.KConstI)
+                {
+                    _il.Emit(OpCodes.Ldc_I8, s.Src.I);
+                    _il.Emit(OpCodes.Call, MiFromLong);
+                    _il.Emit(OpCodes.Stloc, _v1);
+                }
+                else
+                {
+                    _il.Emit(OpCodes.Ldc_R8, s.Src.D);
+                    _il.Emit(OpCodes.Call, MiFromRawDouble);
+                    _il.Emit(OpCodes.Stloc, _v1);
+                }
+                _il.Emit(OpCodes.Ldloca, _v1);
+                _il.Emit(OpCodes.Call, MiIsCond);
+                // polarity matters: JmpFalse branches when the condition
+                // is FALSE (single-line If/Else with a bare variable
+                // condition compiles to exactly this shape)
+                _il.Emit(s.BrTrue ? OpCodes.Brtrue : OpCodes.Brfalse, s.Target);
+                _il.Emit(OpCodes.Br, done);
+            }
+            _il.MarkLabel(done);
         }
 
         // ── plumbing ─────────────────────────────────────────────────────

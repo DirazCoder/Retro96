@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Retro96.Engine.Vbs;
 
@@ -404,22 +405,30 @@ internal static class VbsJitOps
     }
 
     /// <summary>VbsVariant.MathIntegralValue is internal on the struct —
-    /// public wrapper for the JIT's emitted IL.</summary>
+    /// public wrapper for the JIT's emitted IL. AggressiveInlining: the
+    /// emitted fast paths call this several times per operator; leaving
+    /// it a real call made the JIT tier SLOWER than the walker on
+    /// arithmetic-heavy loops.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long MathIntegralValue(in VbsVariant v) => v.MathIntegralValue();
 
-    // ── guarded double fast paths (emitter bridges) ─────────────────────
+    // ── guarded double fast paths (emitter bridges) ─────────────────
     // Each guard admits exactly the operand pairs for which the raw
     // conversion below is IDENTICAL to VbsOps' ToDoubleMath-based arms —
     // a guard miss simply falls back to the shared helper, so behaviour
     // can never diverge from the reference operator layer.
+    // All are AggressiveInlining: they sit on the per-operator hot path
+    // of emitted code and are each a handful of compare/branch instructions.
 
     /// <summary>Exactly Double (Single deliberately excluded).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsDouble(in VbsVariant v) => v.Type == VbVarType.Double;
 
     /// <summary>True when the pair takes the raw-double arithmetic path
     /// (Add/Sub/Mul/Div): at least one side exactly Double, the other
     /// Double or an integral subtype. This is exactly the operand set for
     /// which VbsOps' Double arm returns Of(raw(l) OP raw(r)).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsDoubleArithPair(in VbsVariant l, in VbsVariant r) =>
         (IsDouble(l) && (IsDouble(r) || r.IsIntegralSubtype)) ||
         (IsDouble(r) && (IsDouble(l) || l.IsIntegralSubtype));
@@ -429,6 +438,7 @@ internal static class VbsJitOps
     /// double-raw and general arms both compare ToDoubleMath of the two
     /// sides (NaN: only &lt;&gt; is true), which for these types is the
     /// raw value.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsDoubleCmpPair(in VbsVariant l, in VbsVariant r) =>
         (l.HasDoubleRaw || r.HasDoubleRaw) &&
         (l.HasDoubleRaw || l.IsIntegralSubtype) &&
@@ -437,6 +447,7 @@ internal static class VbsJitOps
     /// <summary>True when both sides carry numeric inline payloads
     /// (integral, Single or Double) — the Math.Pow fast path; VbsOps.Power
     /// is Math.Pow over ToDoubleMath for every numeric pair.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsNumericRawPair(in VbsVariant l, in VbsVariant r) =>
         (l.HasDoubleRaw || l.IsIntegralSubtype) &&
         (r.HasDoubleRaw || r.IsIntegralSubtype);
@@ -444,19 +455,59 @@ internal static class VbsJitOps
     /// <summary>Raw double for the guarded fast paths — Single/Double
     /// payloads exactly as stored, integral as MathIntegralValue.
     /// Identical to ToDoubleMath for every type the guards above admit.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double ToDoubleRaw(in VbsVariant v) =>
         v.HasDoubleRaw ? v.RawDouble : v.MathIntegralValue();
 
     /// <summary>VbsVariant.FromRawDouble is internal on the struct —
     /// public wrapper for the emitted IL.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static VbsVariant FromRawDouble(double v) => VbsVariant.FromRawDouble(v);
 
     /// <summary>Pushes a variant onto the frame's operand stack (JIT
     /// helper).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void PushOp(VbsVmFrame f, VbsVariant v)
     {
         f.Stack[f.Sp++] = v;
     }
+
+    // ── peephole fusion bridges ─────────────────────────────────────────
+    // The fused statement shapes (local/const -> guarded arithmetic ->
+    // local store / branch) never touch the frame operand stack; these
+    // bridges give them the same fallbacks the per-op emission uses.
+
+    /// <summary>Exactly Double or an integral subtype — the double-arith
+    /// pair guard for the side opposite a Double constant.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsDoubleOrIntegral(in VbsVariant v) =>
+        v.Type == VbVarType.Double || v.IsIntegralSubtype;
+
+    /// <summary>Numeric inline payload (Single/Double or integral) — the
+    /// Math.Pow fast-path guard for the side opposite a numeric constant,
+    /// and the compare guard opposite a Double constant.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsNumericRaw(in VbsVariant v) => v.HasDoubleRaw || v.IsIntegralSubtype;
+
+    /// <summary>Single/Double payload present — the compare guard opposite
+    /// an integral constant (the pair needs the float side from here).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool HasFloatRaw(in VbsVariant v) => v.HasDoubleRaw;
+
+    /// <summary>LdLocal with the frame-stack push removed: slot cell fast
+    /// path, name-resolution fallback — identical to the op's own logic.</summary>
+    public static VbsVariant LoadLocalValue(VbsInterpreter i, VbsVmFrame f, string name, int slot)
+    {
+        var slots = f.Frame.Slots;
+        if (slot >= 0 && slots != null && slot < slots.Length && slots[slot] is { } cell)
+            return cell.Value;
+        return i.LoadName(f.Frame, name, -1);
+    }
+
+    /// <summary>StLocal with the frame-stack pop removed: the same
+    /// assignment path the op helper uses.</summary>
+    public static void StoreLocalValue(VbsInterpreter i, VbsVmFrame f, string name, int slot,
+        VbsVariant value) => i.AssignToName(f.Frame, name, slot, value, false, 0);
 
     // ── shared plumbing ─────────────────────────────────────────────────
 

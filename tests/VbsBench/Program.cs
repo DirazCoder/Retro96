@@ -23,8 +23,14 @@
 //
 //   VbsBench                                  run all, current tier
 //   VbsBench --tier jit                       select tier (interpreter|bytecode|jit)
+//   VbsBench --tier all                       fair 3-way comparison: every case
+//                                           runs on all three tiers, interleaved
+//                                           round-robin so environment drift
+//                                           (CPU contention, runtime deopt) hits
+//                                           every tier equally; min of rounds wins
 //   VbsBench --filter strings                 substring filter
 //   VbsBench --runs 7 --warmup 40             sample counts
+//   VbsBench --rounds 3                       rounds per tier in --tier all
 //   VbsBench --json out.json                  machine-readable results
 using System.Diagnostics;
 using System.Text.Json;
@@ -37,7 +43,7 @@ public static class Program
     public static int Main(string[] args)
     {
         string? tier = null, filter = null, jsonPath = null;
-        int runs = 7, warmup = 40;
+        int runs = 7, warmup = 40, rounds = 3;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -46,13 +52,15 @@ public static class Program
                 case "--filter" when i + 1 < args.Length: filter = args[++i]; break;
                 case "--runs" when i + 1 < args.Length: runs = int.Parse(args[++i]); break;
                 case "--warmup" when i + 1 < args.Length: warmup = int.Parse(args[++i]); break;
+                case "--rounds" when i + 1 < args.Length: rounds = int.Parse(args[++i]); break;
                 case "--json" when i + 1 < args.Length: jsonPath = args[++i]; break;
                 default:
                     Console.WriteLine($"unknown argument: {args[i]}");
                     return 2;
             }
         }
-        if (tier != null)
+        bool allTiers = tier == "all";
+        if (tier != null && !allTiers)
             Environment.SetEnvironmentVariable("RETRO96_VBS_TIER", tier);
 
         var cases = BuildCases();
@@ -63,6 +71,9 @@ public static class Program
         // Warm the engine's static tables once so the first case doesn't pay
         // for class-constructor costs inside its timing.
         VbsEngine.Compile("Dim x\nx = 1");
+
+        if (allTiers)
+            return RunAllTiers(cases, runs, warmup, rounds, jsonPath);
 
         Console.WriteLine($"tier={Environment.GetEnvironmentVariable("RETRO96_VBS_TIER") ?? "interpreter"} " +
                           $"runs={runs} warmup={warmup}");
@@ -94,6 +105,111 @@ public static class Program
                 ["verified"] = r.Ok,
             });
             File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+            Console.WriteLine($"json: {jsonPath}");
+        }
+        return allOk ? 0 : 1;
+    }
+
+    // ── fair 3-way comparison ─────────────────────────────────────────
+    //
+    // Machine-level noise (other tenants, CPU migration, the runtime
+    // deoptimising when it sees fewer processors) can slow a WHOLE process
+    // by 2-5x, which makes separate `--tier X` invocations incomparable.
+    // This mode measures all three tiers on every case inside ONE process,
+    // interleaved round-robin with rotating order, and keeps the MIN
+    // median per tier — the least-contaminated sample each tier achieved
+    // under identical conditions. Speedups are ratios of those minima.
+    private static int RunAllTiers(List<BenchCase> cases, int runs, int warmup, int rounds,
+        string? jsonPath)
+    {
+        if (runs < 5) runs = 5;
+        if (rounds < 2) rounds = 2;
+        var tiers = new[]
+        {
+            (Tier: VbsExecutionTier.Interpreter, Name: "interp"),
+            (Tier: VbsExecutionTier.Bytecode, Name: "bytecode"),
+            (Tier: VbsExecutionTier.Jit, Name: "jit"),
+        };
+        Console.WriteLine($"tier=all (interleaved, min of {rounds} rounds) " +
+                          $"runs={runs} warmup={warmup}");
+        Console.WriteLine(
+            $"{"case",-10} {"interp ms",10} {"bytecode",10} {"jit ms",10} {"vm×int",8} {"jit×int",8} {"jit×vm",8}  verified");
+        Console.WriteLine(new string('-', 78));
+
+        var savedTier = VbsTierOptions.ExecutionTier;
+        var savedThreshold = VbsTierOptions.JitHotThreshold;
+        var jsonRows = new List<Dictionary<string, object>>();
+        bool allOk = true;
+        try
+        {
+            foreach (var c in cases)
+            {
+                VbsJit.ResetStats();
+                VbsCompileStats.Reset();
+                var best = new double[tiers.Length];
+                var bestAlloc = new double[tiers.Length];
+                bool ok = true;
+                for (int r = 0; r < rounds && ok; r++)
+                {
+                    for (int k = 0; k < tiers.Length; k++)
+                    {
+                        // rotate the starting tier each round so ordering
+                        // effects (heap state, runtime warmup) even out
+                        var t = tiers[(k + r) % tiers.Length].Tier;
+                        VbsTierOptions.ExecutionTier = t;
+                        var res = c.Cold ? RunCold(c, runs) : RunSteady(c, runs, warmup);
+                        if (!res.Ok) { ok = false; break; }
+                        int idx = Array.FindIndex(tiers, x => x.Tier == t);
+                        if (best[idx] == 0 || res.Median < best[idx])
+                        {
+                            best[idx] = res.Median;
+                            bestAlloc[idx] = res.Alloc;
+                        }
+                    }
+                }
+                VbsTierOptions.ExecutionTier = savedTier;
+                if (!ok)
+                {
+                    allOk = false;
+                    Console.WriteLine($"{c.Name,-10} CHECKSUM FAILED");
+                    continue;
+                }
+                double vi = best[0], vb = best[1], vj = best[2];
+                string Ratio(double a, double b) =>
+                    b <= 0 ? "  n/a" : (a / b).ToString("0.00") + "×";
+                Console.WriteLine($"{c.Name,-10} {vi,10:0.000} {vb,10:0.000} {vj,10:0.000} " +
+                                  $"{Ratio(vi, vb),8} {Ratio(vi, vj),8} {Ratio(vb, vj),8}  ok");
+                if (Environment.GetEnvironmentVariable("VBSBENCH_STATS") == "1")
+                    Console.WriteLine($"           [vm compiled={VbsCompileStats.StatCompiled} " +
+                        $"refused={VbsCompileStats.StatRefused} | jit compiled={VbsJit.StatCompiled} " +
+                        $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns} osr={VbsJit.StatOsr}]");
+                jsonRows.Add(new Dictionary<string, object>
+                {
+                    ["name"] = c.Name,
+                    ["interpMs"] = Math.Round(vi, 3),
+                    ["bytecodeMs"] = Math.Round(vb, 3),
+                    ["jitMs"] = Math.Round(vj, 3),
+                    ["vmSpeedup"] = vi > 0 ? Math.Round(vi / vb, 2) : 0,
+                    ["jitSpeedup"] = vi > 0 ? Math.Round(vi / vj, 2) : 0,
+                    ["allocInterpMb"] = Math.Round(bestAlloc[0], 3),
+                    ["allocBytecodeMb"] = Math.Round(bestAlloc[1], 3),
+                    ["allocJitMb"] = Math.Round(bestAlloc[2], 3),
+                });
+            }
+        }
+        finally
+        {
+            VbsTierOptions.ExecutionTier = savedTier;
+            VbsTierOptions.JitHotThreshold = savedThreshold;
+        }
+        Console.WriteLine(allOk
+            ? "All checksums verified against independent C# twins on every tier."
+            : "CHECKSUM MISMATCH — numbers above are NOT valid.");
+        Console.WriteLine("vm×int / jit×int / jit×vm: speedup (>1 = the right-hand tier is faster).");
+        if (jsonPath != null)
+        {
+            File.WriteAllText(jsonPath, JsonSerializer.Serialize(jsonRows,
+                new JsonSerializerOptions { WriteIndented = true }));
             Console.WriteLine($"json: {jsonPath}");
         }
         return allOk ? 0 : 1;
