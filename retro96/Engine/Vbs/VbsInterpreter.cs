@@ -98,6 +98,14 @@ public sealed class VbsProcedure
     /// node so the same script resolves identically everywhere.</summary>
     public VbsSlotLayout Layout { get; }
 
+    /// <summary>Bytecode compiled for this procedure (per session — the
+    /// VbsProcedure itself is per-interpreter, so compiled code is never
+    /// shared across documents). Null while uncompiled or after refusal.</summary>
+    internal VbsProcCode? Compiled { get; set; }
+
+    /// <summary>True once compilation was refused — never retried.</summary>
+    internal bool CompileRefused { get; set; }
+
     public VbsProcedure(VbsNode decl, string name, bool isFunction,
                         List<(string, bool)> @params, List<VbsStmt> body)
     {
@@ -119,7 +127,7 @@ public sealed class VbsProcedure
 /// Eval/Execute/ExecuteGlobal builtins (which call back into this object
 /// through VbsRuntimeContext).
 /// </summary>
-public sealed class VbsInterpreter
+public sealed partial class VbsInterpreter
 {
     private const int MaxCallDepth = 300;
 
@@ -240,6 +248,11 @@ public sealed class VbsInterpreter
             LayoutId = layout.Id,
             Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
         };
+        if (VbsTierOptions.BytecodeEnabled && GetCompiledGlobal(script) is { } globalCode)
+        {
+            Vm.RunFrame(globalCode, frame);
+            return;
+        }
         ExecuteStatementList(script.Body, frame);
     }
 
@@ -275,15 +288,32 @@ public sealed class VbsInterpreter
     }
 
     /// <summary>Cell-carrying call used by IVbsInvokeWithCells targets
-    /// (GetRef): non-null cells bind ByRef like a direct call.</summary>
+    /// (GetRef): non-null cells bind ByRef like a direct call. Routes
+    /// through the same RunProcedureCells core as every other call —
+    /// ByVal parameters copy, exactly like direct calls.</summary>
     internal VbsVariant CallProcedureCells(VbsProcedure proc, VbsCell?[] args)
     {
         ArgumentNullException.ThrowIfNull(proc);
         ResetBudget();
+        return RunProcedureCells(proc, args, me: null);
+    }
+
+    // ── Unified procedure entry + tier dispatch ─────────────────────────
+
+    /// <summary>The unified procedure/method entry: pre-bound argument
+    /// cells (ByVal parameters copy), slot-resolved frame, Me binding,
+    /// active-frame and MethodDepth bookkeeping, then the body on the
+    /// selected tier (bytecode VM when enabled and compilable, else the
+    /// reference AST walker). Shared by direct calls, GetRef calls and
+    /// class method dispatch, so ByRef/ByVal semantics exist once.</summary>
+    internal VbsVariant RunProcedureCells(VbsProcedure proc, VbsCell?[] args,
+                                          VbsClassInstance? me)
+    {
         if (args.Length != proc.Params.Count)
             throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
                 $"Wrong number of arguments: '{proc.Name}'");
 
+        Tick();
         EnsureStack();
         if (++_callDepth > MaxCallDepth)
         {
@@ -294,30 +324,38 @@ public sealed class VbsInterpreter
         try
         {
             var layout = proc.Layout;
-            var frame = new VbsFrame
-            {
-                Layout = layout,
-                LayoutId = layout.Id,
-                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
-            };
+            var frame = TakeFrameKit(layout);
+            frame.Me = me;
+
             for (int i = 0; i < proc.Params.Count; i++)
-                frame.Bind(proc.Params[i].Name,
-                    args[i] ?? new VbsCell(VbsVariant.Empty),
-                    layout.TryGetSlot(proc.Params[i].Name, out int pslot) ? pslot : -1);
+            {
+                var (pname, byval) = proc.Params[i];
+                frame.Bind(pname,
+                    byval
+                        ? new VbsCell(args[i]?.Value ?? VbsVariant.Empty)
+                        : args[i] ?? new VbsCell(VbsVariant.Empty),
+                    layout.TryGetSlot(pname, out int pslot) ? pslot : -1);
+            }
 
             VbsCell? ret = null;
             if (proc.IsFunction)
             {
                 ret = new VbsCell();
-                frame.Bind(proc.Name, ret,
+                frame.Bind(proc.Name, ret,     // implicit return variable
                     layout.TryGetSlot(proc.Name, out int rslot) ? rslot : -1);
                 frame.ReturnCell = ret;
             }
 
+            if (me != null) me.MethodDepth++;
             _activeFrames.Add(frame);
-            try { ExecuteStatementList(proc.Body, frame); }
+            try { RunProcedureBody(proc, frame); }
             catch (VbsExitProcedureException) { }
-            finally { _activeFrames.RemoveAt(_activeFrames.Count - 1); }
+            finally
+            {
+                _activeFrames.RemoveAt(_activeFrames.Count - 1);
+                if (me != null) me.MethodDepth--;
+                ReleaseFrameKit(frame);
+            }
 
             return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
         }
@@ -325,6 +363,123 @@ public sealed class VbsInterpreter
         {
             _callDepth--;
         }
+    }
+
+    // ── pooled frame kits ────────────────────────────────────────────────
+    // A procedure call allocates the semantic frame (object + Locals
+    // dictionary + slot array) on every invocation; pooling them removes
+    // three allocations from the hottest path of EVERY tier. The frame is
+    // released only after the body (or its exception dispatch) completed,
+    // so nothing can still hold it.
+
+    [ThreadStatic]
+    private static Stack<VbsFrame>? _frameKitPool;
+
+    private static VbsFrame TakeFrameKit(VbsSlotLayout layout)
+    {
+        var pool = _frameKitPool;
+        VbsFrame frame;
+        if (pool is { Count: > 0 } && pool.Pop() is { } pooled)
+        {
+            frame = pooled;
+            frame.Locals.Clear();
+            frame.ErrorResumeNext = false;
+            frame.ReturnCell = null;
+            if (frame.Slots is null || frame.Slots.Length < layout.Count)
+                frame.Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null;
+            else if (frame.Slots != null)
+                Array.Clear(frame.Slots, 0, frame.Slots.Length);
+        }
+        else
+        {
+            frame = new VbsFrame
+            {
+                Layout = layout,
+                LayoutId = layout.Id,
+                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
+            };
+        }
+        frame.Layout = layout;
+        frame.LayoutId = layout.Id;
+        return frame;
+    }
+
+    private static void ReleaseFrameKit(VbsFrame frame)
+    {
+        if (frame.WithStack is { Count: > 0 } || frame.Locals.Count > 64)
+            return;   // defensive: never pool odd states
+        (_frameKitPool ??= new Stack<VbsFrame>()).Push(frame);
+        if (_frameKitPool.Count > 64)
+            _frameKitPool.Pop();   // bound the pool
+    }
+
+    /// <summary>Runs a procedure body on the active tier: the bytecode VM
+    /// when enabled and the procedure compiled, else the AST walker.
+    /// Near-empty bodies stay on the AST — the VM frame machinery costs
+    /// more than an empty statement list, so the faster tier wins.</summary>
+    private void RunProcedureBody(VbsProcedure proc, VbsFrame frame)
+    {
+        if (VbsTierOptions.BytecodeEnabled && GetCompiledCode(proc) is { } code &&
+            code.Code.Length > 8)
+        {
+            Vm.RunFrame(code, frame);
+            return;
+        }
+        ExecuteStatementList(proc.Body, frame);
+    }
+
+    /// <summary>Bytecode for a procedure, compiled once and cached on the
+    /// VbsProcedure (per session — never shared across documents). Null
+    /// after a refusal, which is never retried but always counted.</summary>
+    internal VbsProcCode? GetCompiledCode(VbsProcedure proc)
+    {
+        if (proc.Compiled is { } cached) return cached;
+        if (proc.CompileRefused) return null;
+        System.Threading.Interlocked.Increment(ref VbsCompileStats.StatCompiles);
+        try
+        {
+            var code = VbsCompiler.CompileProcedure(proc);
+            proc.Compiled = code;
+            System.Threading.Interlocked.Increment(ref VbsCompileStats.StatCompiled);
+            return code;
+        }
+        catch (VbsCompileRefusalException ex)
+        {
+            proc.CompileRefused = true;
+            VbsCompileStats.RecordRefusal(proc.Name, ex.Message);
+            System.Threading.Interlocked.Increment(ref VbsCompileStats.StatRefused);
+            return null;
+        }
+    }
+
+    /// <summary>The bytecode VM owned by this interpreter (lazy — the
+    /// interpreter tier never pays for it).</summary>
+    internal VbsVm Vm => _vm ??= new VbsVm(this);
+    private VbsVm? _vm;
+
+    /// <summary>Bytecode for a script's global body, cached per script per
+    /// interpreter (reference equality — VbsScript is a record).</summary>
+    private readonly Dictionary<VbsScript, VbsProcCode?> _globalCode =
+        new(ReferenceEqualityComparer.Instance);
+
+    internal VbsProcCode? GetCompiledGlobal(VbsScript script)
+    {
+        if (_globalCode.TryGetValue(script, out var cached)) return cached;
+        System.Threading.Interlocked.Increment(ref VbsCompileStats.StatCompiles);
+        VbsProcCode? code;
+        try
+        {
+            code = VbsCompiler.CompileGlobal(script);
+            System.Threading.Interlocked.Increment(ref VbsCompileStats.StatCompiled);
+        }
+        catch (VbsCompileRefusalException ex)
+        {
+            VbsCompileStats.RecordRefusal("@global", ex.Message);
+            System.Threading.Interlocked.Increment(ref VbsCompileStats.StatRefused);
+            code = null;
+        }
+        _globalCode[script] = code;
+        return code;
     }
 
     internal void UpdateErr(VbsRuntimeException ex)
@@ -380,10 +535,9 @@ public sealed class VbsInterpreter
             case VbsWhileStatement whiles: ExecWhile(whiles, f); break;
             case VbsExitStatement exit: ExecExit(exit); break;
             case VbsOnErrorStatement onError:
-                f.ErrorResumeNext = onError.ResumeNext;
-                if (!onError.ResumeNext) _err.Clear();
+                SetErrorResumeNext(f, onError.ResumeNext);
                 break;
-            case VbsOptionExplicitStatement: _optionExplicit = true; break;
+            case VbsOptionExplicitStatement: SetOptionExplicit(); break;
             case VbsWithStatement with: ExecWith(with, f); break;
             case VbsClassStatement: break;   // hoisted at construction
             case VbsNopStatement: break;   // Stop — no debugger halt
@@ -393,23 +547,14 @@ public sealed class VbsInterpreter
     private void ExecWith(VbsWithStatement stmt, VbsFrame f)
     {
         var objVal = EvalExpr(stmt.Object, f);
-        if (objVal.Type != VbVarType.Object)
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-                "Object required", stmt.Line);
-        var obj = objVal.AsObject() ??
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
-                "Object variable not set", stmt.Line);
-        _ = obj;
-        (f.WithStack ??= new List<VbsVariant>()).Add(objVal);
-        _activeWithObjects.Add(objVal);
+        WithPush(f, objVal, stmt.Line);
         try
         {
             ExecuteStatementList(stmt.Body, f);
         }
         finally
         {
-            f.WithStack.RemoveAt(f.WithStack.Count - 1);
-            _activeWithObjects.RemoveAt(_activeWithObjects.Count - 1);
+            WithPopOne(f);
         }
     }
 
@@ -417,39 +562,25 @@ public sealed class VbsInterpreter
     {
         foreach (var decl in stmt.Decls)
         {
-            int slot = SlotOf(f, decl.Name);
-            if ((slot >= 0 && f.Slots![slot] != null) || f.Locals.ContainsKey(decl.Name))
-                throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
-                    $"Name redefined: '{decl.Name}'", stmt.Line);
-
-            VbsVariant value;
-            if (!decl.IsArray)
-            {
-                value = VbsVariant.Empty;
-            }
-            else if (decl.Bounds.Count == 0)
-            {
-                value = VbsVariant.Of(VbsArray.Unallocated());
-            }
-            else
-            {
-                var lens = EvaluateArrayLengths(decl.Bounds, f, stmt.Line);
-                value = VbsVariant.Of(VbsArray.Allocate(false, lens));
-            }
-            f.Bind(decl.Name, new VbsCell(value), slot);
+            int[]? lens = decl.IsArray && decl.Bounds.Count > 0
+                ? LengthsFromValues(EvalBounds(decl.Bounds, f), stmt.Line)
+                : null;
+            DimOne(f, decl.Name, SlotOf(f, decl.Name), decl.IsArray, lens, stmt.Line);
         }
+    }
+
+    private VbsVariant[] EvalBounds(IReadOnlyList<VbsExpr> bounds, VbsFrame f)
+    {
+        var vals = new VbsVariant[bounds.Count];
+        for (int i = 0; i < vals.Length; i++)
+            vals[i] = EvalExpr(bounds[i], f);
+        return vals;
     }
 
     private void ExecConst(VbsConstStatement stmt, VbsFrame f)
     {
         foreach (var decl in stmt.Decls)
-        {
-            int slot = SlotOf(f, decl.Name);
-            if ((slot >= 0 && f.Slots![slot] != null) || f.Locals.ContainsKey(decl.Name))
-                throw new VbsRuntimeException(VbsErrorNumbers.NameRedefined,
-                    $"Name redefined: '{decl.Name}'", stmt.Line);
-            f.Bind(decl.Name, new VbsCell(EvalExpr(decl.Value, f)), slot);
-        }
+            ConstOne(f, decl.Name, SlotOf(f, decl.Name), EvalExpr(decl.Value, f), stmt.Line);
     }
 
     /// <summary>Slot index of a declared name in the executing frame's
@@ -464,29 +595,8 @@ public sealed class VbsInterpreter
     {
         foreach (var decl in stmt.Decls)
         {
-            var lens = EvaluateArrayLengths(decl.Bounds, f, stmt.Line);
-
-            if (!TryFindCell(decl.Name, f, out var cell))
-                cell = ResolveCellForWrite(decl.Name, f);
-
-            if (cell.Value.Type == VbVarType.Array)
-            {
-                var arr = cell.Value.AsArray();
-                if (!arr.IsDynamic)
-                    throw new VbsRuntimeException(VbsErrorNumbers.ArrayIsFixedOrLocked,
-                        "This array is fixed or temporarily locked", stmt.Line);
-                cell.Value = VbsVariant.Of(
-                    stmt.Preserve && !arr.Erased ? arr.RedimPreserve(lens) : arr.Redim(lens));
-            }
-            else if (cell.Value.Type == VbVarType.Empty)
-            {
-                cell.Value = VbsVariant.Of(VbsArray.Allocate(true, lens));
-            }
-            else
-            {
-                throw new VbsRuntimeException(VbsErrorNumbers.ArrayIsFixedOrLocked,
-                    "This array is fixed or temporarily locked", stmt.Line);
-            }
+            var lens = LengthsFromValues(EvalBounds(decl.Bounds, f), stmt.Line);
+            ReDimOne(f, decl.Name, -1, lens, stmt.Preserve, stmt.Line);
         }
     }
 
@@ -521,49 +631,10 @@ public sealed class VbsInterpreter
     private void ExecErase(VbsEraseStatement stmt, VbsFrame f)
     {
         foreach (string name in stmt.Names)
-        {
-            if (!TryFindCell(name, f, out var cell))
-            {
-                if (_optionExplicit)
-                    throw new VbsRuntimeException(VbsErrorNumbers.VariableNotDefined,
-                        $"Variable is not defined: '{name}'", stmt.Line);
-                throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch",
-                    stmt.Line);
-            }
-            if (cell.Value.Type != VbVarType.Array)
-                throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch",
-                    stmt.Line);
-            cell.Value.AsArray().Erase();
-        }
+            EraseOne(f, name, -1, stmt.Line);
     }
 
-    /// <summary>Real VBScript refcounts. This compares what was reachable before
-    /// and after a Set, so it never touches temporaries that were not rooted.
-    /// Unlike refcounting it also releases cycles. Locals that simply go out of
-    /// scope still wait for session teardown.</summary>
-    private void AssignReference(VbsExpr target, VbsVariant value, VbsFrame f)
-    {
-        if (!_liveInstances.Exists(i => i.HasPendingTerminate))
-        {
-            AssignTarget(target, value, isSet: true, f);
-            return;
-        }
-
-        var before = ReachableInstances(f);
-        AssignTarget(target, value, isSet: true, f);
-        var after = ReachableInstances(f);
-
-        foreach (var instance in _liveInstances.ToArray())
-        {
-            if (!before.Contains(instance) || after.Contains(instance)) continue;
-            // a destructor that ran just before may have stored this one again
-            if (ReachableInstances(f).Contains(instance)) continue;
-            _liveInstances.Remove(instance);
-            instance.Terminate();
-        }
-    }
-
-    private HashSet<VbsClassInstance> ReachableInstances(VbsFrame current)
+    private HashSet<VbsClassInstance> ReachableInstances(VbsFrame? current)
     {
         var instances = new HashSet<VbsClassInstance>();
         var dictionaries = new HashSet<VbsDictionaryObject>();
@@ -577,7 +648,7 @@ public sealed class VbsInterpreter
 
         foreach (var cell in _globals.Values) pending.Push(cell.Value);
         foreach (var frame in _activeFrames) AddFrame(frame);
-        AddFrame(current);
+        if (current != null) AddFrame(current);
         foreach (var withObject in _activeWithObjects) pending.Push(withObject);
 
         while (pending.Count > 0)
@@ -605,162 +676,56 @@ public sealed class VbsInterpreter
 
     private void ExecAssignment(VbsAssignmentStatement stmt, VbsFrame f)
     {
-        if (stmt.IsSet)
-        {
-            var rhs = EvalExpr(stmt.Value, f);
-            if (rhs.Type != VbVarType.Object)
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-                    "Object required", stmt.Line);
-            AssignReference(stmt.Target, rhs, f);
-            return;
-        }
-
-        var value = EvalExpr(stmt.Value, f);
-        if (value.Type == VbVarType.Object)
-        {
-            // Implicit Let on an object -> its default property, else 438.
-            // EXCEPT when the target is a member of another object: the
-            // era's `element.onclick = GetRef("proc")` stores the object
-            // itself (no default-property unwrap) — the host object's
-            // TrySetMember decides what to do with it.
-            if (stmt.Target is not VbsMemberExpr && stmt.Target is not VbsWithMemberExpr)
-            {
-                if (!value.TryDefault(out var def))
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                        "Object doesn't support this property or method", stmt.Line);
-                value = def;
-            }
-        }
-        AssignTarget(stmt.Target, value, isSet: false, f);
-    }
-
-    private void AssignTarget(VbsExpr target, VbsVariant value, bool isSet, VbsFrame f)
-    {
-        switch (target)
+        // Shared with the VM (VbsInterpreter.Shared.cs): every target kind
+        // delegates to the tier-agnostic helpers so the semantics exist once.
+        switch (stmt.Target)
         {
             case VbsNameExpr n:
             {
-                var cell = ResolveCellForWrite(n, f);
-                if (cell.Value.Type == VbVarType.Array && value.Type != VbVarType.Array)
-                    throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch,
-                        $"Type mismatch: '{n.Name}'");
-                // VBScript 5.0: a plain Let to a variable holding an OBJECT
-                // routes through the object's Default Property Let (it does
-                // NOT replace the object reference — Set does that).
-                if (cell.Value.Type == VbVarType.Object && value.Type != VbVarType.Object &&
-                    cell.Value.TrySetDefaultMember(value))
-                    return;
-                cell.Value = value;
+                var value = EvalExpr(stmt.Value, f);
+                AssignToName(f, n.Name, n.ResolvedSlot >= 0 && f.LayoutId == n.ResolvedLayoutId
+                        ? n.ResolvedSlot : -1,
+                    value, stmt.IsSet, stmt.Line);
                 return;
             }
-
             case VbsMemberExpr m:
             {
+                var value = EvalExpr(stmt.Value, f);
                 var objVal = EvalExpr(m.Object, f);
-                if (objVal.Type != VbVarType.Object)
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-                        "Object required");
-                var obj = objVal.AsObject() ??
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
-                        "Object variable not set");
-                if (!obj.TrySetMember(m.Member, value))
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                        $"Object doesn't support this property or method: '{m.Member}'");
+                AssignToMember(f, objVal, m.Member, value, stmt.IsSet, stmt.Line);
                 return;
             }
-
             case VbsWithMemberExpr wm:
             {
-                var inner = CurrentWithObject(f) ??
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-                        "Object required");
-                if (inner.TrySetMember(wm.Member, value))
-                    return;
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                    $"Object doesn't support this property or method: '{wm.Member}'");
+                var value = EvalExpr(stmt.Value, f);
+                AssignToWithMember(f, wm.Member, value, stmt.IsSet, stmt.Line);
+                return;
             }
-
-            // obj.Prop(i, ...) = v / Set obj.Prop(i, ...) = o -> indexed Property
-            // Let/Set (class instances; other objects fall through to 438).
             case VbsInvokeExpr inv when inv.Target is VbsMemberExpr m2:
             {
+                var value = EvalExpr(stmt.Value, f);
                 var objVal = EvalExpr(m2.Object, f);
-                if (objVal.Type == VbVarType.Object &&
-                    objVal.AsObject() is IVbsIndexedPropertyAssign indexed)
-                {
-                    var indices = EvalArgs(inv.Args, f);
-                    if (indexed.TryAssignIndexed(m2.Member, indices, value, isSet))
-                        return;
-                }
-                // `document.all("slot").innerText = v` resolves to an element
-                // object; generic host objects accept the call and get the
-                // member put (no indexed-property support needed).
-                if (objVal.Type == VbVarType.Object && objVal.AsObject() is { } plainObj)
-                {
-                    var argVals = EvalArgs(inv.Args, f);
-                    if (plainObj.TryInvoke(m2.Member, argVals, out var elemVal) &&
-                        elemVal.Type == VbVarType.Object &&
-                        elemVal.AsObject() is { } elementObject &&
-                        elementObject != plainObj)
-                    {
-                        // Assign to the returned object's default/member —
-                        // `innerText =` lands on the element wrapper.
-                        if (elementObject.TrySetMember("value", value) ||
-                            elementObject.TrySetDefault(value))
-                            return;
-                        if (TrySetOnReturnedObject(elementObject, inv, value, isSet))
-                            return;
-                    }
-                }
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                    $"Object doesn't support this property or method: '{m2.Member}'");
+                AssignIndexProbeMember(objVal);
+                var indices = EvalArgs(inv.Args, f);
+                AssignIndexToMember(objVal, m2.Member, indices, value, stmt.IsSet);
+                return;
             }
-
             case VbsInvokeExpr inv when inv.Target is VbsWithMemberExpr wm2:
             {
-                var inner = CurrentWithObject(f) ??
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-                        "Object required");
+                var value = EvalExpr(stmt.Value, f);
+                AssignIndexProbeWith(f);
                 var indices = EvalArgs(inv.Args, f);
-                if (inner is IVbsIndexedPropertyAssign indexed &&
-                    indexed.TryAssignIndexed(wm2.Member, indices, value, isSet))
-                    return;
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                    $"Object doesn't support this property or method: '{wm2.Member}'");
+                AssignIndexToWith(f, wm2.Member, indices, value, stmt.IsSet);
+                return;
             }
-
             case VbsInvokeExpr inv when inv.Target is VbsNameExpr n2:
             {
-                if (TryFindCell(n2.Name, f, out var cell))
-                {
-                    var argVals = EvalArgs(inv.Args, f);
-                    if (cell.Value.Type == VbVarType.Array)
-                    {
-                        cell.Value.AsArray().Set(ToIndices(argVals), value);
-                        return;
-                    }
-                    if (cell.Value.Type == VbVarType.Object)
-                    {
-                        var obj = cell.Value.AsObject() ??
-                            throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
-                                "Object variable not set");
-                        // d(key) = v on indexed objects (Scripting.Dictionary):
-                        // default Item put through the indexed-assign hook.
-                        if (obj is IVbsIndexedPropertyAssign indexed &&
-                            indexed.TryAssignIndexed("", argVals, value, isSet))
-                            return;
-                        if (argVals.Length == 0 && obj.TrySetDefault(value)) return;
-                    }
-                }
-                else if (_optionExplicit)
-                {
-                    throw new VbsRuntimeException(VbsErrorNumbers.VariableNotDefined,
-                        $"Variable is not defined: '{n2.Name}'");
-                }
-                throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch,
-                    $"Type mismatch: '{n2.Name}'");
+                var value = EvalExpr(stmt.Value, f);
+                AssignIndexProbeName(f, n2.Name, -1);
+                var indices = EvalArgs(inv.Args, f);
+                AssignIndexToName(f, n2.Name, -1, indices, value, stmt.IsSet, stmt.Line);
+                return;
             }
-
             default:
                 throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch");
         }
@@ -1073,24 +1038,30 @@ public sealed class VbsInterpreter
         if (slot >= 0 && f.LayoutId == e.ResolvedLayoutId &&
                 f.Slots![slot] is { } resolvedCell)
             return resolvedCell.Value;
+        return LoadNameCore(f, e.Name);
+    }
 
-        if (TryFindCell(e.Name, f, out var cell))
+    /// <summary>The full name-read chain (no slot fast path) — shared by
+    /// the AST walker and the VM's LdName fallback.</summary>
+    private VbsVariant LoadNameCore(VbsFrame f, string name)
+    {
+        if (TryFindCell(name, f, out var cell))
             return cell.Value;
 
         // Class code may read its own properties and no-arg functions without Me.
-        if (f.Me != null && f.Me.TryGetMember(e.Name, out var member))
+        if (f.Me != null && f.Me.TryGetMember(name, out var member))
             return member;
 
-        if (VbsBuiltins.Table.TryGetValue(e.Name, out var builtin))
+        if (VbsBuiltins.Table.TryGetValue(name, out var builtin))
         {
             _ctx.CallerFrame = f;   // Eval/Execute/GetRef need the caller scope
             return builtin(_ctx, Array.Empty<VbsVariant>());   // Now, Date, Rnd, Err, ...
         }
 
-        if (VbsBuiltins.Constants.TryGetValue(e.Name, out var constant))
+        if (VbsBuiltins.Constants.TryGetValue(name, out var constant))
             return constant;
 
-        if (_procedures.TryGetValue(e.Name, out var proc))
+        if (_procedures.TryGetValue(name, out var proc))
         {
             // A parameterless user Function is CALLED on a bare-name
             // reference, exactly as the engine already treats the
@@ -1104,47 +1075,21 @@ public sealed class VbsInterpreter
             return VbsVariant.Empty;
         }
 
-        if (_fallbackItems != null && _fallbackItems.TryGetValue(e.Name, out var hostItem))
+        if (_fallbackItems != null && _fallbackItems.TryGetValue(name, out var hostItem))
             return VbsVariant.Of(hostItem);
 
         if (_optionExplicit)
             throw new VbsRuntimeException(VbsErrorNumbers.VariableNotDefined,
-                $"Variable is not defined: '{e.Name}'");
+                $"Variable is not defined: '{name}'");
         return VbsVariant.Empty;        // undeclared reads Empty
     }
 
-    private VbsVariant EvalMemberGet(VbsMemberExpr m, VbsFrame f)
-    {
-        var objVal = EvalExpr(m.Object, f);
-        if (objVal.Type != VbVarType.Object)
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired, "Object required");
-        var obj = objVal.AsObject() ??
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
-                "Object variable not set");
-        if (obj.TryGetMember(m.Member, out var value))
-            return value;
-        throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-            $"Object doesn't support this property or method: '{m.Member}'");
-    }
+    private VbsVariant EvalMemberGet(VbsMemberExpr m, VbsFrame f) =>
+        GetMemberValue(EvalExpr(m.Object, f), m.Member);
 
     // ── New / With ────────────────────────────────────────────────────────────
 
-    private VbsVariant EvalNew(VbsNewExpr ne)
-    {
-        if (_classes.TryGetValue(ne.ClassName, out var cls))
-        {
-            var instance = new VbsClassInstance(cls, this);
-            instance.Construct(new VbsFrame { Me = instance });
-            _liveInstances.Add(instance);
-            return VbsVariant.Of(instance);
-        }
-        // Intrinsic construction: the sandboxed browser host denies
-        // CreateObject("VBScript.RegExp"), so RegExp is exposed through New.
-        if (ne.ClassName.Equals("RegExp", StringComparison.OrdinalIgnoreCase))
-            return VbsVariant.Of(new VbsRegExpObject());
-        throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-            $"Class is not defined: '{ne.ClassName}'", ne.Line);
-    }
+    private VbsVariant EvalNew(VbsNewExpr ne) => NewInstance(ne.ClassName, ne.Line);
 
     /// <summary>Innermost active With object for the frame.</summary>
     private static IVbsDispatchObject? CurrentWithObject(VbsFrame f)
@@ -1155,16 +1100,8 @@ public sealed class VbsInterpreter
     }
 
     /// <summary>Unqualified `.Member` read: resolved strictly against the innermost With object.</summary>
-    private VbsVariant EvalWithMemberGet(VbsWithMemberExpr e, VbsFrame f)
-    {
-        var inner = CurrentWithObject(f) ??
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
-                "Object required");
-        if (inner.TryGetMember(e.Member, out var value))
-            return value;
-        throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-            $"Object doesn't support this property or method: '{e.Member}'");
-    }
+    private VbsVariant EvalWithMemberGet(VbsWithMemberExpr e, VbsFrame f) =>
+        GetWithMemberValue(f, e.Member);
 
     /// <summary>
     /// Runtime resolution of name(args): user procedure -> builtin -> array
@@ -1180,68 +1117,17 @@ public sealed class VbsInterpreter
             if (_procedures.TryGetValue(n, out var proc))
                 return InvokeProcedure(proc, e.Args, f, byrefAllowed);
 
-            // Unqualified name(args) inside class code: a method or property
-            // of Me (methods see their siblings without the Me. prefix).
-            // Script-level procedures were checked above; Me's members win
-            // over builtins and variables, mirroring Me.Helper(...).
-            if (f.Me is { } me)
+            // Argument evaluation happens only when the dispatch chain has
+            // any chance of succeeding (shared with the VM's InvokePrep) —
+            // the terminal not-resolvable errors fire before any argument
+            // side effects.
+            if (InvokeNameProbe(f, n, -1))
             {
                 var argCells = EvalArgCells(e.Args, f, byrefAllowed);
-                if (me.TryInvokeWithCells(n, argCells, out var meResult))
-                    return meResult;
-                if (argCells.Length == 0 && me.TryGetMember(n, out meResult))
-                    return meResult;
-                // fall through: not a member of Me — try builtins/variables
-            }
-
-            if (VbsBuiltins.Table.TryGetValue(n, out var builtin))
-            {
-                var vals = EvalArgs(e.Args, f);
-                _ctx.CallerFrame = f;   // Eval/Execute/GetRef need the caller scope
-                return builtin(_ctx, vals);
-            }
-
-            if (TryFindCell(name, f, out var cell))
-            {
-                var v = cell.Value;
-                if (v.Type == VbVarType.Array)
-                {
-                    var argVals = EvalArgs(e.Args, f);
-                    return v.AsArray().Get(ToIndices(argVals));
-                }
-                if (v.Type == VbVarType.Object)
-                {
-                    var obj = v.AsObject() ??
-                        throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
-                            "Object variable not set");
-                    // GetRef targets accept ByRef cells; other objects take values.
-                    if (obj is IVbsInvokeWithCells cellTarget)
-                    {
-                        var argCells = EvalArgCells(e.Args, f, byrefAllowed);
-                        if (cellTarget.TryInvokeWithCells(n, argCells, out var cellRes))
-                            return cellRes;
-                        if (argCells.Length == 0 && obj.TryGetMember(n, out cellRes))
-                            return cellRes;
-                        // VBScript 5.0: obj(args) with no matching member
-                        // routes through the class's Default member.
-                        if (obj.TryInvokeDefault(
-                                argCells.Select(a => a?.Value ?? VbsVariant.Empty).ToArray(),
-                                out var defRes))
-                            return defRes;
-                        throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                            "Object doesn't support this property or method");
-                    }
-                    var argVals = EvalArgs(e.Args, f);
-                    // `document.all("x")`: an invoke on the object itself
-                    // (member read + call) before the default-property path.
-                    if (obj.TryInvoke(n, argVals, out var namedRes)) return namedRes;
-                    if (argVals.Length == 0 && obj.TryGetMember(n, out namedRes)) return namedRes;
-                    if (obj.TryInvokeDefault(argVals, out var res)) return res;
-                    throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                        "Object doesn't support this property or method");
-                }
-                throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch,
-                    $"Type mismatch: '{n}'");
+                // Me frames re-evaluate the arguments when the member probe
+                // misses and the chain falls through (reference behaviour).
+                return InvokeNameDispatch(f, n, argCells,
+                    f.Me != null ? () => EvalArgs(e.Args, f) : null);
             }
 
             if (_optionExplicit)
@@ -1254,52 +1140,25 @@ public sealed class VbsInterpreter
         if (e.Target is VbsMemberExpr mem)
         {
             var objVal = EvalExpr(mem.Object, f);
+            // The 424/91 target checks run BEFORE the arguments (shared
+            // with the VM's InvokeMemberPrep).
             if (objVal.Type != VbVarType.Object)
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired, "Object required");
-            var obj = objVal.AsObject() ??
+            _ = objVal.AsObject() ??
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectVariableNotSet,
                     "Object variable not set");
-            // Cell-carrying call first: script classes and GetRef targets
-            // write ByRef arguments back into the caller's storage. Foreign
-            // host objects keep the value-only TryInvoke path.
-            if (obj is IVbsInvokeWithCells cellTarget)
-            {
-                var argCells = EvalArgCells(e.Args, f, byrefAllowed);
-                if (cellTarget.TryInvokeWithCells(mem.Member, argCells, out var cellResult))
-                    return cellResult;
-                if (argCells.Length == 0 && obj.TryGetMember(mem.Member, out cellResult))
-                    return cellResult;
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                    $"Object doesn't support this property or method: '{mem.Member}'");
-            }
-            var argVals = EvalArgs(e.Args, f);
-            if (obj.TryInvoke(mem.Member, argVals, out var result)) return result;
-            if (argVals.Length == 0 && obj.TryGetMember(mem.Member, out result)) return result;
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                $"Object doesn't support this property or method: '{mem.Member}'");
+            var argCells = EvalArgCells(e.Args, f, byrefAllowed);
+            return InvokeMemberDispatch(objVal, mem.Member, argCells);
         }
 
         // `.Member(args)` inside a With block.
         if (e.Target is VbsWithMemberExpr wm)
         {
-            var inner = CurrentWithObject(f) ??
+            _ = CurrentWithObject(f) ??
                 throw new VbsRuntimeException(VbsErrorNumbers.ObjectRequired,
                     "Object required");
-            if (inner is IVbsInvokeWithCells cellTarget)
-            {
-                var argCells = EvalArgCells(e.Args, f, byrefAllowed);
-                if (cellTarget.TryInvokeWithCells(wm.Member, argCells, out var cellResult))
-                    return cellResult;
-                if (argCells.Length == 0 && inner.TryGetMember(wm.Member, out cellResult))
-                    return cellResult;
-                throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                    $"Object doesn't support this property or method: '{wm.Member}'");
-            }
-            var argVals = EvalArgs(e.Args, f);
-            if (inner.TryInvoke(wm.Member, argVals, out var result)) return result;
-            if (argVals.Length == 0 && inner.TryGetMember(wm.Member, out result)) return result;
-            throw new VbsRuntimeException(VbsErrorNumbers.ObjectDoesntSupport,
-                $"Object doesn't support this property or method: '{wm.Member}'");
+            var argCells = EvalArgCells(e.Args, f, byrefAllowed);
+            return InvokeWithDispatch(f, wm.Member, argCells);
         }
 
         throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch");
@@ -1372,57 +1231,15 @@ public sealed class VbsInterpreter
             throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
                 $"Wrong number of arguments: '{proc.Name}'");
 
-        Tick();
-        EnsureStack();
-        if (++_callDepth > MaxCallDepth)
+        var cells = new VbsCell?[argExprs.Count];
+        for (int i = 0; i < argExprs.Count; i++)
         {
-            _callDepth--;
-            throw new VbsRuntimeException(VbsErrorNumbers.OutOfStackSpace,
-                "Out of stack space");
+            var (_, byval) = proc.Params[i];
+            cells[i] = !byval
+                ? BindArgCell(argExprs[i], caller, byrefAllowed)
+                : new VbsCell(EvalExpr(argExprs[i], caller));
         }
-        try
-        {
-            var layout = proc.Layout;
-            var frame = new VbsFrame
-            {
-                Layout = layout,
-                LayoutId = layout.Id,
-                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
-            };
-
-            for (int i = 0; i < proc.Params.Count; i++)
-            {
-                var (pname, byval) = proc.Params[i];
-                // ByRef binds the caller's storage: a plain variable's cell,
-                // or a LIVE cell over an array element. ByVal, `(x)` and any
-                // other expression evaluate to a fresh value cell.
-                frame.Bind(pname,
-                    !byval
-                        ? BindArgCell(argExprs[i], caller, byrefAllowed)
-                        : new VbsCell(EvalExpr(argExprs[i], caller)),
-                    layout.TryGetSlot(pname, out int pslot) ? pslot : -1);
-            }
-
-            VbsCell? ret = null;
-            if (proc.IsFunction)
-            {
-                ret = new VbsCell();
-                frame.Bind(proc.Name, ret,     // implicit return variable
-                    layout.TryGetSlot(proc.Name, out int rslot) ? rslot : -1);
-                frame.ReturnCell = ret;
-            }
-
-            _activeFrames.Add(frame);
-            try { ExecuteStatementList(proc.Body, frame); }
-            catch (VbsExitProcedureException) { }
-            finally { _activeFrames.RemoveAt(_activeFrames.Count - 1); }
-
-            return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
-        }
-        finally
-        {
-            _callDepth--;
-        }
+        return RunProcedureCells(proc, cells, me: null);
     }
 
     // ── Class methods / Eval / Execute / GetRef ──────────────────────────────
@@ -1434,68 +1251,8 @@ public sealed class VbsInterpreter
     /// element) so the callee's writes land in it directly; a null cell is
     /// ByVal (the value-only dispatch path).
     /// </summary>
-    internal VbsVariant InvokeMethod(VbsProcedure proc, VbsCell?[] args, VbsClassInstance me)
-    {
-        if (args.Length != proc.Params.Count)
-            throw new VbsRuntimeException(VbsErrorNumbers.WrongNumberOfArguments,
-                $"Wrong number of arguments: '{proc.Name}'");
-
-        Tick();
-        EnsureStack();
-        if (++_callDepth > MaxCallDepth)
-        {
-            _callDepth--;
-            throw new VbsRuntimeException(VbsErrorNumbers.OutOfStackSpace,
-                "Out of stack space");
-        }
-        try
-        {
-            var layout = proc.Layout;
-            var frame = new VbsFrame
-            {
-                Me = me,
-                Layout = layout,
-                LayoutId = layout.Id,
-                Slots = layout.Count > 0 ? new VbsCell?[layout.Count] : null,
-            };
-            for (int i = 0; i < proc.Params.Count; i++)
-            {
-                var (pname, byval) = proc.Params[i];
-                // ByVal parameters copy the incoming cell's value — the
-                // dispatcher may still hand us the caller's live cell.
-                frame.Bind(pname,
-                    args[i] is { } cell
-                        ? (byval ? new VbsCell(cell.Value) : cell)
-                        : new VbsCell(VbsVariant.Empty),
-                    layout.TryGetSlot(pname, out int pslot) ? pslot : -1);
-            }
-
-            VbsCell? ret = null;
-            if (proc.IsFunction)   // Function or Property Get: name = return var
-            {
-                ret = new VbsCell();
-                frame.Bind(proc.Name, ret,
-                    layout.TryGetSlot(proc.Name, out int rslot) ? rslot : -1);
-                frame.ReturnCell = ret;
-            }
-
-            me.MethodDepth++;
-            _activeFrames.Add(frame);
-            try { ExecuteStatementList(proc.Body, frame); }
-            catch (VbsExitProcedureException) { }
-            finally
-            {
-                _activeFrames.RemoveAt(_activeFrames.Count - 1);
-                me.MethodDepth--;
-            }
-
-            return proc.IsFunction ? ret!.Value : VbsVariant.Empty;
-        }
-        finally
-        {
-            _callDepth--;
-        }
-    }
+    internal VbsVariant InvokeMethod(VbsProcedure proc, VbsCell?[] args, VbsClassInstance me) =>
+        RunProcedureCells(proc, args, me);
 
     /// <summary>Value-only convenience wrapper over the cell-based
     /// InvokeMethod (foreign dispatch paths that hold plain values).</summary>
@@ -1570,6 +1327,18 @@ public sealed class VbsInterpreter
             return true;
         }
         return TryFindCell(e.Name, f, out cell);
+    }
+
+    /// <summary>TryFindCell with a pre-resolved slot hint.</summary>
+    private bool TryFindCell(string name, VbsFrame f, int slotHint, out VbsCell cell)
+    {
+        if (slotHint >= 0 && f.Slots != null && slotHint < f.Slots.Length &&
+                f.Slots[slotHint] is { } hinted)
+        {
+            cell = hinted;
+            return true;
+        }
+        return TryFindCell(name, f, out cell);
     }
 
     private bool TryFindCell(string name, VbsFrame f, out VbsCell cell)
