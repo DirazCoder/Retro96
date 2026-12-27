@@ -9077,7 +9077,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// </summary>
     private bool ReflowDocumentToStableViewport(bool preserveGestureViewport = false, bool restyleDirtyOnly = false)
     {
-        if (_document == null || _fontCache == null || _imageCache == null || _resourceLoader == null)
+        // Zoom and wheel reach here on the UI thread while the engine thread may
+        // be installing the next page, so work on one document throughout.
+        var document = _document;
+        if (document == null || _fontCache == null || _imageCache == null || _resourceLoader == null)
             return false;
 
         if (preserveGestureViewport && IsGestureZoomActive &&
@@ -9086,9 +9089,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             LayoutBox gestureRoot;
             try
             {
-                Engine.Css.StyleResolver.Resolve(_document, _lastLayoutWidth);
+                Engine.Css.StyleResolver.Resolve(document, _lastLayoutWidth);
                 gestureRoot = LayoutEngineApi.BuildLayoutTree(
-                    _document, _lastLayoutWidth, _lastLayoutHeight);
+                    document, _lastLayoutWidth, _lastLayoutHeight);
             }
             catch (Exception ex)
             {
@@ -9098,7 +9101,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             float gestureKeepScrollX = _scrollOffset.X;
             float gestureKeepScrollY = _scrollOffset.Y;
-            ApplyRelayout(_document, gestureRoot);
+            // The new page lays itself out; never pair it with these boxes.
+            if (!ReferenceEquals(document, _document)) return true;
+            ApplyRelayout(document, gestureRoot);
             UpdateScrollBars(scheduleReflow: false, recomputeVisibility: false);
             if (float.IsFinite(gestureKeepScrollX))
                 _scrollOffset.X = Math.Max(0f, gestureKeepScrollX);
@@ -9132,10 +9137,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             try
             {
                 if (!restyleDirtyOnly || !Engine.Layout.IncrementalLayout.WillRestyleDirty(
-                        _document, vp.Width, vp.Height))
+                        document, vp.Width, vp.Height))
                 {
                     using (Retro96.DebugLog.Time("reflow-style"))
-                        Engine.Css.StyleResolver.Resolve(_document, vp.Width);
+                        Engine.Css.StyleResolver.Resolve(document, vp.Width);
                 }
             }
             catch { /* keep the document's current computed styles */ }
@@ -9144,7 +9149,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             try
             {
                 using (Retro96.DebugLog.Time("reflow-layout"))
-                    candidate = LayoutEngineApi.BuildLayoutTree(_document, vp.Width, vp.Height);
+                    candidate = LayoutEngineApi.BuildLayoutTree(document, vp.Width, vp.Height);
             }
             catch { continue; }
             stableIsLatest = false;
@@ -9199,8 +9204,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             finalV = true;
             finalH = true;
             var vp = GetLayoutViewportSizeForScrollbarState(finalV, finalH, zoom);
-            try { Engine.Css.StyleResolver.Resolve(_document, vp.Width); } catch { }
-            try { finalRoot = LayoutEngineApi.BuildLayoutTree(_document, vp.Width, vp.Height); }
+            try { Engine.Css.StyleResolver.Resolve(document, vp.Width); } catch { }
+            try { finalRoot = LayoutEngineApi.BuildLayoutTree(document, vp.Width, vp.Height); }
             catch { return false; }
             finalWidth = vp.Width;
             finalHeight = vp.Height;
@@ -9217,10 +9222,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // layout tree are guaranteed to describe the same viewport. Without this
             // final synchronization, a multi-state probe could leave the DOM's style
             // cache at the last probe width while painting the earlier centered tree.
-            try { Engine.Css.StyleResolver.Resolve(_document, finalWidth); } catch { }
+            try { Engine.Css.StyleResolver.Resolve(document, finalWidth); } catch { }
             try
             {
-                finalRoot = LayoutEngineApi.BuildLayoutTree(_document, finalWidth, finalHeight);
+                finalRoot = LayoutEngineApi.BuildLayoutTree(document, finalWidth, finalHeight);
             }
             catch { return false; }
         }
@@ -9229,6 +9234,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // reflows. Re-centering immediately after ApplyRelayout could zero the
         // Y offset when an intermediate measurement said the page fit, which is
         // what made Find + moving back onto the page appear to snap to the top.
+        if (!ReferenceEquals(document, _document)) return true;
+
         float keepScrollX = _scrollOffset.X;
         float keepScrollY = _scrollOffset.Y;
 
@@ -9237,7 +9244,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _lastLayoutWidth = finalWidth;
         _lastLayoutHeight = finalHeight;
         using (Retro96.DebugLog.Time("reflow-apply"))
-            ApplyRelayout(_document, finalRoot);
+            ApplyRelayout(document, finalRoot);
         using (Retro96.DebugLog.Time("reflow-scrollbars"))
             UpdateScrollBars(scheduleReflow: false, recomputeVisibility: false);
         if (float.IsFinite(keepScrollX)) _scrollOffset.X = Math.Max(0f, keepScrollX);
