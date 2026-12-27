@@ -49,6 +49,8 @@
     <Compile Include="../../retro96/Engine/Render/ScrollSync.cs" />
     <Compile Include="../../retro96/Engine/Render/EngineInputQueue.cs" />
     <Compile Include="../../retro96/Engine/Threading/EngineThread.cs" />
+    <Compile Include="../../retro96/Engine/Threading/EngineSynchronizationContext.cs" />
+    <Compile Include="../../retro96/Engine/Threading/EngineDispatcher.cs" />
     <Compile Include="../../retro96/Engine/Render/GlyphSubstitution.cs" />
     <Compile Include="../../retro96/Engine/Render/TextareaOverlay.cs" />
     <Compile Include="../../retro96/Engine/Render/SelectionOverlay.cs" />

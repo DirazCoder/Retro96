@@ -35,6 +35,7 @@ public static class EngineThreadIntegrationTests
         TestAlertInsideTimerBlocksScriptNotUi();
         TestCloseMidScriptCancelsCooperatively();
         TestFramePublisherRefcountProtocol();
+        TestDispatcherModeProtocol();
         return (_passed, _failed);
     }
 
@@ -268,4 +269,140 @@ public static class EngineThreadIntegrationTests
             "publisher moved on and paint released", $"v={publisher.CurrentVersion}");
         publisher.Reset();
     }
+
+    // ── 5. dispatcher mode: the full protocol on a REAL engine thread ──
+    // The canvas stub has no AttachEngineThread; this drives the dispatcher
+    // seam directly: RunOnEngine-style batches (work + batch-end publish)
+    // are posted to a real EngineThread, exactly like the shell does after
+    // the flip. Verifies: batch ordering, stale-frame publish at batch end,
+    // coalesced mousemove, cancel mid-script, prompt shutdown join.
+    private sealed class DispatcherModeHost : IDisposable
+    {
+        public Retro96.Engine.Threading.EngineThread Engine = new("test-dispatcher");
+        public FramePublisher Publisher = new();
+        public ScrollSync Scroll = new();
+        public volatile bool FrameStale;
+        public long BatchCount;
+        public (float X, float Y)? LatestMove;
+
+        public bool RunBatch(Action work)
+        {
+            return Engine.Post(() =>
+            {
+                work();
+                Interlocked.Increment(ref BatchCount);
+                // Batch-end publish, mirroring BrowserCanvas.RunOnEngine.
+                if (FrameStale)
+                {
+                    FrameStale = false;
+                    var b = new PublishedFrameBuilder(Publisher.CurrentVersion + 1);
+                    using var recorder = new SKPictureRecorder();
+                    var c = recorder.BeginRecording(SKRect.Create(0, 0, 10, 10));
+                    c.Clear(SKColors.White);
+                    b.SetRoot(SharedPicture.Adopt(recorder.EndRecording()), new SKSize(10, 10));
+                    b.SetState(new Retro96.Engine.Dom.DomDocument(new Retro96.Engine.Network.CookieStore()),
+                        new Retro96.Engine.Layout.LayoutBox(null, Retro96.Engine.Layout.BoxType.Block),
+                        null, true, null, false, "");
+                    Publisher.Publish(b.Build()!);
+                }
+            });
+        }
+
+        // Coalesced mousemove, mirroring OnMouseMove's batching.
+        public void PostMove(float x, float y)
+        {
+            LatestMove = (x, y);
+            if (_moveQueued) return;
+            _moveQueued = true;
+            RunBatch(() =>
+            {
+                _moveQueued = false;
+                LatestMoveProcessed = LatestMove;
+            });
+        }
+        private volatile bool _moveQueued;
+        public (float X, float Y)? LatestMoveProcessed;
+        public long InstalledAt;
+        public long Seq;
+
+        public void Dispose() => Engine.Dispose();
+    }
+
+    private static void TestDispatcherModeProtocol()
+    {
+        using var host = new DispatcherModeHost();
+        var interp = new JsInterpreter(new JsScope(), null, _ => { }, _ => { },
+            timeLimitMs: 60_000);
+
+        // 1. Batch ordering: SetPage-like install must complete before the
+        //    follow-up batch (onload-like) observes it.
+        long observedWhen = -1;
+        host.RunBatch(() => host.InstalledAt = Interlocked.Increment(ref host.Seq));
+        host.RunBatch(() => observedWhen = host.Seq);
+        host.Engine.Send(() => { });
+        Check(observedWhen == 1, "dispatcher mode keeps batch order (install before onload)",
+            $"observed seq {observedWhen}");
+
+        // 2. Coalescing under a move storm: only one batch processes the
+        //    newest position.
+        for (int i = 0; i < 200; i++)
+            host.PostMove(i, i);
+        host.Engine.Send(() => { });
+        Check(host.LatestMoveProcessed is { X: 199, Y: 199 },
+            "move storm coalesced to newest position",
+            $"processed {host.LatestMoveProcessed}");
+
+        // 3. Stale-frame publish at batch end: mark stale, run an empty
+        //    batch, a new frame version must appear.
+        long before = host.Publisher.CurrentVersion;
+        host.FrameStale = true;
+        host.RunBatch(() => { });
+        host.Engine.Send(() => { });
+        Check(host.Publisher.CurrentVersion == before + 1,
+            "batch-end publish when stale", $"v {before} -> {host.Publisher.CurrentVersion}");
+
+        // 4. UI-side paint during a long script: retain/consume the last
+        //    frame while the engine spins the script.
+        var done = new ManualResetEventSlim();
+        host.Engine.Post(() =>
+        {
+            try { interp.ExecuteString("var n=0; for(var i=0;i<200000000;i++){n+=i;}"); }
+            catch { }
+            done.Set();
+        });
+        long paints = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!done.IsSet && sw.ElapsedMilliseconds < 1500)
+        {
+            var f = host.Publisher.Current;
+            if (f != null)
+            {
+                f.Retain();
+                try { _ = f.Version; paints++; }
+                finally { f.Dispose(); }
+            }
+            Thread.Sleep(2);
+        }
+        Check(paints > 50, "UI painted during deferred script", $"{paints} retains");
+        done.Wait(10_000);
+
+        // 5. Cancel mid-script on the engine thread: RequestCancel from
+        //    another thread unwinds the script; the engine then drains and
+        //    joins promptly.
+        var longDone = new ManualResetEventSlim();
+        host.Engine.Post(() =>
+        {
+            try { interp.ExecuteString("var m=0; for(var j=0;j<500000000;j++){m+=j;}"); }
+            catch { }
+            longDone.Set();
+        });
+        Thread.Sleep(100);
+        interp.RequestCancel();
+        Check(longDone.Wait(3_000), "deferred script cancelled cooperatively");
+        var swd = System.Diagnostics.Stopwatch.StartNew();
+        host.Engine.Dispose();
+        Check(swd.ElapsedMilliseconds < 2_000, "engine joined after cancel",
+            $"{swd.ElapsedMilliseconds} ms");
+    }
+
 }
