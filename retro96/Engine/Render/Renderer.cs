@@ -167,8 +167,8 @@ public class Renderer : IDisposable
         private const char LegacyBulletMarker = '\uE000';
         private static readonly SKSamplingOptions LinearSampling =
             new(SKFilterMode.Linear, SKMipmapMode.Linear);
-        private static readonly SKSamplingOptions NearestSampling =
-            new(SKFilterMode.Nearest, SKMipmapMode.None);
+        private static readonly SKSamplingOptions CubicSampling =
+            new(SKCubicResampler.Mitchell);
 
         public SKCanvas Canvas { get; }
         private readonly GRContext? _gpuContext;
@@ -257,26 +257,9 @@ public class Renderer : IDisposable
                                                    float destinationWidth, float destinationHeight)
         {
             var matrix = Canvas.TotalMatrix;
-            // Pictures are recorded at 1x and zoomed on replay, so the matrix
-            // alone misses the page zoom. Max avoids counting it twice.
-            float scaleX = Math.Max(Math.Abs(matrix.ScaleX), DeviceScale) * destinationWidth / Math.Max(1f, sourceWidth);
-            float scaleY = Math.Max(Math.Abs(matrix.ScaleY), DeviceScale) * destinationHeight / Math.Max(1f, sourceHeight);
-            // Hard pixels at native size and up, as 90s browsers did; shrunk
-            // images stay filtered so they don't alias.
-            return scaleX >= 0.999f || scaleY >= 0.999f ? NearestSampling : LinearSampling;
-        }
-
-        public void DrawImageNearest(Image image, float x, float y, float width, float height)
-        {
-            if (image == null) return;
-            var raster = image.GetGpuImage(_gpuContext);
-            if (raster.Width != image.Width || raster.Height != image.Height)
-            {
-                DrawImage(image, x, y, width, height,
-                    GetImageSampling(raster.Width, raster.Height, width, height));
-                return;
-            }
-            DrawImage(image, x, y, width, height, NearestSampling);
+            float scaleX = Math.Abs(matrix.ScaleX) * destinationWidth / Math.Max(1f, sourceWidth);
+            float scaleY = Math.Abs(matrix.ScaleY) * destinationHeight / Math.Max(1f, sourceHeight);
+            return scaleX > 1f || scaleY > 1f ? CubicSampling : LinearSampling;
         }
 
         public void DrawString(string? text, Font font, SKPaint paint, float x, float y,
@@ -2619,7 +2602,7 @@ public class Renderer : IDisposable
                 switch (style.BackgroundRepeat)
                 {
                     case BackgroundRepeat.NoRepeat:
-                        g.DrawImageNearest(image, anchorX, anchorY, iw, ih);
+                        g.DrawImage(image, anchorX, anchorY, iw, ih);
                         break;
 
                     case BackgroundRepeat.RepeatX:
@@ -2629,7 +2612,7 @@ public class Renderer : IDisposable
                             float x0 = BackOffToCover(anchorX, rect.Left, iw);
                             for (float x = x0; x < rect.Right && drawn < MaxBackgroundTiles; x += iw)
                             {
-                                g.DrawImageNearest(image, x, anchorY, iw, ih);
+                                g.DrawImage(image, x, anchorY, iw, ih);
                                 drawn++;
                             }
                             break;
@@ -2639,7 +2622,7 @@ public class Renderer : IDisposable
                             float y0 = BackOffToCover(anchorY, rect.Top, ih);
                             for (float y = y0; y < rect.Bottom && drawn < MaxBackgroundTiles; y += ih)
                             {
-                                g.DrawImageNearest(image, anchorX, y, iw, ih);
+                                g.DrawImage(image, anchorX, y, iw, ih);
                                 drawn++;
                             }
                             break;
@@ -2651,7 +2634,7 @@ public class Renderer : IDisposable
                             for (float y = y0; y < rect.Bottom && drawn < MaxBackgroundTiles; y += ih)
                                 for (float x = x0; x < rect.Right && drawn < MaxBackgroundTiles; x += iw)
                                 {
-                                    g.DrawImageNearest(image, x, y, iw, ih);
+                                    g.DrawImage(image, x, y, iw, ih);
                                     drawn++;
                                 }
                             break;
