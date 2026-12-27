@@ -235,13 +235,14 @@ internal sealed class VbsVm
 
             // Attach the statement line exactly like ExecuteStatement does
             // (innermost statement, only when the thrower had none).
+            VbsRuntimeException toThrow = rex;
             if (rex.Line == 0 && region.Line > 0)
-                rex = new VbsRuntimeException(rex.Number, rex.Description,
+                toThrow = new VbsRuntimeException(rex.Number, rex.Description,
                     region.Line, rex.ErrSource);
 
             if (f.Frame.ErrorResumeNext)
             {
-                _interp.UpdateErr(rex);
+                _interp.UpdateErr(toThrow);
                 f.Pc = region.Target;
                 // The failed statement's partial expression evaluation may
                 // have left operands staged; every Resume target is a
@@ -251,8 +252,8 @@ internal sealed class VbsVm
                 f.PendingDepth = 0;
                 return true;
             }
-            if (rex.Line == 0 && region.Line > 0)
-                throw rex;   // line attached, still unhandled
+            if (!ReferenceEquals(toThrow, rex))
+                throw toThrow;   // line attached, still unhandled
             return false;
         }
 

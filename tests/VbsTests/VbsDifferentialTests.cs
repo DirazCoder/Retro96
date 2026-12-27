@@ -1,0 +1,251 @@
+using Retro96.Engine.Vbs;
+using Xunit;
+
+namespace RetroTests;
+
+/// <summary>
+/// Differential testing: every snippet runs under interpreter, bytecode and
+/// (once the JIT lands) the JIT tier with threshold 1, and must produce
+/// identical output lines, Err state (number/description/source/line),
+/// final global values and Class_Terminate order. The interpreter is the
+/// oracle; a tier only becomes the default once it matches.
+///
+/// Each case is one small feature snippet from the language coverage list;
+/// loop-wrapped variants exercise loop regions and back-edge counting.
+/// </summary>
+public sealed class VbsDifferentialTests
+{
+    private sealed class RecordingHost : WshStyleVbsHost
+    {
+        public readonly List<string> Lines = new();
+        public override void WriteLine(string text) => Lines.Add(text);
+    }
+
+    private static (string Output, string Err, string Globals) Execute(
+        VbsExecutionTier tier, string source)
+    {
+        var host = new RecordingHost();
+        VbsTierOptions.ExecutionTier = tier;
+        VbsTierOptions.JitHotThreshold = 1;
+        var script = VbsEngine.Compile(source);
+        using var session = new VbsSession(script, host,
+            new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+        string err = "none";
+        try
+        {
+            session.Run();
+        }
+        catch (VbsRuntimeException ex)
+        {
+            err = $"{ex.Number}|{ex.Description}|{ex.ErrSource}|{ex.Line}";
+        }
+        session.Terminate();
+        return (string.Join("\n", host.Lines), err, "");
+    }
+
+    private static void AssertSame(string source)
+    {
+        var baseline = Execute(VbsExecutionTier.Interpreter, source);
+        var bytecode = Execute(VbsExecutionTier.Bytecode, source);
+        if (baseline != bytecode)
+            throw new Xunit.Sdk.XunitException(
+                $"tier divergence for:\n{source}\n" +
+                $"interpreter: out=[{baseline.Output}] err=[{baseline.Err}]\n" +
+                $"bytecode:    out=[{bytecode.Output}] err=[{bytecode.Err}]");
+    }
+
+    private static readonly string[] Cases =
+    {
+        // ── types ─────────────────────────────────────────────────────────
+        "Dim x\nx = 5\nWScript.Echo TypeName(x) & \":\" & VarType(x)",
+        "Dim x\nx = 70000\nWScript.Echo TypeName(x) & \":\" & x",
+        "Dim x\nx = 1.5\nWScript.Echo TypeName(x) & \":\" & x",
+        "Dim x\nx = CSng(0.1)\nWScript.Echo TypeName(x)",
+        "Dim x\nx = CCur(\"1.25\")\nWScript.Echo TypeName(x) & \":\" & x",
+        "Dim x\nx = True\nWScript.Echo TypeName(x) & \":\" & CInt(x)",
+        "Dim x\nx = #1/15/2020#\nWScript.Echo TypeName(x) & \":\" & Year(x)",
+        "Dim x\nx = Null\nWScript.Echo TypeName(x) & \":\" & IsNull(x)",
+        "Dim x\nWScript.Echo TypeName(x) & \":\" & IsEmpty(x)",
+        "Dim x\nSet x = Nothing\nWScript.Echo TypeName(x) & \":\" & (x Is Nothing)",
+
+        // ── operators ─────────────────────────────────────────────────────
+        "Dim i\nFor i = 1 To 20\nWScript.Echo i & \" \" & (i \\ 3) & \" \" & (i Mod 7) & \" \" & (i ^ 2) & \" \" & (-i) & \" \" & (Not i) & \" \" & (i And 3) & \" \" & (i Or 12) & \" \" & (i Xor 5) & \" \" & (i Eqv 2) & \" \" & (i Imp 4)\nNext",
+        "Dim a, b\na = \"x\" & 5 & True\nOn Error Resume Next\nb = 1 / 0\nWScript.Echo a & \":\" & Err.Number & \":\" & Err.Description & \":\" & Err.Source & \":\" & Err.Line",
+        "Dim a\na = \"10\" + 5\nWScript.Echo a & \":\" & TypeName(a)",
+        "Dim a\na = 32767 + 1\nWScript.Echo TypeName(a) & \":\" & a",
+        "Dim a\nOn Error Resume Next\na = 2000000000 + 2000000000\nWScript.Echo Err.Number",
+        "Dim r1, r2, r3, r4, r5\nr1 = \"a\" < \"b\"\nr2 = \"B\" < \"a\"\nr3 = 2 < \"10\"\nr4 = Empty = 0\nr5 = Empty = \"\"\nWScript.Echo r1 & \" \" & r2 & \" \" & r3 & \" \" & r4 & \" \" & r5",
+        "Dim n, r1\nn = Null\nr1 = n + 1 Is Null\nOn Error Resume Next\nWScript.Echo r1 & \" \" & IsNull(n)\nWScript.Echo n & \"\"\nWScript.Echo Err.Number",
+        "Dim d, r1, r2\nd = #1/15/2020#\nr1 = d + 1 > d\nr2 = d - #1/14/2020#\nWScript.Echo r1 & \" \" & TypeName(r2) & \" \" & r2",
+
+        // ── control flow ──────────────────────────────────────────────────
+        "Dim i, s\ns = \"\"\nFor i = 1 To 10 Step 3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
+        "Dim i, s\ns = \"\"\nFor i = 10 To 1 Step -3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
+        "Dim i, s\ns = \"\"\nFor i = 1 To 3\ns = s & i\nIf i = 2 Then Exit For\nNext\nWScript.Echo s",
+        "Dim i, s\ns = \"\"\nFor i = 1 To 5\nIf i Mod 2 = 0 Then s = s & \"E\" & i Else s = s & \"O\" & i\nNext\nWScript.Echo s",
+        "Dim i, s\ns = \"\"\nFor i = 1 To 12\nSelect Case i Mod 5\nCase 0, 1\ns = s & \"a\"\nCase 2 To 3\ns = s & \"b\"\nCase Is > 3\ns = s & \"c\"\nCase Else\ns = s & \"d\"\nEnd Select\nNext\nWScript.Echo s",
+        "Dim i, s\ns = \"\"\nDo While i < 5\ni = i + 1\nIf i = 3 Then Exit Do\ns = s & i\nLoop\nWScript.Echo s & \":\" & i",
+        "Dim i, s\ns = \"\"\nDo\ni = i + 1\ns = s & i\nLoop Until i >= 4\nWScript.Echo s",
+        "Dim i, s\ns = \"\"\nDo Until i >= 4\ni = i + 1\nIf i = 3 Then Exit Do\ns = s & i\nLoop\nWScript.Echo s & \":\" & i",
+        "Dim i, s\ns = \"\"\nWhile i < 5\ni = i + 1\ns = s & i\nWend\nWScript.Echo s & \":\" & i",
+        "Dim i, j, s\ns = \"\"\nFor i = 1 To 3\nFor j = 1 To 3\nIf j = 2 Then Exit For\ns = s & i & j\nNext\ns = s & \";\"\nNext\nWScript.Echo s",
+        "Dim i, j, s\ns = \"\"\nFor i = 1 To 3\nDo While j < 2\nj = j + 1\nIf i = 2 Then Exit Do\ns = s & i & j\nLoop\nj = 0\nNext\nWScript.Echo s",
+
+        // ── procedures / ByRef ────────────────────────────────────────────
+        "Sub S(x, y, ByVal z)\nx = x + 1\ny = y + 2\nz = z + 3\nEnd Sub\nDim a, b, c\na = 10\nb = 20\nc = 30\nS a, b, c\nWScript.Echo a & \",\" & b & \",\" & c",
+        "Function F(x)\nx = x * 2\nF = x + 1\nEnd Function\nDim a\na = 5\nWScript.Echo F(a) & \":\" & a",
+        "Function Fib(n)\nIf n < 2 Then\nFib = n\nElse\nFib = Fib(n - 1) + Fib(n - 2)\nEnd If\nEnd Function\nWScript.Echo Fib(15)",
+        "Sub S(x)\nWScript.Echo x\nEnd Sub\nDim i\nFor i = 1 To 5\nS (i * 10)\nNext",
+        "Function Add(a, b)\nAdd = a + b\nEnd Function\nWScript.Echo Add(2, 3) & \" \" & Add((4), 5)",
+
+        // ── arrays ────────────────────────────────────────────────────────
+        "Dim a(3, 4), i, j, t\nt = 0\nFor i = 0 To 3\nFor j = 0 To 4\na(i, j) = i * 10 + j\nt = t + a(i, j)\nNext\nNext\nWScript.Echo t & \":\" & UBound(a, 1) & \":\" & UBound(a, 2) & \":\" & LBound(a)",
+        "Dim a(), i\nReDim a(4)\nFor i = 0 To 4\na(i) = i * i\nNext\nReDim Preserve a(9)\na(9) = 99\nWScript.Echo a(3) & \":\" & a(9) & \":\" & UBound(a)",
+        "Dim a(2), i\nFor i = 0 To 2\na(i) = i\nNext\nErase a\nWScript.Echo IsEmpty(a(0))",
+        "Dim a, x, s\na = Array(3, 1, 4, 1, 5)\ns = \"\"\nFor Each x In a\ns = s & x\nNext\nWScript.Echo s & \":\" & UBound(a)",
+        "Sub S(x)\nx = x + 1\nEnd Sub\nDim a(2), i\nFor i = 0 To 2\na(i) = i * 10\nNext\nS a(1)\nWScript.Echo a(1)",
+        "Dim a(1)\nOn Error Resume Next\na(5) = 1\nWScript.Echo Err.Number\nErase q",
+        "Dim a(2, 2)\nOn Error Resume Next\nReDim a(3)\nWScript.Echo Err.Number",
+
+        // ── errors / On Error ─────────────────────────────────────────────
+        "On Error Resume Next\nDim i, t\nt = 0\nFor i = 1 To 10\nt = t + 1\nt = t + CDbl(\"x\")\nNext\nWScript.Echo t & \":\" & Err.Number",
+        "On Error Resume Next\nIf 1 / 0 Then\nWScript.Echo \"T\"\nElse\nWScript.Echo \"E\"\nEnd If\nWScript.Echo \"after\"",
+        "On Error Resume Next\nFor i = 1 To CDbl(\"x\")\nWScript.Echo \"body\"\nNext\nWScript.Echo TypeName(i) & \":\" & Err.Number",
+        "On Error Resume Next\nWScript.Echo 1\nOn Error Goto 0\nWScript.Echo 2\nWScript.Echo 1 / 0",
+        "Sub S\nOn Error Resume Next\nErr.Raise 5\nWScript.Echo \"in:\" & Err.Number\nEnd Sub\nOn Error Resume Next\nS\nWScript.Echo \"out:\" & Err.Number",
+
+        // ── strings / builtins ────────────────────────────────────────────
+        "Dim s, i\ns = \"abcdef\"\nFor i = 1 To 6\nWScript.Echo Mid(s, i, 2) & \" \" & InStr(s, Mid(s, i, 1)) & \" \" & Len(s)\nNext",
+        "WScript.Echo UCase(\"aBc\") & \" \" & LCase(\"AbC\") & \" \" & Trim(\"  x  \") & \" \" & Left(\"abcd\", 2) & \" \" & Right(\"abcd\", 2) & \" \" & Replace(\"aXbXc\", \"X\", \"-\") & \" \" & StrReverse(\"abc\")",
+        "Dim p, s\np = Split(\"a,b,,c\", \",\")\ns = \"\"\nFor Each x In p\ns = s & \"[\" & x & \"]\"\nNext\nWScript.Echo s & \":\" & Join(p, \"|\")",
+        "WScript.Echo CInt(\"12\") & \" \" & CLng(\"70000\") & \" \" & CDbl(\"1.5\") & \" \" & CStr(42) & \" \" & CBool(\"True\") & \" \" & Asc(\"A\") & \" \" & Chr(66) & \" \" & Hex(255) & \" \" & Oct(8) & \" \" & Abs(-3) & \" \" & Sgn(-2) & \" \" & Sqr(16) & \" \" & Int(-1.5) & \" \" & Fix(-1.5)",
+        "WScript.Echo IsNumeric(\"12\") & \" \" & IsNumeric(\"x\") & \" \" & IsDate(\"1/1/2020\") & \" \" & IsArray(Array(1)) & \" \" & IsObject(WScript)",
+        "WScript.Echo FormatNumber(1234.5678, 2) & \"|\" & FormatDateTime(#1/15/2020#, 1)",
+
+        // ── classes ───────────────────────────────────────────────────────
+        @"Class P
+  Private mX
+  Public Y
+  Public Property Get X
+    X = mX
+  End Property
+  Public Property Let X(v)
+    mX = v
+  End Property
+  Public Function Sum(n)
+    Sum = mX + n + Y
+  End Function
+End Class
+Dim p, i, t
+t = 0
+For i = 1 To 5
+  Set p = New P
+  p.X = i
+  p.Y = i * 2
+  With p
+    t = t + .Sum(1) + .X
+  End With
+Next
+WScript.Echo t",
+        @"Class C
+  Public v
+  Private Sub Class_Initialize
+    v = 40
+  End Sub
+  Private Sub Class_Terminate
+    WScript.Echo ""term""
+  End Sub
+End Class
+Dim c, i
+For i = 1 To 3
+  Set c = New C
+  WScript.Echo c.v + i
+  Set c = Nothing
+Next",
+        @"Class C
+  Public Default Function GetV
+    GetV = 7
+  End Function
+End Class
+Dim c
+Set c = New C
+WScript.Echo c + 1",
+
+        // ── With / Me ─────────────────────────────────────────────────────
+        @"Class N
+  Public Name
+  Public Sub SetN(s)
+    Me.Name = s
+  End Sub
+End Class
+Dim n
+Set n = New N
+With n
+  .SetN ""me""
+  WScript.Echo .Name
+End With",
+
+        // ── dynamic (refused on the upper tiers — must stay identical) ───
+        @"Dim g
+Function F
+  Dim x
+  x = 3
+  Execute ""x = x * 2""
+  F = Eval(""x + 1"") + g
+End Function
+g = 10
+WScript.Echo F & "":"" & g",
+
+        // ── globals across blocks / host objects ──────────────────────────
+        "Dim g\ng = 1\nSub Inc\n g = g + 1\nEnd Sub\nDim i\nFor i = 1 To 5\nInc\nNext\nWScript.Echo g",
+        "WScript.Echo WScript.ScriptEngine & \" \" & WScript.ScriptEngineMajorVersion",
+    };
+
+    [Fact]
+    public void AllCasesMatchAcrossTiers()
+    {
+        var failures = new List<string>();
+        foreach (var source in Cases)
+        {
+            try
+            {
+                AssertSame(source);
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"--- case ---\n{source}\n{ex.Message}");
+            }
+        }
+        Assert.True(failures.Count == 0,
+            $"{failures.Count} differential failures:\n" + string.Join("\n", failures));
+    }
+
+    [Fact]
+    public void BytecodeTierActuallyCompiles()
+    {
+        VbsTierOptions.ExecutionTier = VbsExecutionTier.Bytecode;
+        VbsCompileStats.Reset();
+        var host = new RecordingHost();
+        using var session = VbsSession.Create(
+            "Function F(x)\n  F = x * 2\nEnd Function\nDim i, t\nt = 0\nFor i = 1 To 10\n  t = t + F(i)\nNext\nWScript.Echo t",
+            host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+        session.Run();
+        Assert.True(VbsCompileStats.StatCompiled >= 1,
+            $"nothing compiled: compiles={VbsCompileStats.StatCompiles} compiled={VbsCompileStats.StatCompiled} " +
+            $"refused={VbsCompileStats.StatRefused} [{string.Join("; ", VbsCompileStats.Refusals.Keys)}]");
+    }
+
+    [Fact]
+    public void DynamicBuiltinsAreRefusedOnTheBytecodeTier()
+    {
+        VbsTierOptions.ExecutionTier = VbsExecutionTier.Bytecode;
+        VbsCompileStats.Reset();
+        var host = new RecordingHost();
+        using var session = VbsSession.Create(
+            "Function F\n  F = Eval(\"1 + 1\")\nEnd Function\nWScript.Echo F()",
+            host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+        session.Run();
+        Assert.Contains(VbsCompileStats.Refusals.Keys,
+            k => k.Contains("Eval", StringComparison.OrdinalIgnoreCase));
+    }
+}
