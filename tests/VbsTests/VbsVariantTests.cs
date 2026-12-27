@@ -28,12 +28,10 @@ public sealed class VbsVariantTests
         Assert.Equal(VbVarType.Long, big.Type);
         Assert.Equal(60000, big.AsInt32());
 
-        // Long * Long overflow raises error 6, not precision loss.
-        var host = new SandboxedVbsHost();
-        using var session = VbsSession.Create(
-            "Function E\n  E = 2000000000 + 2000000000\nEnd Function", host);
-        var ex = Assert.Throws<VbsRuntimeException>(() => session.Call("E"));
-        Assert.Equal(6, ex.Number);
+        // Past the Long range VBScript promotes to Double (checked against cscript).
+        var huge = Eval("2000000000 + 2000000000");
+        Assert.Equal(VbVarType.Double, huge.Type);
+        Assert.Equal("4000000000", huge.ToStringVariant());
     }
 
     [Fact]
