@@ -529,6 +529,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _selecting;
     private bool _dragMoved;
     private bool _suppressNextMouseUp;
+    // A drag moves the selection on the engine thread while the UI paints it.
+    private readonly object _selectionLock = new();
     private DomElement? _selectionSemanticScope;
     private FrameView? _selectionSemanticScopeFrame;
     // Layout boxes do not change until a relayout swaps the root tree. Cache the
@@ -5445,7 +5447,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     if (_selectAllPage && _selectionFrame == null)
                         PaintPageSelectAllOverlay(g, scrollX, scrollY);
                     else if (_selAnchor != null && _selFocus != null && _selectionFrame == null)
-                        PaintPageSelectionOverlay(g, scrollX, scrollY);
+                    {
+                        lock (_selectionLock)
+                            PaintPageSelectionOverlay(g, scrollX, scrollY);
+                    }
                     if (_focusedInput != null && _rootBox != null &&
                         !IsFocusedFieldSuppressedByPageSelection())
                         PaintFieldOverlay(g);
@@ -11708,8 +11713,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 selectionRoot = FindTopLevelFixedPositionedBox(fixedSelectionRoot) ??
                     fixedSelectionRoot;
             }
-            var oldFocus = _selFocus;
-            int oldFocusOffset = _selFocusOffset;
+            // Committed together with the box below, so a paint never pairs a
+            // new offset with the old box.
+            int focusOffset = _selFocusOffset;
             var selectionView = _selectionFrame ?? _pendingSelectionFrame;
             if (selectionView != null)
             {
@@ -11726,7 +11732,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     if (localHit != null)
                     {
                         f = localHit.Value.Box;
-                        _selFocusOffset = localHit.Value.Offset;
+                        focusOffset = localHit.Value.Offset;
                     }
                     else
                     {
@@ -11741,7 +11747,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                             if (nearest != null)
                             {
                                 f = nearest.Value.Box;
-                                _selFocusOffset = nearest.Value.Offset;
+                                focusOffset = nearest.Value.Offset;
                             }
                             else
                             {
@@ -11757,7 +11763,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (pageHit != null)
                 {
                     f = pageHit.Value.Box;
-                    _selFocusOffset = pageHit.Value.Offset;
+                    focusOffset = pageHit.Value.Offset;
                 }
                 else
                 {
@@ -11777,7 +11783,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         if (nearest != null)
                         {
                             f = nearest.Value.Box;
-                            _selFocusOffset = nearest.Value.Offset;
+                            focusOffset = nearest.Value.Offset;
                         }
                         else
                         {
@@ -11791,17 +11797,24 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (moved && !_dragMoved)
             {
                 _dragMoved = true;
-                _selectionFrame = _pendingSelectionFrame;
-                _selAnchor = _pendingSelectionAnchor;
-                _selAnchorOffset = _pendingSelectionAnchorOffset;
-                _selFocus = f ?? _pendingSelectionAnchor;
-                if (f == null) _selFocusOffset = _pendingSelectionAnchorOffset;
+                lock (_selectionLock)
+                {
+                    _selectionFrame = _pendingSelectionFrame;
+                    _selAnchor = _pendingSelectionAnchor;
+                    _selAnchorOffset = _pendingSelectionAnchorOffset;
+                    _selFocus = f ?? _pendingSelectionAnchor;
+                    _selFocusOffset = f == null ? _pendingSelectionAnchorOffset : focusOffset;
+                }
                 InvalidateFromBatch();
             }
             else if (_dragMoved && f != null &&
-                     (f != oldFocus || _selFocusOffset != oldFocusOffset))
+                     (f != _selFocus || focusOffset != _selFocusOffset))
             {
-                _selFocus = f;
+                lock (_selectionLock)
+                {
+                    _selFocus = f;
+                    _selFocusOffset = focusOffset;
+                }
                 InvalidateFromBatch();
             }
             if (_dragMoved) _selectionAutoScrollTimer.Start();
