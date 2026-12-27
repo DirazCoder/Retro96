@@ -133,7 +133,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private readonly List<LayoutBox> _rootFixedBoxes = new();
     private bool _rootFixedBoxesCached;
     private readonly Dictionary<LayoutBox, List<LayoutBox>> _overlayBoxes = new();
-    private readonly Timer _imageRepaintTimer = new() { Interval = 100 };
+    private readonly UiTimer _imageRepaintTimer = new() { Interval = 100 };
     private readonly Dictionary<FrameView, List<LayoutBox>> _frameFixedBoxes = new();
     private readonly List<LayoutBox> _rootDynamicEmbeds = new();
     private bool _rootDynamicEmbedsCached;
@@ -231,6 +231,29 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     /// <summary>Invalidate callable from the engine thread: marshals to the
     /// UI thread via BeginInvoke; direct when already there.</summary>
+    // A WinForms timer ticks on the thread that starts it. The engine thread
+    // has no message loop, so a timer started there never fires.
+    private sealed class UiTimer : Timer
+    {
+        public Control? Owner;
+
+        public override bool Enabled
+        {
+            get => base.Enabled;
+            set => OnOwnerThread(() => base.Enabled = value);
+        }
+
+        public void SetInterval(int milliseconds) =>
+            OnOwnerThread(() => Interval = milliseconds);
+
+        private void OnOwnerThread(Action change)
+        {
+            if (Owner is not { InvokeRequired: true }) { change(); return; }
+            try { Owner.BeginInvoke(change); }
+            catch (InvalidOperationException) { /* handle torn down under us */ }
+        }
+    }
+
     private void InvalidateFromEngine()
     {
         if (IsDisposed) return;
@@ -302,18 +325,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // follows the refresh rate of the display hosting this control rather than
     // being hard-coded to 60 Hz. WinForms timers are only a scheduling hint, and
     // presentation does not wait for VSync.
-    private readonly Timer _animationTimer = new() { Interval = 16 };
+    private readonly UiTimer _animationTimer = new() { Interval = 16 };
     private double _animationFramePeriodMs = 1000.0 / 60.0;
     private long _animationNextDueTicks;
     private int _animationRefreshRate = 60;
     private string _animationDisplayDevice = string.Empty;
     private bool _vsyncConfigured;
-    private readonly Timer _blinkTimer = new() { Interval = 500 };
+    private readonly UiTimer _blinkTimer = new() { Interval = 500 };
     // 10 ms is the WinForms minimum and fires every system tick; 16 or 17 rounds up to two ticks.
-    private readonly Timer _jsTimer = new() { Interval = 10 };
-    private readonly Timer _resizeReflowTimer = new() { Interval = 150 };
+    private readonly UiTimer _jsTimer = new() { Interval = 10 };
+    private readonly UiTimer _resizeReflowTimer = new() { Interval = 150 };
     // Runs while a Ctrl+wheel/pinch gesture is still producing zoom changes.
-    private readonly Timer _zoomRasterTimer = new() { Interval = 150 };
+    private readonly UiTimer _zoomRasterTimer = new() { Interval = 150 };
     private int _zoomWheelDelta;
     // Zoom the cached page was recorded at. Renderer.DeviceScale can't stand in
     // for it, because every paint overwrites that.
@@ -362,8 +385,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private float _fieldDragPointerX;
     private float _fieldDragPointerY;
     private FrameView? _fieldDragPointerFrame;
-    private readonly Timer _fieldDragAutoScrollTimer = new() { Interval = 30 };
-    private readonly Timer _selectionAutoScrollTimer = new() { Interval = 30 };
+    private readonly UiTimer _fieldDragAutoScrollTimer = new() { Interval = 30 };
+    private readonly UiTimer _selectionAutoScrollTimer = new() { Interval = 30 };
     // Find navigation may target a horizontal position inside an unfocused
     // single-line control. Keep that view per element so the highlight remains
     // attached while the control is horizontally scrolled or clipped.
@@ -674,6 +697,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _animationTimer.Tick += OnAnimationTick;
         _blinkTimer.Tick += OnBlinkTick;
         _jsTimer.Tick += OnJsTimerTick;
+        foreach (var timer in new[]
+                 {
+                     _imageRepaintTimer,
+                     _animationTimer,
+                     _blinkTimer,
+                     _jsTimer,
+                     _resizeReflowTimer,
+                     _zoomRasterTimer,
+                     _fieldDragAutoScrollTimer,
+                     _selectionAutoScrollTimer,
+                     _caretTimer,
+                 })
+            timer.Owner = this;
+
         _resizeReflowTimer.Tick += OnResizeReflowTick;
         _zoomRasterTimer.Tick += (_, _) =>
         {
@@ -755,7 +792,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _animationRefreshRate = refresh;
         _animationFramePeriodMs = 1000.0 / refresh;
         int displayTickMs = Math.Max(1, (int)Math.Round(_animationFramePeriodMs));
-        _animationTimer.Interval = displayTickMs;
+        _animationTimer.SetInterval(displayTickMs);
         _animationNextDueTicks = 0;
     }
 
@@ -15223,7 +15260,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         if (BrowserRuntime.BlinkEnabled && hasBlink)
         {
-            _blinkTimer.Interval = BrowserRuntime.BlinkIntervalMilliseconds;
+            _blinkTimer.SetInterval(BrowserRuntime.BlinkIntervalMilliseconds);
             if (!_blinkTimer.Enabled) _blinkTimer.Start();
         }
         else if (_blinkTimer.Enabled) _blinkTimer.Stop();
@@ -15344,7 +15381,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     // The text caret is drawn in OnPaintSurface from Environment.TickCount, so making
     // it blink needs a cheap repaint of just that spot — never a page re-render.
-    private readonly Timer _caretTimer = new() { Interval = 500 };
+    private readonly UiTimer _caretTimer = new() { Interval = 500 };
     private void OnCaretTick(object? sender, EventArgs e)
     {
         // The caret timer only applies to editable fields.
