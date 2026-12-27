@@ -285,7 +285,9 @@ public static class TableLayout
 
         float tableW;
         if (tableWidthAttr.HasValue)
-            tableW = Math.Max(1f, tableWidthAttr.Value);
+            // As in old browsers, width="" never squeezes columns below their
+            // minimum (e.g. width="1" around a 649px cell). Fixed layout is exempt.
+            tableW = Math.Max(Math.Max(1f, tableWidthAttr.Value), fixedLayout ? 0f : totalMin);
         else if (cssWidthPercent is { } cssPct)
             tableW = Math.Max(1f, tableAvail * cssPct / 100f);
         else if (cssWidthPx is { } cssPx)
@@ -1820,20 +1822,21 @@ public static class TableLayout
     private static float EstimateTableWidth(LayoutBox tableBox, bool min)
     {
         var elem = tableBox.Element;
-        if (elem != null)
-        {
-            float? explicitPx = ResolveWidth(elem, "width", 0f)
-                ?? (elem.Style?.Width is > 0f ? elem.Style.Width : null);
-            if (explicitPx.HasValue && explicitPx.Value > 0f)
-                return explicitPx.Value;
-        }
+        float? attrPx = ResolveWidth(elem, "width", 0f);
+        float? explicitPx = attrPx
+            ?? (elem?.Style?.Width is > 0f ? elem.Style.Width : null);
+        // A CSS or fixed-layout width is final; a width="" attribute is only a
+        // floor, so the content still has to be measured.
+        if (explicitPx is > 0f &&
+            (attrPx == null || elem?.Style?.TableLayout == TableLayoutValue.Fixed))
+            return explicitPx.Value;
 
         var rows = BuildRowList(tableBox);
         int colCount = 0;
         foreach (var row in rows)
             foreach (var cell in row.Cells)
                 colCount = Math.Max(colCount, cell.ColEnd);
-        if (colCount == 0) return 0f;
+        if (colCount == 0) return Math.Max(0f, explicitPx ?? 0f);
 
         bool isCssTable = elem != null && !elem.TagName.Equals("table", StringComparison.OrdinalIgnoreCase);
         bool collapsed = elem?.Style?.BorderCollapse == BorderCollapseValue.Collapse;
@@ -1896,7 +1899,7 @@ public static class TableLayout
             }
         }
 
-        return colW.Sum() + spacingX * (colCount + 1) + frameW;
+        return Math.Max(explicitPx ?? 0f, colW.Sum() + spacingX * (colCount + 1) + frameW);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
