@@ -17196,17 +17196,22 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 BeginInvoke(() =>
                 {
-                    _rerenderQueued = false;
                     if (IsDisposed) return;
+                    // The flag stays set until the engine gets to the work, or a
+                    // busy engine piles up one full rebuild per request.
                     if (_fontCache != null && _imageCache != null && _resourceLoader != null)
                         RunOnEngine(() =>
                         {
+                            _rerenderQueued = false;
                             ReRenderPage(_fontCache, _imageCache, _resourceLoader);
                             _framePublishedForCurrentLists = false;
                             BeginInvoke(Invalidate);
                         });
                     else
+                    {
+                        _rerenderQueued = false;
                         Invalidate();
+                    }
                 });
             }
             catch (InvalidOperationException)
