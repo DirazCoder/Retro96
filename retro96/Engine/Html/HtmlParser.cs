@@ -457,6 +457,13 @@ public static class HtmlParser
             foreach (var s in extraStop.Split(' ', StringSplitOptions.RemoveEmptyEntries))
                 stops.Add(s);
 
+            // Nothing to close in this scope: pop nothing, or a stray <li>/<dd>
+            // would also close every block around it.
+            if (!_open.TakeWhile(e => e.TagName == target ||
+                    !(StopBoundaries.Contains(e.TagName) || stops.Contains(e.TagName)))
+                .Any(e => e.TagName == target))
+                return;
+
             while (_open.Count > 0)
             {
                 var top = _open.Peek();
@@ -473,6 +480,13 @@ public static class HtmlParser
 
         private void PopUpTo(string t1, string t2, string stop)
         {
+            // Nothing to close in this scope: pop nothing, or a stray <li>/<dd>
+            // would also close every block around it.
+            if (!_open.TakeWhile(e => (e.TagName == t1 || e.TagName == t2) ||
+                    !(StopBoundaries.Contains(e.TagName) || e.TagName == stop))
+                .Any(e => (e.TagName == t1 || e.TagName == t2)))
+                return;
+
             while (_open.Count > 0)
             {
                 var top = _open.Peek();
