@@ -104,7 +104,7 @@ public sealed class UserSettings
     public int MarqueeSpeedPercent { get; set; } = 100;
     public TrustMode TrustMode { get; set; } = TrustMode.Medium;
     public bool HostCheckImages { get; set; } = true;
-    public bool DiscardPageStateOnClose { get; set; } = true;
+    public bool DiscardPageStateOnClose { get; set; } = false;
     public bool PluginDevMode { get; set; } = false;
 
     private static string ConfigDirectory =>
