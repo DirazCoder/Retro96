@@ -692,9 +692,12 @@ public sealed class CompositedPageCache : IDisposable
         }
         _rootBox = rootBox;
 
-        RefreshAnimatedImageBoxes(rootBox, document, images);
-        RefreshLaterPassBoxes(rootBox);
-        PruneAndDemoteLayers(rootBox);
+        using (Retro96.DebugLog.Time("rec-refresh"))
+        {
+            RefreshAnimatedImageBoxes(rootBox, document, images);
+            RefreshLaterPassBoxes(rootBox);
+            PruneAndDemoteLayers(rootBox);
+        }
 
         // Root stacking participants, in the renderer's exact order.
         var negative = new List<(LayoutBox Box, int ZIndex, int TreeOrder)>();
@@ -708,23 +711,26 @@ public sealed class CompositedPageCache : IDisposable
 
         SyncChunkList(ordered);
 
-        // Dirty scan.
-        bool baseDirty = BaseNeedsRerecord(rootBox, document);
-        foreach (var chunk in _chunks)
+        using (Retro96.DebugLog.Time("rec-dirty-scan"))
         {
-            if (chunk.Element == null)
+            // Dirty scan.
+            bool baseDirty = BaseNeedsRerecord(rootBox, document);
+            foreach (var chunk in _chunks)
             {
-                chunk.Dirty |= baseDirty;
-                continue;
-            }
-            if (_layers.ContainsKey(chunk.Element)) { chunk.Dirty = false; continue; }
+                if (chunk.Element == null)
+                {
+                    chunk.Dirty |= baseDirty;
+                    continue;
+                }
+                if (_layers.ContainsKey(chunk.Element)) { chunk.Dirty = false; continue; }
 
-            // ABSOLUTE coordinates in the key: a moved chunk re-records
-            // (its picture replays at absolute page coordinates).
-            long key = SubtreeKey(chunk.Owner!, new SKPoint(0f, 0f),
-                hoveredElement, focusedElement);
-            chunk.Dirty = chunk.Picture == null || chunk.Dirty || key != chunk.StyleKey ||
-                          forcedDirtyElements?.Contains(chunk.Element) == true;
+                // ABSOLUTE coordinates in the key: a moved chunk re-records
+                // (its picture replays at absolute page coordinates).
+                long key = SubtreeKey(chunk.Owner!, new SKPoint(0f, 0f),
+                    hoveredElement, focusedElement);
+                chunk.Dirty = chunk.Picture == null || chunk.Dirty || key != chunk.StyleKey ||
+                              forcedDirtyElements?.Contains(chunk.Element) == true;
+            }
         }
 
         // Record dirty chunks; both their old and new bounds are invalid.
@@ -737,8 +743,9 @@ public sealed class CompositedPageCache : IDisposable
             // away the whole page's tiles for the base chunk.
             bool boundsChanged = chunk.Dirty;
             var oldBounds = chunk.Picture != null ? chunk.Bounds : SKRect.Empty;
-            RecordChunk(chunk, rootBox, document, fonts, images,
-                viewportWidth, viewportHeight, hoveredElement, blinkVisible, focusedElement);
+            using (Retro96.DebugLog.Time("rec-chunk"))
+                RecordChunk(chunk, rootBox, document, fonts, images,
+                    viewportWidth, viewportHeight, hoveredElement, blinkVisible, focusedElement);
             _chunksRecorded++;
             if (!boundsChanged) continue;
             if (!oldBounds.IsEmpty) _changedAreas.Add(oldBounds);
@@ -747,7 +754,8 @@ public sealed class CompositedPageCache : IDisposable
         _contentStale = false;
 
         // Rasterize layers whose CONTENT changed (moves do not re-raster).
-        RasterizeChangedLayers(document, fonts, images, hoveredElement, blinkVisible, focusedElement);
+        using (Retro96.DebugLog.Time("rec-layers"))
+            RasterizeChangedLayers(document, fonts, images, hoveredElement, blinkVisible, focusedElement);
 
         _styleRulesRevision = document.StyleRulesRevision;
         _lastBaseExtent = new SKRect(0, 0, rootBox.Width, rootBox.Height);

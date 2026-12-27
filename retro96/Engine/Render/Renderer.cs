@@ -959,8 +959,10 @@ public class Renderer : IDisposable
         var previousDeferred = _deferredStackedBoxes;
         var previousPass = _paintingDeferredStackingEntry;
         var previousOverflowText = _deferredOverflowTextBoxes;
-        var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
-            skipAnimatedContent, skipFixedPositioned);
+        HashSet<LayoutBox> overflowText;
+        using (Retro96.DebugLog.Time("rec-collect-overflow"))
+            overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
+                skipAnimatedContent, skipFixedPositioned);
         try
         {
             _deferredStackedBoxes = new HashSet<LayoutBox>();
@@ -992,10 +994,11 @@ public class Renderer : IDisposable
                 FillPaintFor(pageBackground));
             using var g = new SkiaRenderContext(canvas);
             PaintBodyBackgroundImage(document, images, g, docWidth, docHeight);
-            PaintBoxWithClipAndFixed(g, rootBox, fonts, images, hoveredElement, blinkVisible,
-                focusedElement, skipAnimatedContent: skipAnimatedContent,
-                skipAnimatedImages: skipAnimatedImages,
-                skipFixedPositioned: skipFixedPositioned, negativeParticipants: negative);
+            using (Retro96.DebugLog.Time("rec-paint-boxes"))
+                PaintBoxWithClipAndFixed(g, rootBox, fonts, images, hoveredElement, blinkVisible,
+                    focusedElement, skipAnimatedContent: skipAnimatedContent,
+                    skipAnimatedImages: skipAnimatedImages,
+                    skipFixedPositioned: skipFixedPositioned, negativeParticipants: negative);
 
             // The walk above skips held-back overflow text; paint it now, as
             // PaintStackingContext does, or those words never appear.
