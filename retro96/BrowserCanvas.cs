@@ -230,7 +230,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 // Moves and partial repaints only drop the cached page, so
                 // that counts as stale too.
                 if (FrameIsStale && PublishIsDue())
+                {
                     PublishFrame();
+                    _lastPublishEnded = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
                 // A repaint requested during work() can run before the publish
                 // above and draw the old frame, so every new frame asks again.
                 if (_publisher.CurrentVersion != versionBefore ||
@@ -253,6 +256,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private const double MinPublishIntervalMs = 16;
     private long _lastPublishStarted;
+    private long _lastPublishEnded;
     private System.Threading.Timer? _deferredPublish;
 
     // Publishing every batch floods the UI with paints, which starves its
@@ -260,12 +264,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool PublishIsDue()
     {
         if (_engineThread == null) return true;
-        double sinceMs = System.Diagnostics.Stopwatch.GetElapsedTime(_lastPublishStarted).TotalMilliseconds;
-        if (sinceMs >= MinPublishIntervalMs) return true;
+        // Also leave the engine as long free as the last publish took, so
+        // slow pages can't fill every interval with re-recording.
+        double lastCostMs = System.Diagnostics.Stopwatch.GetElapsedTime(
+            _lastPublishStarted, _lastPublishEnded).TotalMilliseconds;
+        double waitMs = Math.Max(
+            MinPublishIntervalMs -
+                System.Diagnostics.Stopwatch.GetElapsedTime(_lastPublishStarted).TotalMilliseconds,
+            lastCostMs -
+                System.Diagnostics.Stopwatch.GetElapsedTime(_lastPublishEnded).TotalMilliseconds);
+        if (waitMs <= 0) return true;
 
         // An empty batch picks up the stale frame if nothing else runs first.
         _deferredPublish ??= new System.Threading.Timer(_ => RunOnEngine(static () => { }));
-        _deferredPublish.Change((int)Math.Ceiling(MinPublishIntervalMs - sinceMs),
+        _deferredPublish.Change((int)Math.Ceiling(waitMs),
             System.Threading.Timeout.Infinite);
         return false;
     }
