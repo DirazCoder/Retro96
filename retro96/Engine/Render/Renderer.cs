@@ -974,7 +974,7 @@ public class Renderer : IDisposable
         var previousPass = _paintingDeferredStackingEntry;
         var previousOverflowText = _deferredOverflowTextBoxes;
         var overflowText = CollectOverflowTextBoxes(rootBox, blinkVisible,
-            skipAnimatedContent: false, skipFixedPositioned: false);
+            skipAnimatedContent, skipFixedPositioned);
         try
         {
             _deferredStackedBoxes = new HashSet<LayoutBox>();
@@ -1010,6 +1010,11 @@ public class Renderer : IDisposable
                 focusedElement, skipAnimatedContent: skipAnimatedContent,
                 skipAnimatedImages: skipAnimatedImages,
                 skipFixedPositioned: skipFixedPositioned, negativeParticipants: negative);
+
+            // The walk above skips held-back overflow text; paint it now, as
+            // PaintStackingContext does, or those words never appear.
+            foreach (var box in overflowText)
+                PaintContent(g, box, fonts, images, hoveredElement, focusedElement);
         }
         finally
         {
