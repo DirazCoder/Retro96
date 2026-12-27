@@ -27,33 +27,31 @@ internal static class Cscript
     public static (string Output, string Err) Run(string source)
     {
         var path = Path.Combine(Path.GetTempPath(), $"retro96-{Guid.NewGuid():N}.vbs");
+        var outPath = path + ".out";
+        var errPath = path + ".err";
         File.WriteAllText(path, source, Encoding.Unicode);
         try
         {
-            var psi = new ProcessStartInfo(Exe)
+            // //U is documented for output redirected to a file. Reading it
+            // through a .NET pipe came back empty for every script.
+            var psi = new ProcessStartInfo("cmd.exe",
+                $"/d /s /c \"\"{Exe}\" //NoLogo //U //T:10 \"{path}\" > \"{outPath}\" 2> \"{errPath}\"\"")
             {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
                 UseShellExecute = false,
-                StandardOutputEncoding = Encoding.Unicode,
-                StandardErrorEncoding = Encoding.Unicode,
             };
-            foreach (var arg in new[] { "//NoLogo", "//U", "//T:10", path })
-                psi.ArgumentList.Add(arg);
 
             using var process = Process.Start(psi)!;
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
             if (!process.WaitForExit(15_000))
             {
                 process.Kill(entireProcessTree: true);
+                process.WaitForExit();
                 return ("", "timeout");
             }
 
-            var output = stdout.Result.Replace("\r\n", "\n");
+            var output = File.ReadAllText(outPath, Encoding.Unicode).Replace("\r\n", "\n");
             if (output.EndsWith('\n')) output = output[..^1];
 
-            var error = stderr.Result.Trim();
+            var error = File.ReadAllText(errPath, Encoding.Unicode).Trim();
             var match = ErrorLine.Match(error);
             // Some hosts report script errors on stdout instead.
             if (!match.Success && ErrorLine.Match(output) is { Success: true } inOutput)
@@ -71,8 +69,14 @@ internal static class Cscript
         finally
         {
             File.Delete(path);
+            File.Delete(outPath);
+            File.Delete(errPath);
         }
     }
+
+    // Fails once with a clear cause instead of once per case.
+    public static void AssertCapturesOutput() =>
+        Assert.Equal(("ok", "none"), Run("WScript.Echo \"ok\""));
 
     public static string? Compare(string source, string output, string err)
     {
@@ -94,6 +98,7 @@ public sealed partial class VbsDifferentialTests
     [CscriptFact]
     public void CasesMatchCscript()
     {
+        Cscript.AssertCapturesOutput();
         var failures = new List<string>();
         foreach (var source in Cases)
         {
@@ -118,6 +123,7 @@ public sealed partial class VbsRandomDifferentialTests
     [CscriptFact]
     public void RandomProgramsMatchCscript()
     {
+        Cscript.AssertCapturesOutput();
         var failures = new List<string>();
         for (int seed = 1; seed <= 250 && failures.Count < 3; seed++)
         {
