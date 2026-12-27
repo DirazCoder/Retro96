@@ -1,8 +1,10 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Retro96.Engine.Vbs;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace RetroTests;
 
@@ -23,6 +25,10 @@ internal static class Cscript
     // line and description can be compared.
     private static readonly Regex ErrorLine = new(
         @"\((\d+), \d+\) Microsoft VBScript (?:runtime|compilation) error: (.*)");
+
+    // ERROR_VIRUS_INFECTED. Antivirus sometimes flags a generated script and
+    // cscript then refuses to load it. Windows localizes the text.
+    public static readonly string AntivirusBlock = new Win32Exception(225).Message.Trim();
 
     // The two engines name different things after these errors (a variable on
     // one side, its value on the other), so that suffix is not compared.
@@ -125,11 +131,16 @@ public sealed partial class VbsDifferentialTests
 
 public sealed partial class VbsRandomDifferentialTests
 {
+    private readonly ITestOutputHelper _log;
+
+    public VbsRandomDifferentialTests(ITestOutputHelper log) => _log = log;
+
     [CscriptFact]
     public void RandomProgramsMatchCscript()
     {
         Cscript.AssertCapturesOutput();
         var failures = new List<string>();
+        var blockedSeeds = new List<int>();
         for (int seed = 1; seed <= 250 && failures.Count < 3; seed++)
         {
             // The generator can emit "Dim k" twice, which VBScript rejects as
@@ -138,9 +149,16 @@ public sealed partial class VbsRandomDifferentialTests
                 .Replace("Dim a, b, c, d", "Dim a, b, c, d, k");
             var ours = Execute(VbsExecutionTier.Interpreter, source);
             if (ours.Err == "timeout") continue;
-            if (Cscript.Compare(source, ours.Output, ours.Err) is { } diff)
+            if (Cscript.Compare(source, ours.Output, ours.Err) is not { } diff) continue;
+            if (diff.Contains(Cscript.AntivirusBlock))
+                blockedSeeds.Add(seed);
+            else
                 failures.Add($"seed {seed}:\n{diff}");
         }
+        var blocked = $"antivirus blocked seeds: {string.Join(", ", blockedSeeds)}";
+        if (blockedSeeds.Count > 0) _log.WriteLine(blocked);
         Assert.True(failures.Count == 0, string.Join("\n---\n", failures));
+        // A few false positives are tolerable; many would leave nothing compared.
+        Assert.True(blockedSeeds.Count <= 5, blocked);
     }
 }
