@@ -626,12 +626,12 @@ public partial class Form1 : Form
         };
 
         _canvas.Dock = DockStyle.Fill;
-        _canvas.NavigateRequested += OnCanvasNavigateRequested;
+        _canvas.NavigateRequested += url => OnUiThread(() => OnCanvasNavigateRequested(url));
         _canvas.StatusChanged += OnCanvasStatusChanged;
-        _canvas.NewWindowRequested += OpenNewBrowserWindow;
-        _canvas.FrameNavigationRequested += OnFrameNavigationRequested;
-        _canvas.ExternalProtocolRequested += OpenExternalProtocol;
-        _canvas.FormSubmitRequested += OnFormSubmitted;
+        _canvas.NewWindowRequested += url => OnUiThread(() => OpenNewBrowserWindow(url));
+        _canvas.FrameNavigationRequested += request => OnUiThread(() => OnFrameNavigationRequested(request));
+        _canvas.ExternalProtocolRequested += url => OnUiThread(() => OpenExternalProtocol(url));
+        _canvas.FormSubmitRequested += submit => OnUiThread(() => OnFormSubmitted(submit));
 
         // Context-menu navigation hooks
         _canvas.BackRequested += NavigateBack;
@@ -3253,7 +3253,15 @@ public partial class Form1 : Form
             return;
 
         document.VisitedUrls.Add(absoluteUrl);
-        _canvas.ReflowDocument();
+        _canvas.RunEngineWork(_canvas.ReflowDocument);
+    }
+
+    private void OnUiThread(Action action)
+    {
+        if (!InvokeRequired) { action(); return; }
+        if (IsDisposed || !IsHandleCreated) return;
+        try { BeginInvoke(action); }
+        catch (InvalidOperationException) { /* handle torn down under us */ }
     }
 
     private void OnCanvasStatusChanged(string status) =>

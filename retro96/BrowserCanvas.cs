@@ -553,6 +553,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     // Cached content flags (one DOM pass per render instead of three).
     private bool _hasAnimatedImages;
+    private bool _hasBlink;
     private bool _hasMarquee;
 
     // Last viewport the layout tree was actually built at — skips
@@ -718,7 +719,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // Borders are snapped to device pixels while recording, so a
             // picture recorded at another zoom paints them off the grid.
             if (_recordedZoom != EffectiveZoom)
-                InvalidateDisplayLists();
+                RunOnEngine(InvalidateDisplayLists);
             Invalidate();
         };
         _imageRepaintTimer.Tick += (_, _) =>
@@ -15302,6 +15303,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
         }
         _hasAnimatedImages = _imageCache?.HasAnimatedImages ?? false;
+        _hasBlink = hasBlink;
 
         bool needsAnimatedImages = BrowserRuntime.AnimatedImagesEnabled && _hasAnimatedImages;
         bool needsMarquee = BrowserRuntime.MarqueeEnabled && _hasMarquee;
@@ -15351,7 +15353,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void OnAnimationTick(object? sender, EventArgs e)
     {
         bool needsMarquee = BrowserRuntime.MarqueeEnabled && _hasMarquee;
-        bool needsBlink = BrowserRuntime.BlinkEnabled && HasEnabledBlinkContent();
+        bool needsBlink = BrowserRuntime.BlinkEnabled && _hasBlink;
         bool needsImages = BrowserRuntime.AnimatedImagesEnabled && _hasAnimatedImages;
         if (!(needsMarquee || needsBlink || needsImages))
             return;
@@ -15401,25 +15403,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!queued) _animationPublishQueued = false;
     }
 
-    private bool HasEnabledBlinkContent()
-    {
-        if (!BrowserRuntime.BlinkEnabled) return false;
-        if (_document != null && _document.ElementDescendants().Any(e => e.TagName == "blink"))
-            return true;
-        foreach (var (_, frame) in _frames)
-        {
-            if (ContainsBlink(frame)) return true;
-        }
-        return false;
-    }
-
-    private static bool ContainsBlink(FrameView view)
-    {
-        if (view.Document.ElementDescendants().Any(e => e.TagName == "blink"))
-            return true;
-        return view.ChildFrames.Any(pair => ContainsBlink(pair.View));
-    }
-
     private void OnBlinkTick(object? sender, EventArgs e)
     {
         if (!BrowserRuntime.BlinkEnabled)
@@ -15430,20 +15413,22 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         _blinkVisible = !_blinkVisible;
 
-        // blendTrans/revealTrans fade frames ride the same clock: advance
-        // the document's transition state and repaint while any are live.
-        if (_document != null && _document.ActiveTransitions.Count > 0)
-        {
-            _document.TickTransitions(500);
-            _framePublishedForCurrentLists = false;
-            Invalidate();
-            if (_document.ActiveTransitions.Count == 0)
-                RequestRerender();   // final frame paints normally
-        }
+        RunOnEngine(TickTransitions);
 
         // The cached page picture intentionally excludes blink subtrees.
         // Blink visibility is baked into the published pictures.
         PublishAnimationFrame();
+    }
+
+    // blendTrans/revealTrans fade frames ride the blink clock: advance the
+    // document's transition state and repaint while any are live.
+    private void TickTransitions()
+    {
+        if (_document == null || _document.ActiveTransitions.Count == 0) return;
+        _document.TickTransitions(500);
+        _framePublishedForCurrentLists = false;
+        if (_document.ActiveTransitions.Count == 0)
+            RequestRerender();   // final frame paints normally
     }
 
     // The text caret is drawn in OnPaintSurface from Environment.TickCount, so making
@@ -15452,6 +15437,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void OnCaretTick(object? sender, EventArgs e)
     {
         // The caret timer only applies to editable fields.
+        if (_focusedInput == null) return;
+        RunOnEngine(InvalidateCaret);
+    }
+
+    private void InvalidateCaret()
+    {
         if (_focusedInput == null || _rootBox == null || !IsEditableField(_focusedInput))
             return;
         var box = FindBoxForElement(_rootBox, _focusedInput);
@@ -15463,7 +15454,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             Math.Max(1, (int)Math.Ceiling(br.Width * EffectiveZoom)),
             Math.Max(1, (int)Math.Ceiling(br.Height * EffectiveZoom)));
         r.Inflate(2, 2);
-        Invalidate(r);
+        if (!InvokeRequired) { Invalidate(r); return; }
+        try { BeginInvoke(() => Invalidate(r)); }
+        catch (InvalidOperationException) { /* handle torn down under us */ }
     }
 
     /// <summary>Disposes a frame view and its nested child views.</summary>
@@ -15491,8 +15484,19 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // The WinForms timer is a UI-side SCHEDULING HINT: the engine work
         // (interpreter ticks, reflow flush, status read) runs on the engine
         // thread via RunOnEngine; the UI thread only owns the timer itself.
-        RunOnEngine(RunJsTimerTick);
+        // The interval is shorter than a slow batch, so without this the
+        // queue grows without bound and input batches wait behind it.
+        if (_jsTickQueued) return;
+        _jsTickQueued = true;
+        bool queued = RunOnEngine(() =>
+        {
+            _jsTickQueued = false;
+            RunJsTimerTick();
+        });
+        if (!queued) _jsTickQueued = false;
     }
+
+    private volatile bool _jsTickQueued;
 
     /// <summary>Engine-side body of the JS timer tick. Runs on the engine
     /// thread once AttachEngineThread installed the dispatcher; inline in
@@ -16553,12 +16557,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         GetRootCompositor()?.NoteRestyle(element);
     }
 
-    public void RequestRerender()
+    // Display lists belong to the engine thread; disposing them from the UI
+    // thread races a batch that is recording or wrapping them.
+    public void RequestRerender() => RunOnEngine(RerenderOnEngine);
+
+    private void RerenderOnEngine()
     {
         InvalidateDisplayLists();
         if (_rerenderQueued)
         {
-            Invalidate();
+            InvalidateFromBatch();
             return;
         }
         _rerenderQueued = true;
