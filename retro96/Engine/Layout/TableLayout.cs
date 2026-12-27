@@ -845,7 +845,7 @@ public static class TableLayout
                 $"cellStyle.TextAlign={cellStyle.TextAlign} OwnTextAlign={cellStyle.OwnTextAlign}");
         }
 
-        if (styleOverride == null && cell.Element != null &&
+        if (styleOverride == null && cell.Element != null && cell.Element.TagName != "th" &&
             !cell.Element.HasAttr("align") && !cellStyle.OwnTextAlign)
         {
             cellStyle = cellStyle.Clone();
