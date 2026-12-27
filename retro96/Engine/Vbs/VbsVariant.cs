@@ -11,60 +11,98 @@ public enum VbVarType
 }
 
 /// <summary>
-/// The single VBScript Variant type. One subtype + one boxed payload.
-/// All coercion/Null/Empty semantics live here; see VbsOps for the operators.
+/// The single VBScript Variant type. One subtype tag, one inline numeric
+/// payload and one boxed payload: Byte/Boolean/Integer/Long live in the
+/// 64-bit <c>_raw</c> word, Single/Double live in it as exact IEEE bits
+/// (a Single is stored as its lossless double widening), and Currency,
+/// Date, String, Object, Error and Array keep the boxed reference. Numbers
+/// therefore never allocate. All coercion/Null/Empty semantics live here;
+/// see VbsOps for the operators. <c>default</c> is Empty.
 /// </summary>
 public readonly struct VbsVariant
 {
     public VbVarType Type { get; }
+    private readonly long _raw;
     private readonly object? _box;
 
-    private VbsVariant(VbVarType type, object? box)
+    private VbsVariant(VbVarType type, long raw, object? box)
     {
         Type = type;
+        _raw = raw;
         _box = box;
     }
 
     public static readonly VbsVariant Empty = default;
-    public static readonly VbsVariant Null = new(VbVarType.Null, null);
-    public static readonly VbsVariant Nothing = new(VbVarType.Object, null);
+    public static readonly VbsVariant Null = new(VbVarType.Null, 0, null);
+    public static readonly VbsVariant Nothing = new(VbVarType.Object, 0, null);
 
     // ── Factories ──────────────────────────────────────────────────────────
 
-    public static VbsVariant Of(bool v) => new(VbVarType.Boolean, v);
-    public static VbsVariant Of(byte v) => new(VbVarType.Byte, v);
-    public static VbsVariant Of(short v) => new(VbVarType.Integer, v);
+    public static VbsVariant Of(bool v) => new(VbVarType.Boolean, v ? 1 : 0, null);
+    public static VbsVariant Of(byte v) => new(VbVarType.Byte, v, null);
+    public static VbsVariant Of(short v) => new(VbVarType.Integer, v, null);
     public static VbsVariant Of(int v) => FromLong(v);
     public static VbsVariant Of(long v) => FromLong(v);
-    public static VbsVariant Of(float v) => new(VbVarType.Single, v);
-    public static VbsVariant Of(double v) => new(VbVarType.Double, v);
-    public static VbsVariant Of(decimal v) => new(VbVarType.Currency, v);
-    public static VbsVariant Of(string v) => new(VbVarType.String, v ?? "");
-    public static VbsVariant Of(DateTime v) => new(VbVarType.Date, v);
-    public static VbsVariant Of(IVbsDispatchObject? v) => new(VbVarType.Object, v);
-    public static VbsVariant Of(VbsArray v) => new(VbVarType.Array, v);
+    public static VbsVariant Of(float v) =>
+        new(VbVarType.Single, BitConverter.DoubleToInt64Bits(v), null);
+    public static VbsVariant Of(double v) =>
+        new(VbVarType.Double, BitConverter.DoubleToInt64Bits(v), null);
+    public static VbsVariant Of(decimal v) => new(VbVarType.Currency, 0, v);
+    public static VbsVariant Of(string v) => new(VbVarType.String, 0, v ?? "");
+    public static VbsVariant Of(DateTime v) => new(VbVarType.Date, 0, v);
+    public static VbsVariant Of(IVbsDispatchObject? v) => new(VbVarType.Object, 0, v);
+    public static VbsVariant Of(VbsArray v) => new(VbVarType.Array, 0, v);
 
     /// <summary>Integer -> Integer subtype if it fits, else Long; beyond Long -> Overflow.</summary>
     public static VbsVariant FromLong(long v)
     {
-        if (v is >= short.MinValue and <= short.MaxValue) return new(VbVarType.Integer, (short)v);
-        if (v is >= int.MinValue and <= int.MaxValue) return new(VbVarType.Long, (int)v);
+        if (v is >= short.MinValue and <= short.MaxValue) return new(VbVarType.Integer, v, null);
+        if (v is >= int.MinValue and <= int.MaxValue) return new(VbVarType.Long, v, null);
         throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow");
     }
 
+    // ── Raw payload access (internal fast paths) ──────────────────────────
+
+    /// <summary>Inline payload: integral value (Byte/Boolean/Integer/Long)
+    /// or exact IEEE bits (Single as widened double / Double).</summary>
+    internal long Raw => _raw;
+
+    /// <summary>The Single/Double payload as a double (Single arrives as its
+    /// exact widening).</summary>
+    internal double RawDouble => BitConverter.Int64BitsToDouble(_raw);
+
+    /// <summary>True for the subtypes whose value is an integer in <c>Raw</c>
+    /// (Empty counts as 0, Boolean as 0/-1 is stored as 0/1).</summary>
+    internal bool HasIntegralRaw =>
+        Type is VbVarType.Empty or VbVarType.Boolean or VbVarType.Byte
+            or VbVarType.Integer or VbVarType.Long;
+
+    /// <summary>Exact IEEE payload present (Single/Double).</summary>
+    internal bool HasDoubleRaw => Type is VbVarType.Single or VbVarType.Double;
+
+    internal static VbsVariant FromRawDouble(double v) =>
+        new(VbVarType.Double, BitConverter.DoubleToInt64Bits(v), null);
+
+    /// <summary>Long value of an integral subtype WITHOUT checks — callers
+    /// must have verified HasIntegralRaw. Boolean reads as 0/1 here; the
+    /// math-visible -1/0 conversion happens in the operator layer.</summary>
+    internal long MathIntegralValue() =>
+        Type == VbVarType.Boolean ? (_raw != 0 ? -1 : 0) : _raw;
+
     // ── Typed getters (internal fast paths) ───────────────────────────────
 
-    public bool AsBoolean() => Type == VbVarType.Boolean && _box is bool b ? b
+    public bool AsBoolean() => Type == VbVarType.Boolean
+        ? _raw != 0
         : throw new InvalidOperationException($"Variant is not a Boolean ({Type}).");
-    public byte AsByte() => Type == VbVarType.Byte && _box is byte b ? b
+    public byte AsByte() => Type == VbVarType.Byte ? (byte)_raw
         : throw new InvalidOperationException($"Variant is not a Byte ({Type}).");
-    public short AsInt16() => Type == VbVarType.Integer && _box is short s ? s
+    public short AsInt16() => Type == VbVarType.Integer ? (short)_raw
         : throw new InvalidOperationException($"Variant is not an Integer ({Type}).");
-    public int AsInt32() => Type == VbVarType.Long && _box is int i ? i
+    public int AsInt32() => Type == VbVarType.Long ? (int)_raw
         : throw new InvalidOperationException($"Variant is not a Long ({Type}).");
-    public float AsSingle() => Type == VbVarType.Single && _box is float f ? f
+    public float AsSingle() => Type == VbVarType.Single ? (float)RawDouble
         : throw new InvalidOperationException($"Variant is not a Single ({Type}).");
-    public double AsDouble() => Type == VbVarType.Double && _box is double d ? d
+    public double AsDouble() => Type == VbVarType.Double ? RawDouble
         : throw new InvalidOperationException($"Variant is not a Double ({Type}).");
     public decimal AsDecimal() => Type == VbVarType.Currency && _box is decimal m ? m
         : throw new InvalidOperationException($"Variant is not a Currency ({Type}).");
@@ -104,12 +142,12 @@ public readonly struct VbsVariant
         switch (Type)
         {
             case VbVarType.Empty: return 0;
-            case VbVarType.Boolean: return (bool)_box! ? -1 : 0;
-            case VbVarType.Byte: return (byte)_box!;
-            case VbVarType.Integer: return (short)_box!;
-            case VbVarType.Long: return (int)_box!;
-            case VbVarType.Single: return (float)_box!;
-            case VbVarType.Double: return (double)_box!;
+            case VbVarType.Boolean: return _raw != 0 ? -1 : 0;
+            case VbVarType.Byte: return _raw;
+            case VbVarType.Integer: return _raw;
+            case VbVarType.Long: return _raw;
+            case VbVarType.Single:
+            case VbVarType.Double: return RawDouble;
             case VbVarType.Currency: return (double)(decimal)_box!;
             case VbVarType.Date: return ((DateTime)_box!).ToOADate();
             case VbVarType.String:
@@ -135,10 +173,10 @@ public readonly struct VbsVariant
         switch (Type)
         {
             case VbVarType.Empty: return 0;
-            case VbVarType.Boolean: return (bool)_box! ? -1 : 0;
-            case VbVarType.Byte: return (byte)_box!;
-            case VbVarType.Integer: return (short)_box!;
-            case VbVarType.Long: return (int)_box!;
+            case VbVarType.Boolean: return _raw != 0 ? -1 : 0;
+            case VbVarType.Byte: return _raw;
+            case VbVarType.Integer: return _raw;
+            case VbVarType.Long: return _raw;
         }
         double d = ToDoubleMath();
         if (double.IsNaN(d))
@@ -153,10 +191,10 @@ public readonly struct VbsVariant
     internal long IntegralValue() => Type switch
     {
         VbVarType.Empty => 0,
-        VbVarType.Boolean => (bool)_box! ? -1 : 0,
-        VbVarType.Byte => (byte)_box!,
-        VbVarType.Integer => (short)_box!,
-        VbVarType.Long => (int)_box!,
+        VbVarType.Boolean => _raw != 0 ? -1 : 0,
+        VbVarType.Byte => _raw,
+        VbVarType.Integer => _raw,
+        VbVarType.Long => _raw,
         _ => throw new VbsRuntimeException(VbsErrorNumbers.TypeMismatch, "Type mismatch")
     };
 
@@ -224,7 +262,7 @@ public readonly struct VbsVariant
     {
         switch (Type)
         {
-            case VbVarType.Boolean: return (bool)_box!;
+            case VbVarType.Boolean: return _raw != 0;
             case VbVarType.Empty: return false;
             case VbVarType.Null:
                 throw new VbsRuntimeException(VbsErrorNumbers.InvalidUseOfNull,
@@ -232,8 +270,10 @@ public readonly struct VbsVariant
             case VbVarType.Byte:
             case VbVarType.Integer:
             case VbVarType.Long:
+                return _raw != 0;
             case VbVarType.Single:
             case VbVarType.Double:
+                return RawDouble != 0;
             case VbVarType.Currency:
             case VbVarType.Date:
                 return ToDoubleMath() != 0;
@@ -269,12 +309,12 @@ public readonly struct VbsVariant
             case VbVarType.Null:
                 throw new VbsRuntimeException(VbsErrorNumbers.InvalidUseOfNull,
                     "Invalid use of Null");
-            case VbVarType.Boolean: return (bool)_box! ? "True" : "False";
-            case VbVarType.Byte: return ((byte)_box!).ToString(CultureInfo.InvariantCulture);
-            case VbVarType.Integer: return ((short)_box!).ToString(CultureInfo.InvariantCulture);
-            case VbVarType.Long: return ((int)_box!).ToString(CultureInfo.InvariantCulture);
-            case VbVarType.Single: return FormatNumberClassic((float)_box!);
-            case VbVarType.Double: return FormatNumberClassic((double)_box!);
+            case VbVarType.Boolean: return _raw != 0 ? "True" : "False";
+            case VbVarType.Byte: return ((byte)_raw).ToString(CultureInfo.InvariantCulture);
+            case VbVarType.Integer: return ((short)_raw).ToString(CultureInfo.InvariantCulture);
+            case VbVarType.Long: return ((int)_raw).ToString(CultureInfo.InvariantCulture);
+            case VbVarType.Single: return FormatNumberClassic((float)RawDouble);
+            case VbVarType.Double: return FormatNumberClassic(RawDouble);
             case VbVarType.Currency:
                 return ((decimal)_box!).ToString("0.####", CultureInfo.InvariantCulture);
             case VbVarType.Date: return VbsDateUtil.FormatDateCStr((DateTime)_box!);
@@ -472,6 +512,12 @@ public static class VbsOps
 
     public static VbsVariant Add(VbsVariant l, VbsVariant r)
     {
+        // Fast integral path: both operands integral subtypes (the dominant
+        // hot-loop shape) — checked long arithmetic with promotion, exactly
+        // the IntegralOp rules, without touching the general switch.
+        if (l.IsIntegralSubtype && r.IsIntegralSubtype)
+            return IntegralAdd(l, r);
+
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
 
         if (l.Type == VbVarType.Date || r.Type == VbVarType.Date)
@@ -500,11 +546,14 @@ public static class VbsOps
             return VbsVariant.Of(l.ToDoubleMath() + r.ToDoubleMath());
         if (l.Type == VbVarType.Single || r.Type == VbVarType.Single)
             return VbsVariant.Of((float)l.ToDoubleMath() + (float)r.ToDoubleMath());
-        return IntegralOp(l, r, (a, b) => a + b);
+        return IntegralAdd(l, r);
     }
 
     public static VbsVariant Subtract(VbsVariant l, VbsVariant r)
     {
+        if (l.IsIntegralSubtype && r.IsIntegralSubtype)
+            return IntegralSub(l, r);
+
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
 
         if (l.Type == VbVarType.Date && r.Type == VbVarType.Date)
@@ -521,11 +570,14 @@ public static class VbsOps
             return VbsVariant.Of(l.ToDoubleMath() - r.ToDoubleMath());
         if (l.Type == VbVarType.Single || r.Type == VbVarType.Single)
             return VbsVariant.Of((float)l.ToDoubleMath() - (float)r.ToDoubleMath());
-        return IntegralOp(l, r, (a, b) => a - b);
+        return IntegralSub(l, r);
     }
 
     public static VbsVariant Multiply(VbsVariant l, VbsVariant r)
     {
+        if (l.IsIntegralSubtype && r.IsIntegralSubtype)
+            return IntegralMul(l, r);
+
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
         if (l.Type == VbVarType.Currency || r.Type == VbVarType.Currency)
             return Cur(l.AsDecimalMath() * r.AsDecimalMath());
@@ -534,7 +586,7 @@ public static class VbsOps
             return VbsVariant.Of(l.ToDoubleMath() * r.ToDoubleMath());
         if (l.Type == VbVarType.Single || r.Type == VbVarType.Single)
             return VbsVariant.Of((float)l.ToDoubleMath() * (float)r.ToDoubleMath());
-        return IntegralOp(l, r, (a, b) => a * b);
+        return IntegralMul(l, r);
     }
 
     /// <summary>" / " — always floating point: Single if both Single-ish,
@@ -568,7 +620,17 @@ public static class VbsOps
     public static VbsVariant IntDivide(VbsVariant l, VbsVariant r)
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
-        long a = l.ToLongMath(), b = r.ToLongMath();
+        long a, b;
+        if (l.IsIntegralSubtype && r.IsIntegralSubtype)
+        {
+            a = l.MathIntegralValue();
+            b = r.MathIntegralValue();
+        }
+        else
+        {
+            a = l.ToLongMath();
+            b = r.ToLongMath();
+        }
         if (b == 0)
             throw new VbsRuntimeException(VbsErrorNumbers.DivisionByZero, "Division by zero");
         return FromLong(a / b);
@@ -578,7 +640,17 @@ public static class VbsOps
     public static VbsVariant Modulo(VbsVariant l, VbsVariant r)
     {
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
-        long a = l.ToLongMath(), b = r.ToLongMath();
+        long a, b;
+        if (l.IsIntegralSubtype && r.IsIntegralSubtype)
+        {
+            a = l.MathIntegralValue();
+            b = r.MathIntegralValue();
+        }
+        else
+        {
+            a = l.ToLongMath();
+            b = r.ToLongMath();
+        }
         if (b == 0)
             throw new VbsRuntimeException(VbsErrorNumbers.DivisionByZero, "Division by zero");
         return FromLong(a % b);
@@ -612,7 +684,21 @@ public static class VbsOps
         if (l.Type == VbVarType.Null || r.Type == VbVarType.Null) return VbsVariant.Null;
 
         int cmp;
-        if (l.Type == VbVarType.String && r.Type == VbVarType.String)
+        // Fast numeric path: both integral, or both raw-double — the shapes
+        // every hot loop comparison takes.
+        if (l.IsIntegralSubtype && r.IsIntegralSubtype)
+        {
+            long a = l.MathIntegralValue(), b = r.MathIntegralValue();
+            cmp = a < b ? -1 : a > b ? 1 : 0;
+        }
+        else if (l.HasDoubleRaw && r.HasDoubleRaw)
+        {
+            double a = l.RawDouble, b = r.RawDouble;
+            if (double.IsNaN(a) || double.IsNaN(b))
+                return VbsVariant.Of(op == "<>");
+            cmp = a < b ? -1 : a > b ? 1 : 0;
+        }
+        else if (l.Type == VbVarType.String && r.Type == VbVarType.String)
             cmp = string.CompareOrdinal(l.AsString(), r.AsString());
         else if (l.Type == VbVarType.Date && r.Type == VbVarType.Date)
             cmp = DateTime.Compare(l.AsDateTime(), r.AsDateTime());
@@ -722,10 +808,28 @@ public static class VbsOps
 
     // ── Internals ──────────────────────────────────────────────────────────
 
-    private static VbsVariant IntegralOp(VbsVariant l, VbsVariant r, Func<long, long, long> op)
+    private static VbsVariant IntegralAdd(VbsVariant l, VbsVariant r)
     {
         long result;
-        try { result = checked(op(l.IntegralValue(), r.IntegralValue())); }
+        try { result = checked(l.IntegralValue() + r.IntegralValue()); }
+        catch (OverflowException)
+        { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
+        return FromLong(result);
+    }
+
+    private static VbsVariant IntegralSub(VbsVariant l, VbsVariant r)
+    {
+        long result;
+        try { result = checked(l.IntegralValue() - r.IntegralValue()); }
+        catch (OverflowException)
+        { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
+        return FromLong(result);
+    }
+
+    private static VbsVariant IntegralMul(VbsVariant l, VbsVariant r)
+    {
+        long result;
+        try { result = checked(l.IntegralValue() * r.IntegralValue()); }
         catch (OverflowException)
         { throw new VbsRuntimeException(VbsErrorNumbers.Overflow, "Overflow"); }
         return FromLong(result);
