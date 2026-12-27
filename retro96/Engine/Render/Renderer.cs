@@ -167,8 +167,8 @@ public class Renderer : IDisposable
         private const char LegacyBulletMarker = '\uE000';
         private static readonly SKSamplingOptions LinearSampling =
             new(SKFilterMode.Linear, SKMipmapMode.Linear);
-        private static readonly SKSamplingOptions CubicSampling =
-            new(SKCubicResampler.Mitchell);
+        private static readonly SKSamplingOptions NearestSampling =
+            new(SKFilterMode.Nearest, SKMipmapMode.None);
 
         public SKCanvas Canvas { get; }
         private readonly GRContext? _gpuContext;
@@ -257,9 +257,13 @@ public class Renderer : IDisposable
                                                    float destinationWidth, float destinationHeight)
         {
             var matrix = Canvas.TotalMatrix;
-            float scaleX = Math.Abs(matrix.ScaleX) * destinationWidth / Math.Max(1f, sourceWidth);
-            float scaleY = Math.Abs(matrix.ScaleY) * destinationHeight / Math.Max(1f, sourceHeight);
-            return scaleX > 1f || scaleY > 1f ? CubicSampling : LinearSampling;
+            // Pictures are recorded at 1x and zoomed on replay, so the matrix
+            // alone misses the page zoom. Max avoids counting it twice.
+            float scaleX = Math.Max(Math.Abs(matrix.ScaleX), DeviceScale) * destinationWidth / Math.Max(1f, sourceWidth);
+            float scaleY = Math.Max(Math.Abs(matrix.ScaleY), DeviceScale) * destinationHeight / Math.Max(1f, sourceHeight);
+            // Hard pixels at native size and up, as 90s browsers did; shrunk
+            // images stay filtered so they don't alias.
+            return scaleX >= 0.999f || scaleY >= 0.999f ? NearestSampling : LinearSampling;
         }
 
         public void DrawImageNearest(Image image, float x, float y, float width, float height)
@@ -272,8 +276,7 @@ public class Renderer : IDisposable
                     GetImageSampling(raster.Width, raster.Height, width, height));
                 return;
             }
-            DrawImage(image, x, y, width, height,
-                new SKSamplingOptions(SKFilterMode.Nearest, SKMipmapMode.None));
+            DrawImage(image, x, y, width, height, NearestSampling);
         }
 
         public void DrawString(string? text, Font font, SKPaint paint, float x, float y,
