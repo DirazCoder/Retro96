@@ -4273,7 +4273,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     new SKSize(size.Width, size.Height),
                     view.Scroll.X, view.Scroll.Y,
                     view.ScrollingEnabled,
-                    view.FrameBorder));
+                    view.FrameBorder)
+                {
+                    Scrollbars = GetFrameScrollMetrics(box, view)
+                });
             }
 
             // Fixed layer: recorded without scroll, replayed by the UI at
@@ -4736,11 +4739,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             RecordFrameTree(canvas, child, depth + 1);
             canvas.RestoreToCount(state);
 
+            using var g = Graphics.FromCanvas(canvas);
+            PaintFrameScrollbars(g, rect, child.Scroll, GetFrameScrollMetrics(box, child));
             if (child.FrameBorder)
-            {
-                using var g = Graphics.FromCanvas(canvas);
                 PaintFrameBorder(g, rect);
-            }
         }
     }
 
@@ -5368,11 +5370,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 canvas.RestoreToCount(contentState);
             }
 
+            var frameRect = new RectangleF(0, 0, frameBox.Width, frameBox.Height);
+            using var g = Graphics.FromCanvas(canvas);
+            PaintFrameScrollbars(g, frameRect, new PointF(layer.ScrollX, layer.ScrollY), layer.Scrollbars);
             if (layer.HasBorder)
-            {
-                using var g = Graphics.FromCanvas(canvas);
-                PaintFrameBorder(g, new RectangleF(0, 0, frameBox.Width, frameBox.Height));
-            }
+                PaintFrameBorder(g, frameRect);
         }
         finally
         {
@@ -5494,7 +5496,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             g.SetClip(visible, CombineMode.Intersect);
             if (_selAnchor != null && _selFocus != null && ReferenceEquals(_selectionFrame, view))
                 PaintFrameSelectionOverlay(g, frameBox, view, destRect);
-            PaintFrameScrollbars(g, destRect, view, frameBox);
+            PaintFrameScrollbars(g, destRect, view.Scroll, GetFrameScrollMetrics(frameBox, view));
             if (view.FrameBorder) PaintFrameBorder(g, destRect);
             PaintFocusedFrameFieldOverlayRecursive(g, destRect, view);
         }
@@ -13434,7 +13436,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return (width, height);
     }
 
-    private readonly record struct FrameScrollMetrics(
+    internal readonly record struct FrameScrollMetrics(
         bool Vertical,
         bool Horizontal,
         float ViewportWidth,
@@ -13610,9 +13612,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
-    private void PaintFrameScrollbars(Graphics g, RectangleF destRect, FrameView view, LayoutBox frameBox)
+    private void PaintFrameScrollbars(Graphics g, RectangleF destRect, PointF scroll, FrameScrollMetrics metrics)
     {
-        var metrics = GetFrameScrollMetrics(frameBox, view);
         if (!metrics.Vertical && !metrics.Horizontal) return;
 
         int state = g.Save();
@@ -13620,13 +13621,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (metrics.Vertical)
         {
             var rect = GetFrameVerticalScrollbarRect(destRect, metrics);
-            PaintFrameScrollbar(g, rect, true, view.Scroll.Y, metrics.MaxScrollY,
+            PaintFrameScrollbar(g, rect, true, scroll.Y, metrics.MaxScrollY,
                 metrics.VerticalTrackLength, metrics.VerticalThumbLength);
         }
         if (metrics.Horizontal)
         {
             var rect = GetFrameHorizontalScrollbarRect(destRect, metrics);
-            PaintFrameScrollbar(g, rect, false, view.Scroll.X, metrics.MaxScrollX,
+            PaintFrameScrollbar(g, rect, false, scroll.X, metrics.MaxScrollX,
                 metrics.HorizontalTrackLength, metrics.HorizontalThumbLength);
         }
         if (metrics.Vertical && metrics.Horizontal)

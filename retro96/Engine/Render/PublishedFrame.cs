@@ -185,7 +185,10 @@ public sealed class PublishedFrame : IDisposable
         float ScrollX,
         float ScrollY,
         bool ScrollingEnabled,
-        bool HasBorder);
+        bool HasBorder)
+    {
+        internal BrowserCanvas.FrameScrollMetrics Scrollbars { get; init; }
+    }
 
     /// <summary>A per-tick animated region (marquee subtree, GIF, blink
     /// subtree) drawn on top of the root/frame pictures.</summary>
