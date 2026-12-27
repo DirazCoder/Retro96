@@ -176,6 +176,12 @@ public class BrowserCanvas
         Log.Rerenders++;
         return true;
     }
+    public virtual bool TryPatchTextAndColors(DomDocument document, HashSet<DomElement> changed)
+    {
+        // Headless: no cached display list to patch, so take the reflow path.
+        Log.Reflows++;
+        return false;
+    }
     public bool TryUpdateFixedWidthText(
         DomElement element, DomText textNode, string newText, bool awaitingPromotion)
     {
