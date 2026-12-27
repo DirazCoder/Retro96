@@ -543,6 +543,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         _zoomRasterTimer.Tick += (_, _) =>
         {
             _zoomRasterTimer.Stop();
+            // Borders are snapped to device pixels while recording, so a
+            // picture recorded at another zoom paints them off the grid.
+            if (Renderer.DeviceScale != EffectiveZoom)
+                InvalidateDisplayLists();
             Invalidate();
         };
         _imageRepaintTimer.Tick += (_, _) =>
