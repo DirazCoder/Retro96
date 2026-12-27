@@ -8,6 +8,30 @@ using SkiaSharp;
 
 namespace Retro96.Drawing;
 
+/// <summary>
+/// A GrContext is not thread-safe, so a texture may only be released on the
+/// thread that paints with it. Any thread queues here; paint drains.
+/// </summary>
+internal static class GpuRetire
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        IntPtr, System.Collections.Concurrent.ConcurrentQueue<SKImage>> Pending = new();
+
+    public static void Add(IntPtr context, SKImage? image)
+    {
+        if (image != null)
+            Pending.GetOrAdd(context, _ => new()).Enqueue(image);
+    }
+
+    /// <summary>Call only on the thread that owns <paramref name="context"/>.</summary>
+    public static void Drain(IntPtr context)
+    {
+        if (!Pending.TryGetValue(context, out var queue)) return;
+        while (queue.TryDequeue(out var image))
+            image.Dispose();
+    }
+}
+
 public enum ImageFormat
 {
     Png,
@@ -128,7 +152,7 @@ public abstract class Image : IDisposable
             var image = _skImage ?? throw new InvalidOperationException("Image is empty.");
             var bitmap = SKBitmap.FromImage(image)
                 ?? throw new InvalidOperationException("Could not create a writable bitmap from the image.");
-            _gpuImage?.Dispose();
+            GpuRetire.Add(_gpuContextHandle, _gpuImage);
             _gpuImage = null;
             _gpuContextHandle = IntPtr.Zero;
             _skImage.Dispose();
@@ -157,7 +181,7 @@ public abstract class Image : IDisposable
                 return _gpuImage;
             }
 
-            _gpuImage?.Dispose();
+            GpuRetire.Add(_gpuContextHandle, _gpuImage);
             _gpuImage = null;
             _gpuContextHandle = IntPtr.Zero;
 
@@ -200,7 +224,7 @@ public abstract class Image : IDisposable
     {
         lock (_imageLock)
         {
-            _gpuImage?.Dispose();
+            GpuRetire.Add(_gpuContextHandle, _gpuImage);
             _gpuImage = null;
             _gpuContextHandle = IntPtr.Zero;
             _skImage?.Dispose();
@@ -212,7 +236,7 @@ public abstract class Image : IDisposable
     {
         lock (_imageLock)
         {
-            _gpuImage?.Dispose();
+            GpuRetire.Add(_gpuContextHandle, _gpuImage);
             _gpuImage = null;
             _gpuContextHandle = IntPtr.Zero;
             _skImage?.Dispose();

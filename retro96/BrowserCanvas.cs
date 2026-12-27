@@ -99,10 +99,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Tiles kept beyond the visible ones, so that scrolling back is free.
     private const int TileMargin = 2;
 
-    private sealed class RasterizedDisplayList(float zoom) : IDisposable
+    // The engine discards tiles while the UI draws them, so the map is
+    // concurrent and the textures are released through GpuRetire.
+    private sealed class RasterizedDisplayList(float zoom, IntPtr context) : IDisposable
     {
         public float Zoom { get; } = zoom;
-        public Dictionary<(int Column, int Row), SKImage> Tiles { get; } = new();
+        public System.Collections.Concurrent.ConcurrentDictionary<(int Column, int Row), SKImage> Tiles { get; } = new();
+
+        public void Retire((int Column, int Row) key)
+        {
+            if (Tiles.TryRemove(key, out var stale))
+                GpuRetire.Add(context, stale);
+        }
 
         public void Discard(IReadOnlyList<RectangleF> areas)
         {
@@ -111,16 +119,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 var bounds = new RectangleF(key.Column * side, key.Row * side, side, side);
                 if (!areas.Any(bounds.IntersectsWith)) continue;
-                Tiles.Remove(key, out var stale);
-                stale!.Dispose();
+                Retire(key);
             }
         }
 
         public void Dispose()
         {
-            foreach (var tile in Tiles.Values)
-                tile.Dispose();
-            Tiles.Clear();
+            foreach (var key in Tiles.Keys)
+                Retire(key);
         }
     }
 
@@ -4567,10 +4573,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool reuseTileZoom)
     {
         // Route through the shared implementation with our instance cache.
-        var rasterized = _rootRasterizedDisplayList;
+        var before = _rootRasterizedDisplayList;
+        var rasterized = before;
         bool result = DrawRasterizedDisplayList(canvas, picture, gpuContext,
             width, height, zoom, reuseTileZoom, ref rasterized);
-        _rootRasterizedDisplayList = rasterized;
+        // The engine can drop the cache mid-paint; don't bring it back, and
+        // don't leave a new one for the finalizer thread to release.
+        if (System.Threading.Interlocked.CompareExchange(
+                ref _rootRasterizedDisplayList, rasterized, before) != before)
+            rasterized?.Dispose();
         return result;
     }
 
@@ -4606,7 +4617,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (rasterized == null || rasterized.Zoom != zoom)
         {
             rasterized?.Dispose();
-            rasterized = new RasterizedDisplayList(zoom);
+            rasterized = new RasterizedDisplayList(zoom, gpuContext.Handle);
         }
         if (!canvas.GetLocalClipBounds(out var visible))
             return true;
@@ -4622,8 +4633,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                      k.Column < firstColumn - TileMargin || k.Column > lastColumn + TileMargin ||
                      k.Row < firstRow - TileMargin || k.Row > lastRow + TileMargin).ToList())
         {
-            rasterized.Tiles.Remove(key, out var stale);
-            stale!.Dispose();
+            rasterized.Retire(key);
         }
 
         for (int row = firstRow; row <= lastRow; row++)
@@ -5021,6 +5031,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         var canvas = e.Surface.Canvas;
         _paintFrameCount++;
         var currentGpuContext = GRContext;
+        if (currentGpuContext != null)
+            GpuRetire.Drain(currentGpuContext.Handle);
 
         int clientW = Math.Max(1, ClientSize.Width);
         int clientH = Math.Max(1, ClientSize.Height);
