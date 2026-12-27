@@ -275,6 +275,23 @@ public class DomDocument : DomNode
 
     internal void MarkStructureChanged() => StructureRevision++;
 
+    private long _baseFontRevision = -1;
+    private bool _hasBaseFont;
+
+    // Cached because single-element style resolution asks once per element.
+    internal bool HasBaseFontElement
+    {
+        get
+        {
+            if (_baseFontRevision != StructureRevision)
+            {
+                _hasBaseFont = ElementDescendants().Any(e => e.TagName == "basefont");
+                _baseFontRevision = StructureRevision;
+            }
+            return _hasBaseFont;
+        }
+    }
+
     internal sealed class IdNameIndex
     {
         /// <summary>lowercased id → elements in document order.</summary>

@@ -1033,6 +1033,8 @@ public static class StyleResolver
         DomElement element, DomDocument document)
     {
         int activeBaseFontSize = 3;
+        if (!document.HasBaseFontElement)
+            return activeBaseFontSize;
         foreach (var candidate in document.ElementDescendants())
         {
             if (ReferenceEquals(candidate, element))
