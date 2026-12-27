@@ -52,7 +52,28 @@ public static class HitTester
             .Select(p => p.child);
     }
 
-    public static DomElement? ElementAt(LayoutBox box, float x, float y) => ElementAtCore(box, x, y, null);
+    // A positive z-index paints over later siblings of its ancestors, so those
+    // boxes are tried before the tree walk. Boxes under a clipping ancestor are
+    // left to the walk, which knows the clip.
+    private static IEnumerable<LayoutBox> Raised(LayoutBox root) =>
+        root.Descendants()
+            .Where(box => box.Element?.Style is { ZIndex: > 0 } style &&
+                style.Position is PositionValue.Absolute or PositionValue.Relative &&
+                !HasClippingAncestor(box))
+            .Reverse()
+            .OrderByDescending(box => box.Element!.Style!.ZIndex);
+
+    private static bool HasClippingAncestor(LayoutBox box)
+    {
+        for (var parent = box.Parent; parent != null; parent = parent.Parent)
+            if ((parent.Element?.Style?.Overflow ?? OverflowValue.Visible) != OverflowValue.Visible)
+                return true;
+        return false;
+    }
+
+    public static DomElement? ElementAt(LayoutBox box, float x, float y) =>
+        Raised(box).Select(raised => ElementAtCore(raised, x, y, null))
+            .FirstOrDefault(hit => hit != null) ?? ElementAtCore(box, x, y, null);
 
     private static DomElement? ElementAtCore(LayoutBox box, float x, float y, RectangleF? clip)
     {
@@ -80,7 +101,9 @@ public static class HitTester
         return box.BorderRect.Contains(x, y) && VisibleAt(clip, x, y) ? box.Element : null;
     }
 
-    public static LayoutBox? DeepestBoxAt(LayoutBox box, float x, float y) => DeepestCore(box, x, y, null);
+    public static LayoutBox? DeepestBoxAt(LayoutBox box, float x, float y) =>
+        Raised(box).Select(raised => DeepestCore(raised, x, y, null))
+            .FirstOrDefault(hit => hit != null) ?? DeepestCore(box, x, y, null);
 
     private static LayoutBox? DeepestCore(LayoutBox box, float x, float y, RectangleF? clip)
     {
@@ -107,7 +130,9 @@ public static class HitTester
         return box.BorderRect.Contains(x, y) && VisibleAt(clip, x, y) ? box : null;
     }
 
-    public static LayoutBox? TextBoxAt(LayoutBox box, float x, float y) => TextCore(box, x, y, null);
+    public static LayoutBox? TextBoxAt(LayoutBox box, float x, float y) =>
+        Raised(box).Select(raised => TextCore(raised, x, y, null))
+            .FirstOrDefault(hit => hit != null) ?? TextCore(box, x, y, null);
 
     private static LayoutBox? TextCore(LayoutBox box, float x, float y, RectangleF? clip)
     {
