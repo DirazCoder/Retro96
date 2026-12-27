@@ -9873,6 +9873,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             FrameView? frameView = null;
             TryFindFrameViewByDocument(doc, out frameView, out _, out frameKey);
 
+            Engine.Layout.LayoutInvalidation.RequireFullLayout(doc);
+
             if (ReferenceEquals(doc, _document) && _rootBox != null)
             {
                 // ROOT CAUSE FIX:

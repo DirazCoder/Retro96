@@ -354,6 +354,11 @@ public static class LayoutInvalidation
                Math.Abs(state.LastViewportHeight - height) > 0.01f;
     }
 
+    /// <summary>Makes the next pass a full rebuild. For restyles that leave
+    /// no dirty marks, which would otherwise return the previous tree.</summary>
+    public static void RequireFullLayout(DomDocument document) =>
+        StateOf(document).LastStyleRulesRevision = -1;
+
     public static bool IsStyleRulesChanged(DomDocument document) =>
         StateOf(document).LastStyleRulesRevision != document.StyleRulesRevision;
 

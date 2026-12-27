@@ -155,14 +155,31 @@ public static class StyleResolver
         return CssParser.MediaQueryListApplies(media, mediaType, viewportWidth, 600f);
     }
 
+    // In ".tip:hover .tip-box" the hovered element is .tip, not the subject,
+    // so hover checks match the selector only up to each :hover compound.
+    private static IEnumerable<CssSelector> HoveredPrefixes(CssSelector selector)
+    {
+        var parts = selector.Parts;
+        for (int i = 0; i < parts.Count; i++)
+        {
+            if (parts[i].Kind != PartType.PseudoClass ||
+                !string.Equals(parts[i].Value, "hover", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            int end = i + 1;
+            while (end < parts.Count && parts[end].Kind is not (PartType.Descendant or
+                       PartType.Child or PartType.AdjacentSibling or PartType.GeneralSibling))
+                end++;
+            yield return new CssSelector(parts.Take(end).ToList());
+        }
+    }
+
     private static HoverRuleEntry CacheHoverRules(
         DomDocument doc, IEnumerable<CssRule> rules, float viewportWidth = 800f)
     {
         var selectors = rules
             .SelectMany(rule => rule.Selectors
-                .Where(selector => selector.Parts.Any(part =>
-                    part.Kind == PartType.PseudoClass &&
-                    part.Value?.Equals("hover", StringComparison.OrdinalIgnoreCase) == true))
+                .SelectMany(HoveredPrefixes)
                 .Select(selector => new HoverSelectorEntry(
                     selector, rule.Declarations.Any(declaration =>
                         !IsPaintOnlyHoverProperty(declaration.Property)))))
