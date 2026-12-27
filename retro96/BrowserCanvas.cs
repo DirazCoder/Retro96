@@ -3995,7 +3995,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         get
         {
             float value = _scrollOffset.X + _gesturePanX;
-            return float.IsFinite(value) ? value : 0f;
+            // Whole device pixels, so the cached page and the live field
+            // overlays round the same way.
+            float zoom = EffectiveZoom;
+            return float.IsFinite(value) ? MathF.Round(value * zoom) / zoom : 0f;
         }
     }
 
@@ -4004,7 +4007,10 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         get
         {
             float value = _scrollOffset.Y + _gesturePanY;
-            return float.IsFinite(value) ? value : 0f;
+            // Whole device pixels, so the cached page and the live field
+            // overlays round the same way.
+            float zoom = EffectiveZoom;
+            return float.IsFinite(value) ? MathF.Round(value * zoom) / zoom : 0f;
         }
     }
 
