@@ -82,14 +82,20 @@ internal static class IncrementalLayout
             return previousRoot;
         }
 
-        // Floats cross block boundaries: band math cannot be replayed
-        // partially.  Conservative gate — no floats anywhere in the tree,
-        // or we rebuild.
-        // The restyle can still be partial.  Only do it when the caller skipped
-        // the document resolve: restyling after one would drop generated content.
-        if (HasFloats(previousRoot))
+        // Has to come first: it can dirty blocks the float check looks at.
+        bool partialRestyle = WillRestyleDirty(document, viewportWidth, viewportHeight);
+        if (partialRestyle)
+            DirtyDependentSiblings(document, body);
+
+        // Floats cross block boundaries, and band math cannot be replayed
+        // partially. One that stays inside an untouched block is safe.
+        bool hasFloats = HasFloats(previousRoot);
+        if (hasFloats &&
+            (!partialRestyle || LayoutInvalidation.GetDirty(body) == LayoutDirtyKind.Self ||
+             !FloatsStayContained(previousRoot, bodyBox)))
         {
-            if (WillRestyleDirty(document, viewportWidth, viewportHeight))
+            // Only restyle when the caller skipped the document resolve.
+            if (partialRestyle)
             {
                 using (Retro96.DebugLog.Time("inc-restyle"))
                     RestyleDirty(document, body, viewportWidth);
@@ -107,8 +113,14 @@ internal static class IncrementalLayout
 
         // 1 ─ incremental style: re-resolve styles for dirty elements (and
         //     descendants, because inheritance flows downward).
+        bool addsFloat;
         using (Retro96.DebugLog.Time("inc-restyle"))
-            RestyleDirty(document, body, viewportWidth);
+            addsFloat = RestyleDirty(document, body, viewportWidth);
+        if (hasFloats && addsFloat)
+        {
+            NoteFallback("floats present");
+            return null;
+        }
 
         // 2 ─ incremental boxes: same code path as a full build, adoption
         //     inside GenerateBoxes, then translation of moved frozen boxes.
@@ -153,7 +165,7 @@ internal static class IncrementalLayout
             LayoutInvalidation.IsStyleRulesChanged(document) ||
             // expression() values are re-evaluated by every document resolve.
             ComputedStyle.ExpressionsEvaluated != 0 ||
-            !StyleResolver.CanResolveSubtrees(document, viewportWidth))
+            !StyleResolver.CanRestyleSubtrees(document, viewportWidth))
             return false;
 
         var bodyBox = document.ElementDescendants()
@@ -164,10 +176,11 @@ internal static class IncrementalLayout
         if (root == null || root.Element != null)
             return false;
 
+        // A dirty subtree that had generated content or counters can change
+        // numbering elsewhere, which only a document resolve redoes.
         return !document.ElementDescendants().Any(e => e.TagName == "frameset" ||
-            e.Style is { } style &&
-                (style.GeneratedBefore != null || style.GeneratedAfter != null ||
-                 style.CounterReset != null || style.CounterIncrement != null));
+            LayoutInvalidation.GetDirty(e) == LayoutDirtyKind.Self &&
+            e.ElementDescendants().Prepend(e).Any(HasGeneratedStyle));
     }
 
     // ── verification (RETRO96_LAYOUT_VERIFY=1) ─────────────────────────
@@ -193,6 +206,8 @@ internal static class IncrementalLayout
         {
             // Force the full path: rules revision bump makes Run() bail.
             document.MarkStyleRulesChanged();
+            // Restyle too, or a stale style would match itself.
+            StyleResolver.Resolve(document, viewportWidth);
             var fullRoot = LayoutEngine.BuildLayoutTree(
                 document, viewportWidth, viewportHeight);
 
@@ -210,6 +225,9 @@ internal static class IncrementalLayout
         }
         finally
         {
+            Retro96.DebugLog.Note(result.Success
+                ? "layout verify: ok"
+                : "layout verify: DIFF " + result.FirstDifference);
             LayoutInvalidation.LastVerification = result;
         }
     }
@@ -267,9 +285,49 @@ internal static class IncrementalLayout
     private static bool HasFloats(LayoutBox root) =>
         root.Descendants().Any(b => b.IsFloated);
 
+    /// <summary>Every float ends inside a table cell or top-level block that
+    /// nothing changed in.</summary>
+    private static bool FloatsStayContained(LayoutBox root, LayoutBox bodyBox) =>
+        root.Descendants().Where(b => b.IsFloated).All(floated =>
+        {
+            for (var block = floated.Parent; block != null && block != bodyBox; block = block.Parent)
+            {
+                if (block.Element != null &&
+                    (block.BoxType == BoxType.TableCell || block.Parent == bodyBox) &&
+                    !LayoutInvalidation.IsSubtreeDirty(block.Element) &&
+                    floated.BorderRect.Bottom <= block.BorderRect.Bottom + 0.5f)
+                    return true;
+            }
+            return false;
+        });
+
+    private static bool IsFloatStyle(DomElement element) =>
+        element.Style is { } style && style.Float != FloatValue.None;
+
+    private static bool HasGeneratedStyle(DomElement element) =>
+        element.Style is { } style &&
+        (style.GeneratedBefore != null || style.GeneratedAfter != null ||
+         style.CounterReset != null || style.CounterIncrement != null);
+
+    private static void DirtyDependentSiblings(DomDocument document, DomElement body)
+    {
+        var changed = body.ElementDescendants()
+            .Where(e => LayoutInvalidation.GetDirty(e) == LayoutDirtyKind.Self &&
+                        StyleResolver.CanAffectSiblings(e, document))
+            .ToList();
+        foreach (var element in changed)
+        {
+            if (element.Parent is not DomElement parent) continue;
+            foreach (var sibling in parent.ElementChildren()
+                         .SkipWhile(child => child != element).Skip(1))
+                LayoutInvalidation.MarkSelfDirty(sibling);
+        }
+    }
+
     // ── style pass ─────────────────────────────────────────────────────
 
-    private static void RestyleDirty(
+    /// <returns>Whether a restyled element may now float.</returns>
+    private static bool RestyleDirty(
         DomDocument document, DomElement body, float viewportWidth)
     {
         // A dirty body feeds everything, so one document resolve covers all of it.
@@ -303,5 +361,14 @@ internal static class IncrementalLayout
             if (!dirty)
                 LayoutInvalidation.MarkSelfDirty(element);
         }
+
+        // A subtree resolve leaves generated content and counters unfilled.
+        if (!resolvedAll && covered.Any(HasGeneratedStyle))
+        {
+            StyleResolver.Resolve(document, viewportWidth);
+            resolvedAll = true;
+        }
+
+        return resolvedAll || covered.Any(IsFloatStyle);
     }
 }

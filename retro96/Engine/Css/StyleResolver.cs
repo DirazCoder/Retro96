@@ -402,6 +402,19 @@ public static class StyleResolver
         !cached.Index.HasSiblingSelectors &&
         doc.TextSizeScale == 1f;
 
+    /// <summary>Like <see cref="CanResolveSubtrees"/>, for a caller that also
+    /// restyles the siblings <see cref="CanAffectSiblings"/> points at.</summary>
+    internal static bool CanRestyleSubtrees(DomDocument doc, float viewportWidth) =>
+        AuthorRuleCache.TryGetValue(doc, out var cached) &&
+        IsAuthorRuleCacheCurrent(doc, cached) &&
+        cached.ViewportWidth.Equals(viewportWidth) &&
+        doc.TextSizeScale == 1f;
+
+    /// <summary>Whether changing this element can restyle a later sibling.</summary>
+    internal static bool CanAffectSiblings(DomElement element, DomDocument document) =>
+        AuthorRuleCache.TryGetValue(document, out var cached) &&
+        cached.Index.CanAffectSiblings(element);
+
     private static void ResolveDocument(
         DomDocument doc, AuthorRuleIndex ruleIndex, float viewportWidth)
     {
@@ -775,6 +788,34 @@ public static class StyleResolver
         }
 
         public bool HasSiblingSelectors => _siblingSelectors.Any();
+
+        // Only the tag is compared: the class or attribute that used to match
+        // may be the very thing that was just removed.
+        public bool CanAffectSiblings(DomElement element)
+        {
+            foreach (var selector in _siblingSelectors)
+            {
+                for (int i = 1; i < selector.Parts.Count; i++)
+                {
+                    if (selector.Parts[i].Kind is not
+                        (PartType.AdjacentSibling or PartType.GeneralSibling))
+                        continue;
+
+                    bool tagMatches = true;
+                    for (int j = i - 1; j >= 0 && selector.Parts[j].Kind is not
+                             (PartType.Descendant or PartType.Child or
+                              PartType.AdjacentSibling or PartType.GeneralSibling); j--)
+                    {
+                        if (selector.Parts[j].Kind == PartType.Type &&
+                            !string.Equals(selector.Parts[j].Value, element.TagName,
+                                StringComparison.OrdinalIgnoreCase))
+                            tagMatches = false;
+                    }
+                    if (tagMatches) return true;
+                }
+            }
+            return false;
+        }
 
         public bool HasSiblingDependentSelector(DomElement element, string newClass)
         {
