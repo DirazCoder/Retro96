@@ -1350,22 +1350,15 @@ public class EngineRegressionTests
             ["Arial", "sans-serif"], size, 400, false, false, 1f, null);
         float adjustedAspect = adjustedFont.SkFont.Metrics.XHeight / adjustedFont.Size;
 
-        var normal = new ComputedStyle
-        {
-            FontFamily = ["Arial", "sans-serif"],
-            FontSize = size
-        };
-        var condensed = normal.Clone();
-        condensed.FontStretch = "condensed";
-        float normalWidth = InlineLayout.MeasureTextWidth("Retro96", normal);
-        float condensedWidth = InlineLayout.MeasureTextWidth("Retro96", condensed);
+        var condensedFont = LayoutHarness.Fonts.ResolveForCss(
+            ["Arial", "sans-serif"], size, 400, false, false, null, "condensed");
 
         Check.That(Math.Abs(adjustedAspect - 1f) < 0.02f,
             "font-size-adjust preserves the requested x-height ratio",
             adjustedAspect.ToString("0.###"));
-        Check.That(condensedWidth < normalWidth,
-            "font-stretch: condensed reduces measured text width",
-            $"normal={normalWidth:0.##}, condensed={condensedWidth:0.##}");
+        Check.That(condensedFont.SkFont.ScaleX == 1f,
+            "font-stretch selects a face instead of squashing glyphs",
+            condensedFont.SkFont.ScaleX.ToString("0.###"));
         Check.Done();
     }
 

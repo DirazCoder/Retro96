@@ -293,7 +293,8 @@ public sealed class Font : IDisposable
     private readonly float _lineHeight;
     private readonly float _ascent;
 
-    public Font(FontFamily family, float size, FontStyle style, GraphicsUnit unit, int weight = 400, bool oblique = false)
+    public Font(FontFamily family, float size, FontStyle style, GraphicsUnit unit, int weight = 400, bool oblique = false,
+                SKFontStyleWidth width = SKFontStyleWidth.Normal)
     {
         if (family == null) throw new ArgumentNullException(nameof(family));
         if (float.IsNaN(size) || size <= 0f) size = 16f;
@@ -318,7 +319,7 @@ public sealed class Font : IDisposable
         // semibold faces when the family provides them.
         var wanted = new SKFontStyle(
             (SKFontStyleWeight)Weight,
-            SKFontStyleWidth.Normal,
+            width,
             italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright);
         var styled = SKTypeface.FromFamilyName(family.Name, wanted);
 

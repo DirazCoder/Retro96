@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using Retro96.Drawing;
+using SkiaSharp;
 using System.Globalization;
 using System.Text;
 
@@ -35,16 +36,15 @@ public class FontCache : IDisposable
         => Resolve(familyList, sizePx, bold ? 700 : 400, italic, false);
 
     public Font Resolve(IEnumerable<string>? familyList, float sizePx, int weight,
-        bool italic, bool oblique = false, float scaleX = 1f)
+        bool italic, bool oblique = false, SKFontStyleWidth width = SKFontStyleWidth.Normal)
     {
         // The Font constructor throws on non-positive or NaN sizes — a
         // stray unresolved style must not take the whole paint down.
         if (float.IsNaN(sizePx) || sizePx <= 0f) sizePx = 16f;
-        if (!float.IsFinite(scaleX) || scaleX <= 0f) scaleX = 1f;
 
         lock (_lock)
         {
-            string key = BuildKey(familyList, sizePx, weight, italic, oblique, scaleX);
+            string key = BuildKey(familyList, sizePx, weight, italic, oblique, width);
             if (_cache.TryGetValue(key, out var cached))
                 return cached;
 
@@ -63,7 +63,7 @@ public class FontCache : IDisposable
                     try
                     {
                         var family = GetOrCreateFamily(trimmed);
-                        font = new Font(family, sizePx, style, GraphicsUnit.Pixel, weight, oblique);
+                        font = new Font(family, sizePx, style, GraphicsUnit.Pixel, weight, oblique, width);
                         break;
                     }
                     catch
@@ -74,8 +74,7 @@ public class FontCache : IDisposable
             }
 
             // Platform default
-            font ??= new Font(FontFamily.GenericSerif, sizePx, style, GraphicsUnit.Pixel, weight, oblique);
-            font.SkFont.ScaleX = scaleX;
+            font ??= new Font(FontFamily.GenericSerif, sizePx, style, GraphicsUnit.Pixel, weight, oblique, width);
 
             if (_disposed)
                 return font;   // cache is gone (shutdown) — hand out an uncached one
@@ -86,9 +85,9 @@ public class FontCache : IDisposable
     }
 
     public Font ResolveForText(IEnumerable<string>? familyList, float sizePx, int weight,
-        bool italic, bool oblique, string text, float scaleX = 1f)
+        bool italic, bool oblique, string text, SKFontStyleWidth width = SKFontStyleWidth.Normal)
     {
-        var font = Resolve(familyList, sizePx, weight, italic, oblique, scaleX);
+        var font = Resolve(familyList, sizePx, weight, italic, oblique, width);
         if (font.SkFont.ContainsGlyphs(text))
             return font;
 
@@ -107,7 +106,7 @@ public class FontCache : IDisposable
             "Sylfaen", "Noto Sans Georgian"
         })
         {
-            var candidate = Resolve([fallback], sizePx, weight, italic, oblique, scaleX);
+            var candidate = Resolve([fallback], sizePx, weight, italic, oblique, width);
             if (candidate.SkFont.ContainsGlyphs(text))
                 return candidate;
         }
@@ -119,10 +118,10 @@ public class FontCache : IDisposable
         bool italic, bool oblique, float? fontSizeAdjust, string? fontStretch,
         string? text = null)
     {
-        float scaleX = FontStretchScale(fontStretch);
+        var width = FontStretchWidth(fontStretch);
         var font = text == null
-            ? Resolve(familyList, sizePx, weight, italic, oblique, scaleX)
-            : ResolveForText(familyList, sizePx, weight, italic, oblique, text, scaleX);
+            ? Resolve(familyList, sizePx, weight, italic, oblique, width)
+            : ResolveForText(familyList, sizePx, weight, italic, oblique, text, width);
 
         if (fontSizeAdjust is not > 0f || sizePx <= 0f || !float.IsFinite(sizePx))
             return font;
@@ -137,22 +136,24 @@ public class FontCache : IDisposable
 
         float adjustedSize = sizePx * fontSizeAdjust.Value / aspect;
         return text == null
-            ? Resolve(familyList, adjustedSize, weight, italic, oblique, scaleX)
-            : ResolveForText(familyList, adjustedSize, weight, italic, oblique, text, scaleX);
+            ? Resolve(familyList, adjustedSize, weight, italic, oblique, width)
+            : ResolveForText(familyList, adjustedSize, weight, italic, oblique, text, width);
     }
 
-    private static float FontStretchScale(string? stretch) =>
+    // CSS picks a narrower or wider face of the family and never distorts
+    // glyphs; a family without one keeps its nearest face.
+    private static SKFontStyleWidth FontStretchWidth(string? stretch) =>
         stretch?.ToLowerInvariant() switch
         {
-            "ultra-condensed" => 0.5f,
-            "extra-condensed" => 0.625f,
-            "condensed" => 0.75f,
-            "semi-condensed" => 0.875f,
-            "semi-expanded" => 1.125f,
-            "expanded" => 1.25f,
-            "extra-expanded" => 1.5f,
-            "ultra-expanded" => 2f,
-            _ => 1f
+            "ultra-condensed" => SKFontStyleWidth.UltraCondensed,
+            "extra-condensed" => SKFontStyleWidth.ExtraCondensed,
+            "condensed" => SKFontStyleWidth.Condensed,
+            "semi-condensed" => SKFontStyleWidth.SemiCondensed,
+            "semi-expanded" => SKFontStyleWidth.SemiExpanded,
+            "expanded" => SKFontStyleWidth.Expanded,
+            "extra-expanded" => SKFontStyleWidth.ExtraExpanded,
+            "ultra-expanded" => SKFontStyleWidth.UltraExpanded,
+            _ => SKFontStyleWidth.Normal
         };
 
     // caller holds _lock
@@ -228,13 +229,13 @@ public class FontCache : IDisposable
     }
 
     private static string BuildKey(IEnumerable<string>? familyList, float sizePx, int weight,
-        bool italic, bool oblique, float scaleX)
+        bool italic, bool oblique, SKFontStyleWidth width)
     {
         var sb = new System.Text.StringBuilder();
         if (familyList != null)
             foreach (var f in familyList) sb.Append(f).Append(',');
         sb.Append('|').Append(sizePx.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))
-          .Append('|').Append(scaleX.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture))
+          .Append('|').Append((int)width)
           .Append('|').Append(Math.Clamp(weight, 100, 900))
           .Append(italic ? 'i' : ' ')
           .Append(oblique ? 'o' : ' ');
