@@ -2530,9 +2530,9 @@ public class Renderer : IDisposable
                 }
             }
 
-            // Cell borders are snapped to device pixels when zoomed, so the
-            // fill has to round the same way or it peeks out beside them.
-            if (CrispRects && DeviceScale != 1f && box.Element?.TagName is "td" or "th")
+            // Borders are snapped to device pixels when zoomed, so the fill
+            // has to round the same way or it peeks out beside them.
+            if (CrispRects && DeviceScale != 1f)
             {
                 float Snap(float v) => MathF.Round(v * DeviceScale) / DeviceScale;
                 rect = RectangleF.FromLTRB(
