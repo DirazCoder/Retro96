@@ -229,12 +229,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 work();
                 // Moves and partial repaints only drop the cached page, so
                 // that counts as stale too.
-                if (!_framePublishedForCurrentLists || _rootDisplayList == null)
+                if (FrameIsStale && PublishIsDue())
                     PublishFrame();
                 // A repaint requested during work() can run before the publish
                 // above and draw the old frame, so every new frame asks again.
                 if (_publisher.CurrentVersion != versionBefore ||
-                    (_framePublishedForCurrentLists && _publishNeedsInvalidate))
+                    (!FrameIsStale && _publishNeedsInvalidate))
                 {
                     _publishNeedsInvalidate = false;
                     InvalidateFromEngine();
@@ -248,6 +248,27 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     private int _engineBatchOwnerThread = -1;
+
+    private bool FrameIsStale => !_framePublishedForCurrentLists || _rootDisplayList == null;
+
+    private const double MinPublishIntervalMs = 16;
+    private long _lastPublishStarted;
+    private System.Threading.Timer? _deferredPublish;
+
+    // Publishing every batch floods the UI with paints, which starves its
+    // WM_TIMER messages, and makes queued batches wait behind page re-records.
+    private bool PublishIsDue()
+    {
+        if (_engineThread == null) return true;
+        double sinceMs = System.Diagnostics.Stopwatch.GetElapsedTime(_lastPublishStarted).TotalMilliseconds;
+        if (sinceMs >= MinPublishIntervalMs) return true;
+
+        // An empty batch picks up the stale frame if nothing else runs first.
+        _deferredPublish ??= new System.Threading.Timer(_ => RunOnEngine(static () => { }));
+        _deferredPublish.Change((int)Math.Ceiling(MinPublishIntervalMs - sinceMs),
+            System.Threading.Timeout.Infinite);
+        return false;
+    }
     private volatile bool _publishNeedsInvalidate;
 
     // A WinForms timer ticks on the thread that starts it. The engine thread
@@ -1476,7 +1497,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool extentDirty = _documentContentExtentDirty;
         InvalidateDisplayLists();
         _documentContentExtentDirty = extentDirty;
-        Invalidate();
+        InvalidateFromBatch();
         return true;
     }
 
@@ -4133,7 +4154,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         UpdateScrollBars(recomputeVisibility: _scrollbarVisibilityDirty);
         CheckAndStartTimers();
-        Invalidate();
+        InvalidateFromBatch();
     }
 
     private void UpdateFrameMetrics(LayoutBox frameBox, FrameView view, int depth = 0)
@@ -4293,6 +4314,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _scrollOffset.Y = sy;
         }
 
+        _lastPublishStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         try
         {
             var builder = new PublishedFrameBuilder(++_frameVersion);
