@@ -1214,6 +1214,7 @@ public class Renderer : IDisposable
         bool skipFixedPositioned)
     {
         var deferred = new HashSet<LayoutBox>();
+        var paintOrders = new Dictionary<LayoutBox, SiblingPaintOrder>();
         foreach (var box in rootBox.Descendants())
         {
             if (string.IsNullOrEmpty(box.TextRun) || box.Width <= 0f || box.Height <= 0f ||
@@ -1248,7 +1249,7 @@ public class Renderer : IDisposable
             if (clippedOrStacked || !escapesVisibleOverflow ||
                 HasAnimatedAncestor(box) && skipAnimatedContent ||
                 skipFixedPositioned && HasFixedPositionedAncestor(box) ||
-                !PaintsOverLaterSibling(box, textRect))
+                !PaintsOverLaterSibling(box, textRect, paintOrders))
                 continue;
 
             deferred.Add(box);
@@ -1257,23 +1258,42 @@ public class Renderer : IDisposable
         return deferred;
     }
 
-    private static bool PaintsOverLaterSibling(LayoutBox box, RectangleF textRect)
+    private sealed record SiblingPaintOrder(
+        Dictionary<LayoutBox, int> Positions,
+        List<(int Position, RectangleF Rect)> Backgrounds);
+
+    private static SiblingPaintOrder BuildSiblingPaintOrder(LayoutBox parent)
+    {
+        var positions = new Dictionary<LayoutBox, int>();
+        var backgrounds = new List<(int Position, RectangleF Rect)>();
+        int position = 0;
+        foreach (var child in PaintOrder(parent))
+        {
+            positions.TryAdd(child, position);
+            var style = child.Element?.Style ?? child.StyleOverride;
+            if (style != null &&
+                (style.BackgroundColor.A != 0 || !string.IsNullOrEmpty(style.BackgroundImage)))
+                backgrounds.Add((position, child.BorderRect));
+            position++;
+        }
+        return new SiblingPaintOrder(positions, backgrounds);
+    }
+
+    // The cache matters: a long table asks about the same parents thousands of times.
+    private static bool PaintsOverLaterSibling(
+        LayoutBox box, RectangleF textRect, Dictionary<LayoutBox, SiblingPaintOrder> paintOrders)
     {
         var branch = box;
         for (var parent = box.Parent; parent != null; branch = parent, parent = parent.Parent)
         {
-            var siblings = PaintOrder(parent).ToList();
-            int branchIndex = siblings.IndexOf(branch);
-            for (int i = branchIndex + 1; i < siblings.Count; i++)
+            if (!paintOrders.TryGetValue(parent, out var order))
+                paintOrders[parent] = order = BuildSiblingPaintOrder(parent);
+            int branchPosition = order.Positions.GetValueOrDefault(branch, -1);
+            for (int i = order.Backgrounds.Count - 1;
+                 i >= 0 && order.Backgrounds[i].Position > branchPosition; i--)
             {
-                var sibling = siblings[i];
-                var style = sibling.Element?.Style ?? sibling.StyleOverride;
-                if (style == null ||
-                    (style.BackgroundColor.A == 0 &&
-                     string.IsNullOrEmpty(style.BackgroundImage)) ||
-                    !Intersects(textRect, sibling.BorderRect))
-                    continue;
-                return true;
+                if (Intersects(textRect, order.Backgrounds[i].Rect))
+                    return true;
             }
         }
 
