@@ -32,7 +32,8 @@ public static class StyleResolver
     private sealed record HoverRuleEntry(
         IReadOnlyList<HoverSelectorEntry> Selectors, long Revision,
         string MediaType, bool StylesDisabled, float ViewportWidth,
-        bool HasActiveOrFocus);
+        IReadOnlyList<StateSelectorEntry> StateSelectors);
+    private sealed record StateSelectorEntry(CssSelector Selector, bool ReplacesFocusRing);
     private sealed record AuthorRuleEntry(
         AuthorRuleIndex Index, long Revision, string MediaType,
         bool StylesDisabled, float ViewportWidth);
@@ -88,13 +89,23 @@ public static class StyleResolver
         return false;
     }
 
-    /// <summary>Whether pressing or focusing an element can change any
-    /// computed style in this document.</summary>
-    internal static bool HasActiveOrFocusRule(DomDocument doc)
+    /// <summary>Whether entering or leaving :active or :focus on this element
+    /// can change a computed style.</summary>
+    internal static bool StateCanRestyle(DomDocument doc, DomElement? element, string state)
     {
         EnsureAuthorRuleCache(doc, out _);
-        return HoverRuleCache.TryGetValue(doc, out var entry) && entry.HasActiveOrFocus;
+        if (element == null || !HoverRuleCache.TryGetValue(doc, out var entry)) return false;
+        return HoveredElementAndAncestors(element).Any(node =>
+            entry.StateSelectors.Any(rule => rule.Selector.StateCompoundFits(node, state)));
     }
+
+    /// <summary>Whether an author :focus rule draws its own outline or border
+    /// on this element. Reads only the cached rules, so the UI thread can ask
+    /// before the focus restyle has run.</summary>
+    internal static bool FocusRuleReplacesRing(DomDocument doc, DomElement element) =>
+        HoverRuleCache.TryGetValue(doc, out var entry) &&
+        entry.StateSelectors.Any(rule =>
+            rule.ReplacesFocusRing && rule.Selector.StateCompoundFits(element, "focus"));
 
     internal static bool HasAnyHoverRule(DomDocument doc)
     {
@@ -184,14 +195,18 @@ public static class StyleResolver
                     selector, rule.Declarations.Any(declaration =>
                         !IsPaintOnlyHoverProperty(declaration.Property)))))
             .ToArray();
-        bool hasActiveOrFocus = rules.Any(rule => rule.Selectors.Any(selector =>
-            selector.Parts.Any(part =>
-                part.Kind == PartType.PseudoClass &&
-                (part.Value?.Equals("active", StringComparison.OrdinalIgnoreCase) == true ||
-                 part.Value?.Equals("focus", StringComparison.OrdinalIgnoreCase) == true))));
+        var stateSelectors = rules.SelectMany(rule => rule.Selectors
+                .Where(selector => selector.Parts.Any(part =>
+                    part.Kind == PartType.PseudoClass &&
+                    part.Value?.ToLowerInvariant() is "active" or "focus"))
+                .Select(selector => new StateSelectorEntry(
+                    selector, rule.Declarations.Any(declaration =>
+                        declaration.Property.StartsWith("outline", StringComparison.OrdinalIgnoreCase) ||
+                        declaration.Property.StartsWith("border", StringComparison.OrdinalIgnoreCase)))))
+            .ToArray();
         var entry = new HoverRuleEntry(
             selectors, doc.StyleRulesRevision, doc.MediaType,
-            doc.AuthorStylesDisabled, viewportWidth, hasActiveOrFocus);
+            doc.AuthorStylesDisabled, viewportWidth, stateSelectors);
         lock (HoverRuleCacheLock)
         {
             HoverRuleCache.Remove(doc);

@@ -7415,6 +7415,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private static void DrawFieldFocusRing(Graphics g, DomElement el, RectangleF field)
     {
         if (HasAuthoredFieldBorder(el) ||
+            el.OwnerDocument() is { } document &&
+            Engine.Css.StyleResolver.FocusRuleReplacesRing(document, el) ||
             el.Style is { OutlineWidth: > 0f } style &&
             style.OutlineStyle != Engine.Css.BorderStyleValue.None)
             return;
@@ -10643,6 +10645,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return true;
     }
 
+    // Links take the ALINK colour and buttons sink, with no CSS involved.
+    private bool PaintsPressedState(DomElement? element)
+    {
+        for (DomNode? node = element; node is DomElement current; node = current.Parent)
+            if (current.TagName == "a" || IsControlElement(current) && !IsEditableField(current))
+                return true;
+        return false;
+    }
+
     private static bool IsSameOrAncestor(DomElement candidate, DomElement? stateElement)
     {
         for (DomNode? node = stateElement; node != null; node = node.Parent)
@@ -10676,8 +10687,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             doc.HoveredElement != null &&
             StyleResolver.HasLayoutAffectingHoverRule(doc);
         var previousHovered = doc.HoveredElement;
-        var previousActive = doc.ActiveElement;
-        var previousFocused = doc.FocusedElement;
+        var previousStateActive = doc.ActiveElement;
+        var previousStateFocused = doc.FocusedElement;
         doc.HoveredElement = hovered;
         doc.ActiveElement = active;
         doc.FocusedElement = focused;
@@ -10691,13 +10702,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         bool hoverLayoutChanged = previousHoverLayoutAffecting || currentHoverLayoutAffecting;
         // A click always changes :active and :focus. Without a rule that uses
         // them, restyling the whole document would change nothing.
-        bool stateCanRestyle = (activeChanged || focusedChanged) &&
-            StyleResolver.HasActiveOrFocusRule(doc);
+        bool stateCanRestyle =
+            activeChanged && (StyleResolver.StateCanRestyle(doc, active, "active") ||
+                              StyleResolver.StateCanRestyle(doc, previousStateActive, "active")) ||
+            focusedChanged && (StyleResolver.StateCanRestyle(doc, focused, "focus") ||
+                               StyleResolver.StateCanRestyle(doc, previousStateFocused, "focus"));
         relayout &= hoverLayoutChanged || stateCanRestyle;
 
         // No :hover rule matched before or after this move, so nothing can
         // look different. Skip the whole-document style resolve.
-        if (!activeChanged && !focusedChanged && !hoverStyleChanged) return;
+        // Pressing a text field or plain content shows nothing without a
+        // rule for it, and re-recording a large page is far from free.
+        if (!focusedChanged && !hoverStyleChanged && !stateCanRestyle &&
+            !PaintsPressedState(previousStateActive) && !PaintsPressedState(active))
+            return;
 
         // Editable-field focus/hover is painted as a live overlay. Rebuilding
         // the whole document for every mouse move/down/up changes the textarea
@@ -10712,11 +10730,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // Focus rings, ALINK and pressed controls paint from more than
             // computed style, so these are redrawn even if no style changed.
             var stateElements = new List<DomElement>();
-            if (activeChanged) { stateElements.Add(previousActive!); stateElements.Add(active!); }
-            if (focusedChanged) { stateElements.Add(previousFocused!); stateElements.Add(focused!); }
+            if (activeChanged) { stateElements.Add(previousStateActive!); stateElements.Add(active!); }
+            if (focusedChanged) { stateElements.Add(previousStateFocused!); stateElements.Add(focused!); }
             stateElements.RemoveAll(element => element is null || element.TagName is "html" or "body");
 
-            if (stateCanRestyle || hoverStyleChanged)
+            if (hoverStyleChanged || activeChanged || focusedChanged)
             {
                 float styleViewportWidth = 800f;
                 if (ReferenceEquals(doc, _document))
@@ -10754,7 +10772,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     using (Retro96.DebugLog.Time("hover-style"))
                     {
                         if (stateCanRestyle ||
-                            !StyleResolver.TryResolveHoverChange(
+                            hoverStyleChanged && !StyleResolver.TryResolveHoverChange(
                                 doc, previousHovered, hovered, styleViewportWidth))
                         {
                             // A document resolve can reach past the subtrees

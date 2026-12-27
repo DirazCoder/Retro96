@@ -353,6 +353,31 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
     // Matching (right to left)
     // ─────────────────────────────────────────────────────────────────────
 
+    /// <summary>Whether the element fits everything, apart from dynamic
+    /// states, in a compound that uses :<paramref name="state"/>. Errs
+    /// towards true: combinators are ignored.</summary>
+    internal bool StateCompoundFits(DomElement element, string state)
+    {
+        bool fits = true, usesState = false;
+        for (int i = 0; i <= Parts.Count; i++)
+        {
+            var part = i < Parts.Count ? Parts[i] : null;
+            if (part == null || part.Kind is PartType.Descendant or PartType.Child or
+                    PartType.AdjacentSibling or PartType.GeneralSibling)
+            {
+                if (usesState && fits) return true;
+                fits = true;
+                usesState = false;
+            }
+            else if (part.Kind == PartType.PseudoClass &&
+                     part.Value?.ToLowerInvariant() is "active" or "focus" or "hover")
+                usesState |= part.Value.Equals(state, StringComparison.OrdinalIgnoreCase);
+            else
+                fits &= PartMatches(element, part);
+        }
+        return false;
+    }
+
     public bool Matches(DomElement element)
     {
         if (element == null || Parts == null || Parts.Count == 0)
