@@ -75,6 +75,9 @@ internal static class VbsJit
             if (VbsTierOptions.JitHotThreshold != 1 && code.Code.Length < MinCompilableCodeBytes)
                 throw new VbsJitRefusalException(
                     $"tiny body ({code.Code.Length} bytes) — the VM wins");
+            if (VbsTierOptions.JitHotThreshold != 1 && IsCallForwardingBody(code))
+                throw new VbsJitRefusalException(
+                    "call-forwarding body — the interpreter's call path is cheaper");
             var entry = new Emitter(code).Emit();
             code.JitEntry = entry;
             System.Threading.Interlocked.Increment(ref StatCompiled);
@@ -101,6 +104,42 @@ internal static class VbsJit
     internal sealed class VbsJitRefusalException : Exception
     {
         public VbsJitRefusalException(string reason) : base(reason) { }
+    }
+
+    /// <summary>True when a body's op mix is dominated by procedure calls
+    /// that forward to RunProcedureCells — the JIT's per-op machinery adds
+    /// cost without removing any (the callee runs its own tier), so those
+    /// bodies stay on the lower tier. Measured on the byref/numeric bench
+    /// shapes; skipped in test mode so differential tests compile them.</summary>
+    private static bool IsCallForwardingBody(VbsProcCode code)
+    {
+        int total = 0, calls = 0, arith = 0;
+        var buf = code.Code;
+        int pc = 0;
+        while (pc < buf.Length)
+        {
+            var op = (VbsOp)buf[pc];
+            total++;
+            switch (op)
+            {
+                case VbsOp.Invoke:
+                case VbsOp.InvokeGo:
+                case VbsOp.InvokeMember:
+                case VbsOp.InvokeWith:
+                case VbsOp.ArgCellLocal:
+                case VbsOp.ArgCellExpr:
+                case VbsOp.ArgVal:
+                    calls++;
+                    break;
+                case VbsOp.Add: case VbsOp.Sub: case VbsOp.Mul: case VbsOp.Div:
+                case VbsOp.IntDiv: case VbsOp.Mod: case VbsOp.Pow: case VbsOp.Cmp:
+                case VbsOp.LdLocal: case VbsOp.StLocal:
+                    arith++;
+                    break;
+            }
+            pc += 1 + VbsBytecode.OperandSize(op);
+        }
+        return total > 0 && calls >= 4 && calls * 10 > total * 4 && arith * 10 < total * 2;
     }
 
     // ═════════════════════════════════════════════════════════════════════
