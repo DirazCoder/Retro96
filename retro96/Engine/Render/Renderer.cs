@@ -35,7 +35,7 @@ public class Renderer : IDisposable
     private int _clippedPaintDepth;
     private readonly Dictionary<LayoutBox, SKRect?> _cullBounds = new();
 
-    private static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
+    internal static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
     private static readonly List<string> MonospaceFamily = ["Courier New", "monospace"];
 
     /// <summary>Hard cap per bitmap edge — hostile width="99999999" markup

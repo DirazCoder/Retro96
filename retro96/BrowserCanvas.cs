@@ -12515,7 +12515,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         if (best == null) return null;
         int length = GetSelectionBoxTextLength(best);
-        int offset = x <= bestLeft ? 0 : length;
+        // A pointer just above or below a line still has a column in it.
+        int offset = best.BoxType == BoxType.Replaced
+            ? (x <= bestLeft ? 0 : length)
+            : GetTextOffsetAtPoint(best, ToBoxSpace(best, x, y).X);
         return new TextSelectionHit(best, offset);
     }
 
@@ -12557,6 +12560,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return new string(chars);
     }
 
+    // Must match what layout and the painter use, including glyph fallback for
+    // this particular text, or the highlight drifts away from the letters.
+    private Font ResolveSelectionFont(ComputedStyle style, string text) =>
+        _fontCache!.ResolveForCss(
+            style.FontFamily is { Count: > 0 } ? style.FontFamily : Renderer.DefaultFontFamily,
+            style.FontSize > 0f ? style.FontSize : 16f, (int)style.FontWeight,
+            style.FontStyle == FontStyleValue.Italic, style.FontStyle == FontStyleValue.Oblique,
+            style.FontSizeAdjust, style.FontStretch,
+            TransformSelectionText(text, style.TextTransform));
+
     private int GetTextOffsetAtPoint(LayoutBox box, float x)
     {
         string text = box.TextRun ?? string.Empty;
@@ -12566,10 +12579,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_fontCache == null || style == null)
             return Math.Clamp((int)Math.Round(x - box.ContentRect.X), 0, text.Length);
 
-        bool italic = style.FontStyle == FontStyleValue.Italic;
-        bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        var font = _fontCache.Resolve(style.FontFamily, style.FontSize,
-            (int)style.FontWeight, italic, oblique);
+        var font = ResolveSelectionFont(style, text);
         string visualText = TransformSelectionText(text, style.TextTransform);
         float target = Math.Max(0f, x - box.ContentRect.X);
         Graphics measureGraphics = _measureGfx ?? MeasureGraphics;
@@ -12647,11 +12657,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (text.Length == 0 || style == null || _fontCache == null)
             return null;
 
-        bool italic = style.FontStyle == FontStyleValue.Italic;
-        bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        var font = _fontCache.ResolveForCss(style.FontFamily, style.FontSize,
-            (int)style.FontWeight, italic, oblique,
-            style.FontSizeAdjust, style.FontStretch);
+        var font = ResolveSelectionFont(style, text);
 
         if (_findAdvanceCache.TryGetValue(box, out var cached))
         {
@@ -12721,11 +12727,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_fontCache == null || style == null)
             yield break;
 
-        bool italic = style.FontStyle == FontStyleValue.Italic;
-        bool oblique = style.FontStyle == FontStyleValue.Oblique;
-        var font = _fontCache.ResolveForCss(style.FontFamily, style.FontSize,
-            (int)style.FontWeight, italic, oblique,
-            style.FontSizeAdjust, style.FontStretch);
+        var font = ResolveSelectionFont(style, text);
         float lineHeight = Math.Max(1f, Math.Min(box.Height > 0 ? box.Height : font.GetHeight(g), font.GetHeight(g)));
         float baseX = box.ContentRect.X;
         float y = box.ContentRect.Y;
