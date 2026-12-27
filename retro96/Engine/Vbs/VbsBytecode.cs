@@ -247,8 +247,7 @@ internal sealed class VbsLoopState
 
     /// <summary>Loop-tail increment for classified loops: true when the
     /// fast path stored the next control value; false = fall back to the
-    /// generic VbsOps.Add tail (which also raises the proper Overflow on
-    /// the shapes FromLong refuses).</summary>
+    /// generic ForAdvance tail (Add with the error on the Next line).</summary>
     public bool TryFastStep()
     {
         var cell = Control!;
@@ -256,19 +255,15 @@ internal sealed class VbsLoopState
         if (FastKind == 1)
         {
             if (!v.IsIntegralSubtype) return false;
-            try
-            {
-                // checked long add == IntegralAdd's arithmetic; a result
-                // outside Long stays in range by construction (both
-                // operands are MathIntegralValue longs, the checked add
-                // throws on overflow -> generic path raises error 6).
-                cell.Value = VbsVariant.FromLong(checked(v.MathIntegralValue() + FastStep));
-                return true;
-            }
-            catch (OverflowException)
-            {
-                return false;   // generic tail raises VBScript's Overflow
-            }
+            // FromArithmetic == IntegralAdd's exact promotion: fits an
+            // Integer/Long when in int range, a Double past VBScript's
+            // Long (int32) range — FromLong would RAISE there instead of
+            // promoting, diverging from the reference on shapes like
+            // For i = 2000000000 To 2100000000 Step 1000000000.
+            // Both operands are int32-range so the checked add never
+            // leaves the long range; overflow is unreachable here.
+            cell.Value = VbsVariant.FromArithmetic(checked(v.MathIntegralValue() + FastStep));
+            return true;
         }
         if (FastKind == 2)
         {

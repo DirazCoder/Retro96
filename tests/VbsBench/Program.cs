@@ -180,9 +180,13 @@ public static class Program
                 Console.WriteLine($"{c.Name,-10} {vi,10:0.000} {vb,10:0.000} {vj,10:0.000} " +
                                   $"{Ratio(vi, vb),8} {Ratio(vi, vj),8} {Ratio(vb, vj),8}  ok");
                 if (Environment.GetEnvironmentVariable("VBSBENCH_STATS") == "1")
+                {
                     Console.WriteLine($"           [vm compiled={VbsCompileStats.StatCompiled} " +
                         $"refused={VbsCompileStats.StatRefused} | jit compiled={VbsJit.StatCompiled} " +
                         $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns} osr={VbsJit.StatOsr}]");
+                    foreach (var kv in VbsCompileStats.Refusals)
+                        Console.WriteLine($"             refuse: {kv.Key} x{kv.Value}");
+                }
                 jsonRows.Add(new Dictionary<string, object>
                 {
                     ["name"] = c.Name,

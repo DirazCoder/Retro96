@@ -102,7 +102,8 @@ internal static class VbsJit
         catch (Exception ex)
         {
             code.JitTried = true;
-            code.JitRefusal = $"emission failed: {ex.GetType().Name}: {ex.Message}";
+            code.JitRefusal = $"emission failed: {ex.GetType().Name}: {ex.Message}" +
+                (Environment.GetEnvironmentVariable("VBSJIT_TRACE") == "1" ? $"\n{ex.StackTrace}" : "");
             VbsCompileStats.RecordRefusal(code.DebugName, code.JitRefusal);
             System.Threading.Interlocked.Increment(ref StatRefused);
             return null;
@@ -1088,7 +1089,9 @@ internal static class VbsJit
         {
             var a = s.A;
             var b = s.B;
-            byte cmpOp = s.CmpOp;
+            // operand byte: low 3 bits operator, upper bits literal flags
+            byte cmpOp = (byte)(s.CmpOp & 7);
+            int literals = s.CmpOp >> 3;
             var slow = _il.DefineLabel();
             var done = _il.DefineLabel();
             var fv = FvLocal(s.Fv);
@@ -1172,7 +1175,8 @@ internal static class VbsJit
             EmitFVariant(a);
             EmitFVariant(b);
             _il.Emit(OpCodes.Ldstr, CmpNames[cmpOp]);
-            _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.Compare))!);
+            _il.Emit(OpCodes.Ldc_I4, literals);
+            _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.CompareExpr))!);
             _il.Emit(OpCodes.Stloc, fv);
             _il.MarkLabel(done);
         }
@@ -1188,7 +1192,10 @@ internal static class VbsJit
                 var c = s.Src;
                 var a = c.L!;
                 var b = c.R!;
-                byte cmpOp = c.Cmp;
+                // operand byte: low 3 bits operator, upper bits literal
+                // flags (CompareExpr's string/number typing rules)
+                byte cmpOp = (byte)(c.Cmp & 7);
+                int literals = c.Cmp >> 3;
                 var slow = _il.DefineLabel();
                 var tryDouble = _il.DefineLabel();
                 bool aD = a.Kind == FRef.KConstD, bD = b.Kind == FRef.KConstD;
@@ -1256,7 +1263,8 @@ internal static class VbsJit
                 EmitFVariant(a);
                 EmitFVariant(b);
                 _il.Emit(OpCodes.Ldstr, CmpNames[cmpOp]);
-                _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.Compare))!);
+                _il.Emit(OpCodes.Ldc_I4, literals);
+                _il.Emit(OpCodes.Call, typeof(VbsOps).GetMethod(nameof(VbsOps.CompareExpr))!);
                 _il.Emit(OpCodes.Stloc, _v1);
                 _il.Emit(OpCodes.Ldloca, _v1);
                 _il.Emit(OpCodes.Call, MiIsCond);
@@ -2473,23 +2481,24 @@ internal static class VbsJit
             LoadLoopState(site);
             GuardFastIntLoop(slow);
 
-            // fast: control.Value = FromLong(raw + FastStep)
-            // (both operands are int32-range: the add cannot overflow;
-            // FromLong raises the same Overflow as the generic tail when
-            // the result leaves the Long range)
+            // fast: control.Value = FromArithmetic(raw + FastStep)
+            // (both operands are int32-range so the int64 add cannot
+            // overflow; FromArithmetic is IntegralAdd's exact promotion —
+            // Integer/Long in range, Double past VBScript's int32 Long,
+            // where FromLong would wrongly raise Overflow)
             _il.Emit(OpCodes.Ldloca, _v1);
             _il.Emit(OpCodes.Ldfld, FiVRaw);
             _il.Emit(OpCodes.Ldloc, _loopSt);
             _il.Emit(OpCodes.Ldfld, FiLpStep);
             _il.Emit(OpCodes.Add);
-            _il.Emit(OpCodes.Call, MiFromLong);
+            _il.Emit(OpCodes.Call, MiFromArithmetic);
             _il.Emit(OpCodes.Stloc, _v1);
             _il.Emit(OpCodes.Ldloc, _cell);
             _il.Emit(OpCodes.Ldloc, _v1);
             _il.Emit(OpCodes.Callvirt, MiCellSet);
             _il.Emit(OpCodes.Br, done);
 
-            // slow: the shared wrapper (err 92 + generic add)
+            // slow: the shared wrapper (err 92 + ForAdvance generic tail)
             _il.MarkLabel(slow);
             _il.Emit(OpCodes.Ldarg_0);
             _il.Emit(OpCodes.Ldarg_1);

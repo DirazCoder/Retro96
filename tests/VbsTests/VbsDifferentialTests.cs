@@ -115,6 +115,21 @@ public sealed partial class VbsDifferentialTests : IDisposable
         "On Error Resume Next\nDim a\na = \"123621030016.1\" Mod 5\nWScript.Echo Err.Number",
         "Dim i\nFor i = 1 To 3\ni = \"f\"\nNext",
 
+        // For-step overflow edges: a step sum past VBScript's int32 Long
+        // promotes the control to Double (cscript-verified), never an
+        // error; a sum that fits stays integral with the exact subtype.
+        "Dim i\nFor i = 2000000000 To 2100000000 Step 1000000000\nWScript.Echo i\nNext\nWScript.Echo TypeName(i) & \":\" & i",
+        "Dim i\nFor i = -2000000000 To -2100000000 Step -1000000000\nWScript.Echo i\nNext\nWScript.Echo TypeName(i) & \":\" & i",
+        "Dim i\nFor i = 2000000000 To 2000000000\nWScript.Echo i\nNext\nWScript.Echo TypeName(i) & \":\" & i",
+        "Dim i\ni = 0\nFor i = 2147483640 To 2147483647 Step 7\nWScript.Echo i\nNext\nWScript.Echo TypeName(i) & \":\" & i",
+
+        // literal-flagged comparisons (CompareExpr): literal Select Case
+        // subjects and literal operands change string/number typing —
+        // exercised through the fused compare paths on the JIT tier.
+        "Dim r\nSelect Case 2\nCase 1\nr = 1\nCase 2\nr = 2\nCase Else\nr = 3\nEnd Select\nWScript.Echo r",
+        "Dim s, r\ns = \"b\"\nSelect Case s\nCase \"a\"\nr = 1\nCase \"b\"\nr = 2\nCase Else\nr = 3\nEnd Select\nWScript.Echo r",
+        "Dim v, r\nv = 5\nIf v > 4 Then r = 1 Else r = 2\nIf \"5\" > 4 Then r = r + 10\nIf 4 < \"5\" Then r = r + 100\nWScript.Echo r",
+
         // ── control flow ──────────────────────────────────────────────────
         "Dim i, s\ns = \"\"\nFor i = 1 To 10 Step 3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
         "Dim i, s\ns = \"\"\nFor i = 10 To 1 Step -3\ns = s & i\nNext\nWScript.Echo s & \":\" & i",
@@ -364,6 +379,63 @@ WScript.Echo F(3)",
                 $"refused={VbsJit.StatRefused} runs={VbsJit.StatCompiledRuns}");
             Assert.True(VbsJit.StatCompiledRuns >= 1, "JIT never ran");
             Assert.Contains("15250", host.Lines);   // F(3) = sum(3i+1) i=1..100
+        }
+        finally
+        {
+            VbsTierOptions.ExecutionTier = savedTier;
+            VbsTierOptions.JitHotThreshold = savedThreshold;
+        }
+    }
+
+    [Fact]
+    public void FlaggedCompareBodiesCompileInTheFusion()
+    {
+        // The Cmp operand byte carries literal flags in its upper bits
+        // (CompareExpr's string/number typing). The fused branch and
+        // materialized-compare emitters once indexed CmpNames with the
+        // RAW byte — an IndexOutOfRangeException at emission time that
+        // surfaced as a silent refusal (correct results, VM speed).
+        // This body must COMPILE, not refuse, and produce the exact value.
+        var savedTier = VbsTierOptions.ExecutionTier;
+        var savedThreshold = VbsTierOptions.JitHotThreshold;
+        try
+        {
+            VbsTierOptions.ExecutionTier = VbsExecutionTier.Jit;
+            VbsTierOptions.JitHotThreshold = 1;
+            VbsJit.ResetStats();
+            var host = new RecordingHost();
+            using var session = VbsSession.Create(
+                @"Function F
+  Dim i, t, r
+  t = 0
+  r = 0
+  For i = 1 To 12
+    If t > 5 Then t = t - 5
+    t = t + 1
+    Select Case 2
+      Case 1
+        r = r + 1
+      Case 2
+        r = r + 10
+      Case Else
+        r = r + 100
+    End Select
+  Next
+  If ""5"" > 4 Then r = r + 1000 Else r = r + 2000
+  F = r & "":"" & t
+End Function
+WScript.Echo F",
+                host, new Dictionary<string, IVbsDispatchObject> { ["WScript"] = host.CreateWScriptObject() });
+            session.Run();
+            Assert.Equal(0, VbsJit.StatRefused);
+            Assert.True(VbsJit.StatCompiled >= 1,
+                $"JIT compiled nothing: compiles={VbsJit.StatCompiles} compiled={VbsJit.StatCompiled} " +
+                $"refused={VbsJit.StatRefused}");
+            Assert.True(VbsJit.StatCompiledRuns >= 1, "JIT never ran");
+            // t cycles 1..6 with a -5 reset at 6: ends at 2; every Select
+            // Case hits Case 2 (r = 120); both literals -> numeric compare,
+            // "5" > 4 is True (+1000).
+            Assert.Contains("1120:2", host.Lines);
         }
         finally
         {
