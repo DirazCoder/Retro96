@@ -3844,7 +3844,8 @@ public partial class Form1 : Form
 <TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""0"" CELLSPACING=""0"">
 <TR><TD ALIGN=""LEFT"">
 <FONT COLOR=""#000080"" SIZE=""6"" FACE=""Arial, Helvetica""><B>Retro96</B></FONT><BR>
-<FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">A from-scratch browser for the web of the late 1990s, with its own HTML, CSS, JavaScript and VBScript engines.</FONT>
+<FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">A from-scratch browser for the late-1990s web.</FONT><BR>
+<FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">HTML 4.01 &middot; CSS2 &middot; JavaScript &middot; VBScript &middot; Frames &middot; MIDI</FONT>
 </TD></TR>
 </TABLE>
 
@@ -3856,23 +3857,6 @@ public partial class Form1 : Form
 <FORM ACTION=""http://frogfind.com"" METHOD=""GET"">
 <INPUT TYPE=""TEXT"" NAME=""q"" SIZE=""42"" MAXLENGTH=""128""><INPUT TYPE=""SUBMIT"" VALUE=""Search"">
 </FORM>
-</TD></TR>
-</TABLE>
-
-<BR>
-
-<TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""6"" CELLSPACING=""0"">
-<TR><TD ALIGN=""LEFT"">
-<FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>What it runs</B></FONT>
-<UL>
-<LI><FONT SIZE=""2"">HTML 4.01, CSS2 and DOM Level 1, including frames, table layouts, &lt;marquee&gt; and &lt;blink&gt;</FONT></LI>
-<LI><FONT SIZE=""2"">JavaScript 1.3 / JScript 5.0 and VBScript 5.0</FONT></LI>
-<LI><FONT SIZE=""2"">The IE5 DHTML object model and Netscape 4.7 layers</FONT></LI>
-<LI><FONT SIZE=""2"">HTTP and HTTPS with cookies and caching, plus MIDI playback</FONT></LI>
-</UL>
-<FONT SIZE=""2"">Also built in: bookmarks, history, downloads, find, zoom, a page inspector and sandboxed plugins.
-Choose the Retro96, Internet Explorer 5 or Netscape Navigator 4.7 engine mode under File &gt; Preferences &gt; Compatibility.
-Java applets don't run.</FONT>
 </TD></TR>
 </TABLE>
 
