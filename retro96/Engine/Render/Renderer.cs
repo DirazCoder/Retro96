@@ -2651,11 +2651,13 @@ public class Renderer : IDisposable
         }
     }
 
-    /// <summary>Moves a tile anchor back so forward tiling covers [edge, …].</summary>
+    /// <summary>Moves a tile anchor, either way, to the last tile starting at or
+    /// before <paramref name="edge"/>. A fixed background anchors far above its
+    /// box, and tiles drawn on the way down would use up the draw cap.</summary>
     private static float BackOffToCover(float anchor, float edge, float step)
     {
-        if (step <= 0f || anchor <= edge) return anchor;
-        return anchor - (float)Math.Ceiling((anchor - edge) / step) * step;
+        if (step <= 0f) return anchor;
+        return anchor + MathF.Floor((edge - anchor) / step) * step;
     }
 
     // ── Border ───────────────────────────────────────────────────────────
