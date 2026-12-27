@@ -104,6 +104,8 @@ public sealed class VbsInterpreter
 
     private readonly VbsScript _script;
     private readonly Dictionary<string, VbsCell> _globals = new(StringComparer.OrdinalIgnoreCase);
+    // Host names a script may reuse for its own variables, Subs or Dims.
+    private readonly IReadOnlyDictionary<string, IVbsDispatchObject>? _fallbackItems;
     private readonly Dictionary<string, VbsProcedure> _procedures = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, VbsClass> _classes = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<VbsClassInstance> _liveInstances = new();
@@ -120,8 +122,10 @@ public sealed class VbsInterpreter
     public IReadOnlyCollection<string> ProcedureNames => _procedures.Keys;
 
     public VbsInterpreter(VbsScript script, IVbsScriptHost host,
-                          IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null)
+                          IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null,
+                          IReadOnlyDictionary<string, IVbsDispatchObject>? fallbackItems = null)
     {
+        _fallbackItems = fallbackItems;
         _script = script ?? throw new ArgumentNullException(nameof(script));
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _ctx = new VbsRuntimeContext(_host, _random, _err) { Interpreter = this };
@@ -947,6 +951,9 @@ public sealed class VbsInterpreter
 
         if (_procedures.ContainsKey(e.Name))
             return VbsVariant.Empty;    // bare function name outside a call
+
+        if (_fallbackItems != null && _fallbackItems.TryGetValue(e.Name, out var hostItem))
+            return VbsVariant.Of(hostItem);
 
         if (_optionExplicit)
             throw new VbsRuntimeException(VbsErrorNumbers.VariableNotDefined,

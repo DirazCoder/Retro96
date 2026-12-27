@@ -2226,13 +2226,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             try
             {
                 VbsBuiltins.UseSystemLocale();
+                var window = new VbsWindowObject(this, page);
                 page.Session = VbsSession.Create(source, this,
                     new Dictionary<string, IVbsDispatchObject>
                     {
                         ["document"] = page.DocumentObject,
-                        ["window"] = new VbsWindowObject(this, page),
+                        ["window"] = window,
                         ["navigator"] = new VbsNavigatorObject(),
                         ["screen"] = new VbsScreenObject(this)
+                    },
+                    new Dictionary<string, IVbsDispatchObject>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        ["location"] = window.Location
                     });
                 page.Js = _jsInterpreter;
                 succeeded = page.Session.TryRun(out error);
@@ -2516,6 +2521,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         public string VbsTypeName => "Window";
 
+        public IVbsDispatchObject Location =>
+            new VbsLocationObject(_canvas, _frame, () =>
+                _frame == null ? _canvas.PageDocument?.BaseUrl?.ToAbsolute()
+                // This window's own document knows its URL while still parsing.
+                : ReferenceEquals(_frame, _page.Frame) ? _page.Document.BaseUrl?.ToAbsolute()
+                : _frame.Url());
+
         public bool TryGetMember(string name, out VbsVariant value)
         {
             switch (name.ToLowerInvariant())
@@ -2538,9 +2550,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return true;
                 // Frame-busting scripts write top.location, which must leave the frame.
                 case "top":
-                case "parent":
                     value = VbsVariant.Of(_frame == null
                         ? this : new VbsWindowObject(_canvas, _page, null));
+                    return true;
+                case "parent":
+                    value = VbsVariant.Of(_frame == null
+                        ? this : new VbsWindowObject(_canvas, _page, _frame.Parent()));
                     return true;
                 case "document":
                     value = VbsVariant.Of(_page.DocumentObject);
@@ -2555,7 +2570,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     value = VbsVariant.Of(new VbsHistoryObject(_canvas, _frame));
                     return true;
                 case "location":
-                    value = VbsVariant.Of(new VbsLocationObject(_canvas, _page.Document, _frame));
+                    value = VbsVariant.Of(Location);
                     return true;
                 case "screen":
                     value = VbsVariant.Of(new VbsScreenObject(_canvas));
@@ -2869,20 +2884,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private sealed class VbsLocationObject : IVbsDispatchObject
     {
         private readonly BrowserCanvas _canvas;
-        private readonly DomDocument _document;
         private readonly FrameNavigation? _frame;
-        public VbsLocationObject(BrowserCanvas canvas, DomDocument document,
-                                 FrameNavigation? frame)
+        private readonly Func<string?> _url;
+        public VbsLocationObject(BrowserCanvas canvas, FrameNavigation? frame,
+                                 Func<string?> url)
         {
             _canvas = canvas;
-            _document = document;
             _frame = frame;
+            _url = url;
         }
         public string VbsTypeName => "location";
 
-        private string CurrentUrl =>
-            (_frame != null ? _document : _canvas.PageDocument)?.BaseUrl?.ToAbsolute()
-                ?? "about:blank";
+        private string CurrentUrl => _url() ?? "about:blank";
 
         public bool TryGetMember(string name, out VbsVariant value)
         {

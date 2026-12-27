@@ -13,7 +13,8 @@ using Retro96.Plugins;
 namespace Retro96.Engine.Js;
 
 internal sealed record FrameNavigation(
-    Action<string> Navigate, Action<int> Go, Func<int> HistoryLength);
+    Action<string> Navigate, Action<int> Go, Func<int> HistoryLength,
+    Func<string> Url, Func<FrameNavigation?> Parent);
 
 /// <summary>
 /// Per-page scripting state shared between the bindings, the HTML parser's

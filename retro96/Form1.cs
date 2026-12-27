@@ -2383,7 +2383,11 @@ public partial class Form1 : Form
         interpreter.Frame = new FrameNavigation(
             navigateFrame,
             delta => BeginInvoke(() => GoFromFrame(view, delta)),
-            () => view.History.Count);
+            () => view.History.Count,
+            () => view.Url,
+            // Null when the parent is the top-level page.
+            () => _canvas.TryFindFrameHost(view, out var host, out _)
+                ? host?.Interpreter?.Frame : null);
         interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, state);
         interpreter.RegisterRuntimeBuiltins();
 

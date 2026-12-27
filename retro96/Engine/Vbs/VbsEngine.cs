@@ -109,22 +109,24 @@ public sealed class VbsSession : IDisposable
     }
 
     public VbsSession(VbsScript script, IVbsScriptHost host,
-                      IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null)
+                      IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null,
+                      IReadOnlyDictionary<string, IVbsDispatchObject>? fallbackItems = null)
     {
         ArgumentNullException.ThrowIfNull(script);
         ArgumentNullException.ThrowIfNull(host);
 
         _sandbox = host as SandboxedVbsHost;
-        _interpreter = new VbsInterpreter(script, host, namedItems);
+        _interpreter = new VbsInterpreter(script, host, namedItems, fallbackItems);
     }
 
     /// <summary>Compile-and-construct. Throws VbsSyntaxException on bad source.</summary>
     public static VbsSession Create(string source, IVbsScriptHost host,
-                                     IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null)
+                                     IReadOnlyDictionary<string, IVbsDispatchObject>? namedItems = null,
+                                     IReadOnlyDictionary<string, IVbsDispatchObject>? fallbackItems = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(host);
-        return new(VbsEngine.Compile(source), host, namedItems);
+        return new(VbsEngine.Compile(source), host, namedItems, fallbackItems);
     }
 
     /// <summary>True when the script defines a Sub/Function with this name
