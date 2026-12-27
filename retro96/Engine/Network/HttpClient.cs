@@ -501,7 +501,13 @@ public class HttpClient
                         {
                             var sslStream = new SslStream(stream, false,
                                 (sender, cert, chain, errors) => _allowInvalidCertificates || errors == SslPolicyErrors.None);
-                            await sslStream.AuthenticateAsClientAsync(url.Host);
+                            // Without a deadline a server that stalls mid-handshake
+                            // hangs the request forever.
+                            using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            handshakeCts.CancelAfter(TimeSpan.FromSeconds(BrowserRuntime.HttpConnectTimeoutSeconds));
+                            await sslStream.AuthenticateAsClientAsync(
+                                new SslClientAuthenticationOptions { TargetHost = url.Host },
+                                handshakeCts.Token);
                             stream = sslStream;
                         }
                         catch (AuthenticationException ex)

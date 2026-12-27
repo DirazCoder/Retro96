@@ -301,6 +301,8 @@ internal sealed class SandboxWorkerSession : IDisposable
     private StreamWriter? _writer;
     private SandboxProtocol.EnvelopeReader? _envelopeReader;
     private SemaphoreSlim? _writeLock;
+    // Caps how many sockets a worker can make the broker hold open.
+    private readonly SemaphoreSlim _fetchSlots = new(16, 16);
     private WindowsSecurity.WorkerProcess? _worker;
     private string? _profileName;
     private string? _appContainerSid;
@@ -605,7 +607,9 @@ internal sealed class SandboxWorkerSession : IDisposable
                     switch (envelope.Op)
                     {
                         case "fetch":
-                            await HandleFetchAsync(envelope).ConfigureAwait(false);
+                            // Not awaited: one slow server must not stall every
+                            // later request from this window.
+                            _ = HandleFetchAsync(envelope);
                             break;
                         case "file.read":
                             await HandleFileReadAsync(envelope).ConfigureAwait(false);
@@ -660,11 +664,31 @@ internal sealed class SandboxWorkerSession : IDisposable
 
     private async Task HandleFetchAsync(SandboxProtocol.Envelope envelope)
     {
-        var request = SandboxProtocol.GetPayload<SandboxProtocol.FetchPayload>(envelope)
-            ?? throw new InvalidDataException("Missing fetch payload.");
+        try
+        {
+            var request = SandboxProtocol.GetPayload<SandboxProtocol.FetchPayload>(envelope)
+                ?? throw new InvalidDataException("Missing fetch payload.");
 
-        var result = await FetchAsync(request, _lifetime.Token).ConfigureAwait(false);
-        await WriteResponseAsync(envelope.Id, result, _lifetime.Token).ConfigureAwait(false);
+            await _fetchSlots.WaitAsync(_lifetime.Token).ConfigureAwait(false);
+            SandboxProtocol.FetchReply result;
+            try { result = await FetchAsync(request, _lifetime.Token).ConfigureAwait(false); }
+            finally { _fetchSlots.Release(); }
+
+            await WriteResponseAsync(envelope.Id, result, _lifetime.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                await WriteResponseAsync(envelope.Id,
+                    new SandboxProtocol.AckPayload(false, ex.Message), _lifetime.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception writeError)
+            {
+                StartupDiagnostics.Error("HOST", "Could not report a failed fetch to the worker", writeError);
+            }
+        }
     }
 
     private async Task<SandboxProtocol.FetchReply> FetchAsync(
