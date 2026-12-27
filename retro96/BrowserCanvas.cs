@@ -230,10 +230,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 // Moves and partial repaints only drop the cached page, so
                 // that counts as stale too.
                 if (FrameIsStale && PublishIsDue())
-                {
                     PublishFrame();
-                    _lastPublishEnded = System.Diagnostics.Stopwatch.GetTimestamp();
-                }
                 // A repaint requested during work() can run before the publish
                 // above and draw the old frame, so every new frame asks again.
                 if (_publisher.CurrentVersion != versionBefore ||
@@ -257,6 +254,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private const double MinPublishIntervalMs = 16;
     private long _lastPublishStarted;
     private long _lastPublishEnded;
+    private double _lastPublishCostMs;
+    private const double MaxPublishRestMs = 50;
     private System.Threading.Timer? _deferredPublish;
 
     // Publishing every batch floods the UI with paints, which starves its
@@ -266,12 +265,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_engineThread == null) return true;
         // Also leave the engine as long free as the last publish took, so
         // slow pages can't fill every interval with re-recording.
-        double lastCostMs = System.Diagnostics.Stopwatch.GetElapsedTime(
-            _lastPublishStarted, _lastPublishEnded).TotalMilliseconds;
         double waitMs = Math.Max(
             MinPublishIntervalMs -
                 System.Diagnostics.Stopwatch.GetElapsedTime(_lastPublishStarted).TotalMilliseconds,
-            lastCostMs -
+            _lastPublishCostMs -
                 System.Diagnostics.Stopwatch.GetElapsedTime(_lastPublishEnded).TotalMilliseconds);
         if (waitMs <= 0) return true;
 
@@ -4401,6 +4398,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
             _publisher.Publish(frame);
             _framePublishedForCurrentLists = true;
+            // Only a finished publish counts: an early return must not leave
+            // a bogus cost behind that defers every later frame.
+            _lastPublishEnded = System.Diagnostics.Stopwatch.GetTimestamp();
+            _lastPublishCostMs = Math.Min(MaxPublishRestMs, System.Diagnostics.Stopwatch.GetElapsedTime(
+                _lastPublishStarted, _lastPublishEnded).TotalMilliseconds);
         }
         catch (Exception ex)
         {
