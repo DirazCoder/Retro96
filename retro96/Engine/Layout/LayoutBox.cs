@@ -99,6 +99,10 @@ public class LayoutBox
 
     public ComputedStyle? EffectiveStyle => StyleOverride ?? Element?.Style;
 
+    // Set when layout derived the size, so a second pass knows to derive it again.
+    public bool WidthFromContainer { get; set; }
+    public bool HeightFromContent { get; set; }
+
     public bool IsFixedPositioned =>
         EffectiveStyle?.Position == PositionValue.Fixed;
 

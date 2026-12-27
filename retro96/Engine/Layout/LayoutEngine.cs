@@ -1419,9 +1419,23 @@ public static class LayoutEngine
             float width = box.Width;
             box.Width = Math.Max(0f, width - LayoutBox.ScrollbarSize);
             box.Height = authoredHeight;
+            ForgetDerivedSizes(box);
             LayoutBlockChildren(box, containingWidth, containingHeight, new FloatContext());
             box.Width = width;
             ClampHeightToBounds(box, containingHeight);
+        }
+    }
+
+    // Layout only fills in sizes that are still zero, so without this the
+    // second pass keeps the first pass's widths, under the scrollbar.
+    private static void ForgetDerivedSizes(LayoutBox box)
+    {
+        foreach (var child in box.Children)
+        {
+            if (child.IsReusedSubtree) continue;
+            if (child.WidthFromContainer) child.Width = 0f;
+            if (child.HeightFromContent) child.Height = 0f;
+            ForgetDerivedSizes(child);
         }
     }
 
@@ -1540,6 +1554,7 @@ public static class LayoutEngine
 
         if (box.Width <= 0f && !hasCssPercentageWidth)
         {
+            box.WidthFromContainer = true;
             box.Width = Math.Max(0f,
                 containingWidth
                 - box.MarginLeft - box.MarginRight
@@ -1895,6 +1910,7 @@ public static class LayoutEngine
 
         if (!hasExplicitHeight)
         {
+            box.HeightFromContent = true;
             box.Height = Math.Max(0f, currentY - contentY);
             if (box.Element?.Style?.Overflow is
                 OverflowValue.Hidden or OverflowValue.Auto or OverflowValue.Scroll)
