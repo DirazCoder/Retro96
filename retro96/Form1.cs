@@ -2151,7 +2151,8 @@ public partial class Form1 : Form
             try { abs = ImageCache.ResolveUrl(src, baseUrl.ToAbsolute()); }
             catch { continue; }
 
-            if (!_imageCache.IsLoaded(abs))
+            // A 16x16 stamp would outlive the retry that recovers the image.
+            if (!_imageCache.IsLoaded(abs) || _imageCache.IsTransientFailure(abs))
                 continue;
 
             if (!_imageCache.IsBroken(abs))
@@ -2585,7 +2586,7 @@ public partial class Form1 : Form
                         changed = true;
                     }
                 }
-                else if (_imageCache.IsLoaded(abs))
+                else if (_imageCache.IsLoaded(abs) && !_imageCache.IsTransientFailure(abs))
                 {
                     // Broken image — collapse to the broken-icon size so
                     // layout stays compact (same rule as the main page).

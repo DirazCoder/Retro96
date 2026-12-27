@@ -140,6 +140,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private bool _rootFixedBoxesCached;
     private readonly Dictionary<LayoutBox, List<LayoutBox>> _overlayBoxes = new();
     private readonly UiTimer _imageRepaintTimer = new() { Interval = 100 };
+    private readonly HashSet<string> _arrivedImages = new(StringComparer.Ordinal);
     private readonly Dictionary<FrameView, List<LayoutBox>> _frameFixedBoxes = new();
     private readonly List<LayoutBox> _rootDynamicEmbeds = new();
     private bool _rootDynamicEmbedsCached;
@@ -817,6 +818,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _imageRepaintTimer.Tick += (_, _) =>
         {
             _imageRepaintTimer.Stop();
+            if (MarkArrivedImagesDirty())
+                ReflowDocument();
             RequestRerender();
         };
         _caretTimer.Tick += OnCaretTick;
@@ -1242,11 +1245,33 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // close together share one.
             BeginInvoke(() =>
             {
-                if (!IsDisposed) _imageRepaintTimer.Start();
+                if (IsDisposed) return;
+                _arrivedImages.Add(absoluteUrl);
+                _imageRepaintTimer.Start();
             });
         }
         catch (ObjectDisposedException) { }
         catch (InvalidOperationException) { }
+    }
+
+    // Only images without both WIDTH and HEIGHT can change the layout.
+    private bool MarkArrivedImagesDirty()
+    {
+        bool marked = false;
+        string? baseUrl = _document?.BaseUrl?.ToAbsolute();
+        foreach (var img in _document?.ElementDescendants() ?? [])
+        {
+            if (img.TagName != "img" || (img.HasAttr("width") && img.HasAttr("height")))
+                continue;
+            string? src = img.GetAttr("src") ?? img.GetAttr("lowsrc");
+            if (string.IsNullOrEmpty(src) ||
+                !_arrivedImages.Contains(Engine.Render.ImageCache.ResolveUrl(src, baseUrl)))
+                continue;
+            LayoutInvalidation.MarkSelfDirty(img);
+            marked = true;
+        }
+        _arrivedImages.Clear();
+        return marked;
     }
 
     public void SetResourceLoader(ResourceLoader loader)

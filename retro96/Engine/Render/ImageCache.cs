@@ -30,6 +30,8 @@ public class ImageCache : IDisposable
     private readonly ConcurrentDictionary<string, DateTime> _retryAfter = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _wasTransient = new(StringComparer.Ordinal);
     private static readonly TimeSpan TransientCooldown = TimeSpan.FromSeconds(20);
+    private readonly ConcurrentDictionary<string, int> _lateRetries = new(StringComparer.Ordinal);
+    private const int MaxLateRetries = 2;
     private bool _disposed;
 
     /// <summary>
@@ -319,6 +321,7 @@ public class ImageCache : IDisposable
 
             DecodedImage? decoded = null;
             bool transientFailure = false;
+            bool cancelled = false;
 
             // A single dropped connection, timeout or 429/5xx used to be
             // cached as a PERMANENT broken icon — the "images randomly all
@@ -379,15 +382,26 @@ public class ImageCache : IDisposable
                      he.Message.Contains("cancelled", StringComparison.OrdinalIgnoreCase) &&
                      !he.Message.Contains("timed out", StringComparison.OrdinalIgnoreCase)))
                 {
-                    transientFailure = false;
+                    cancelled = true;
                     break;
                 }
                 transientFailure = result is HttpError;   // CertError etc. are final
                 if (!transientFailure) break;
             }
 
+            // A cancel says nothing about the image, so the next request starts clean.
+            if (decoded == null && cancelled)
+                return BrokenResult();
+
             if (decoded == null)
-                return MarkBroken(absoluteUrl, transientFailure);
+            {
+                var broken = MarkBroken(absoluteUrl, transientFailure);
+                // An idle page never repaints, so nothing else would ask again.
+                if (transientFailure &&
+                    _lateRetries.AddOrUpdate(absoluteUrl, 1, (_, n) => n + 1) <= MaxLateRetries)
+                    _ = RetryLaterAsync(absoluteUrl, loader);
+                return broken;
+            }
 
             if (_disposed)
             {
@@ -419,6 +433,17 @@ public class ImageCache : IDisposable
     // it makes that worse.
     private const int MaxTransientRetries = 2;
     private const int RetryBackoffMs = 600;
+
+    private async Task RetryLaterAsync(string absoluteUrl, ResourceLoader loader)
+    {
+        await Task.Delay(TransientCooldown + TimeSpan.FromMilliseconds(100));
+        // Gone from the table means the cache was cleared or a repaint got there first.
+        if (_disposed || !_retryAfter.ContainsKey(absoluteUrl)) return;
+        try { await GetAsync(absoluteUrl, loader, CancellationToken.None); }
+        catch (Exception ex) { Retro96.DebugLog.WriteException($"Image retry '{absoluteUrl}'", ex); }
+    }
+
+    public bool IsTransientFailure(string absoluteUrl) => _retryAfter.ContainsKey(absoluteUrl);
 
     /// <summary>Busy/throttled server responses that are worth retrying.</summary>
     private static bool IsTransientStatus(int status) =>
@@ -522,6 +547,7 @@ public class ImageCache : IDisposable
         _knownBad.Clear();
         _retryAfter.Clear();
         _wasTransient.Clear();
+        _lateRetries.Clear();
     }
 
     public void Dispose()
