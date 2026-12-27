@@ -150,6 +150,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private readonly Dictionary<FrameView, List<LayoutBox>> _frameDynamicEmbeds = new();
     private readonly Dictionary<FrameView, List<LayoutBox>> _frameAnimatedSubtrees = new();
     private readonly Dictionary<FrameView, List<LayoutBox>> _frameAnimatedImages = new();
+    // Areas the next published frame changes. Dropping tiles before that
+    // frame is painted would refill them from the old picture for good.
+    private readonly List<RectangleF> _staleTileAreas = new();
+    private readonly System.Collections.Concurrent.ConcurrentQueue<(long Version, RectangleF[] Areas)>
+        _tileDiscards = new();
     private bool _displayListsDirty = true;
     private bool _documentContentExtentDirty = true;
     private IntPtr _displayListGpuContextHandle;
@@ -990,8 +995,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return boxes;
     }
 
+    private void DiscardRootTiles(IEnumerable<RectangleF> areas)
+    {
+        lock (_staleTileAreas) _staleTileAreas.AddRange(areas);
+        _framePublishedForCurrentLists = false;
+    }
+
     private void InvalidateDisplayLists()
     {
+        DiscardRootTiles(new[] { new RectangleF(-1e7f, -1e7f, 2e7f, 2e7f) });
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
         _rootRasterizedDisplayList?.Dispose();
@@ -4040,7 +4052,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
-            _rootRasterizedDisplayList?.Discard(incrementalRects);
+            DiscardRootTiles(incrementalRects);
             _documentContentExtentDirty = true;
             _rootDynamicEmbedsCached = false;
             _rootAnimatedSubtreesCached = false;
@@ -4272,6 +4284,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             var frame = builder.Build();
             if (frame == null)
                 return;
+            lock (_staleTileAreas)
+            {
+                if (_staleTileAreas.Count > 0)
+                {
+                    _tileDiscards.Enqueue((frame.Version, _staleTileAreas.ToArray()));
+                    _staleTileAreas.Clear();
+                }
+            }
             _publisher.Publish(frame);
             _framePublishedForCurrentLists = true;
         }
@@ -4359,8 +4379,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _rootAnimatedImages.AddRange(CollectAnimatedImageBoxes(_rootBox, _document));
             _rootAnimatedImagesCached = true;
         }
+        var rootLayers = _rootBox == null ? new List<LayoutBox>() : Renderer.OverlayLayers(_rootBox);
         foreach (var box in _rootAnimatedSubtrees)
-            RecordAnimatedLayer(result, null, box, canvas =>
+            RecordAnimatedLayer(result, null, box, rootLayers, canvas =>
                 renderer.RenderAnimatedBoxToCanvas(canvas, box,
                     _document, _fontCache, _imageCache,
                     _lastHoveredElement, _blinkVisible,
@@ -4368,22 +4389,24 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // The display lists skip animated GIFs, so these layers are the
         // only place they get drawn.
         foreach (var box in _rootAnimatedImages)
-            RecordAnimatedLayer(result, null, box, canvas =>
+            RecordAnimatedLayer(result, null, box, rootLayers, canvas =>
                 renderer.RenderAnimatedImageToCanvas(canvas, box,
                     _document, _imageCache, _fontCache, gpuContext));
 
         foreach (var (frameBox, view) in _frames.ToArray())
         {
+            var frameLayers = view.RootBox == null
+                ? new List<LayoutBox>() : Renderer.OverlayLayers(view.RootBox);
             if (_frameAnimatedSubtrees.TryGetValue(view, out var subtrees))
                 foreach (var box in subtrees)
-                    RecordAnimatedLayer(result, frameBox, box, canvas =>
+                    RecordAnimatedLayer(result, frameBox, box, frameLayers, canvas =>
                         renderer.RenderAnimatedBoxToCanvas(canvas, box,
                             view.Document, _fontCache, _imageCache,
                             view.Document.HoveredElement, _blinkVisible,
                             view.Document.FocusedElement, gpuContext));
             if (_frameAnimatedImages.TryGetValue(view, out var images))
                 foreach (var box in images)
-                    RecordAnimatedLayer(result, frameBox, box, canvas =>
+                    RecordAnimatedLayer(result, frameBox, box, frameLayers, canvas =>
                         renderer.RenderAnimatedImageToCanvas(canvas, box,
                             view.Document, _imageCache, _fontCache, gpuContext));
         }
@@ -4391,7 +4414,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     private static void RecordAnimatedLayer(List<PublishedFrame.AnimatedLayer> layers,
-        LayoutBox? ownerFrameBox, LayoutBox box, Action<SKCanvas> render)
+        LayoutBox? ownerFrameBox, LayoutBox box, List<LayoutBox> stacked,
+        Action<SKCanvas> render)
     {
         if (box.Width <= 0f || box.Height <= 0f ||
             box.EffectiveStyle?.Visibility is VisibilityValue.Hidden or VisibilityValue.Collapse)
@@ -4401,7 +4425,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             var bounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
                 box.BorderRect.Width, box.BorderRect.Height);
             using var recorder = new SKPictureRecorder();
-            render(recorder.BeginRecording(bounds));
+            var canvas = recorder.BeginRecording(bounds);
+            foreach (var cover in CoversAbove(box, stacked))
+                canvas.ClipRect(SKRect.Create(cover.X, cover.Y, cover.Width, cover.Height),
+                    SKClipOperation.Difference);
+            render(canvas);
             var picture = recorder.EndRecording();
             if (picture != null)
                 layers.Add(new PublishedFrame.AnimatedLayer(
@@ -4410,6 +4438,23 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         catch (Exception ex)
         {
             Retro96.DebugLog.WriteException("RecordAnimatedLayers", ex);
+        }
+    }
+
+    private static IEnumerable<RectangleF> CoversAbove(LayoutBox box, List<LayoutBox> stacked)
+    {
+        int own = -1;
+        for (var p = box; p != null && own < 0; p = p.Parent)
+            own = stacked.IndexOf(p);
+        int ownZ = own < 0 ? 0 : stacked[own].Element!.Style!.ZIndex;
+
+        for (int i = 0; i < stacked.Count; i++)
+        {
+            var layer = stacked[i];
+            int z = layer.Element!.Style!.ZIndex;
+            bool above = own < 0 || z > ownZ || (z == ownZ && i > own);
+            if (i != own && above && HasOpaqueSelectionOccluder(layer))
+                yield return layer.BorderRect;
         }
     }
 
@@ -4477,7 +4522,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     ? _document.FocusedElement : null,
                 zoom: Math.Max(0.25f, EffectiveZoom));
             // Demotion and re-records change pixels outside the moved box.
-            _rootRasterizedDisplayList?.Discard(compositor.ChangedAreas
+            DiscardRootTiles(compositor.ChangedAreas
                 .Select(a => new RectangleF(a.Left, a.Top, a.Width, a.Height)).ToList());
             return compositor.BuildMergedPicture(width, height);
         }
@@ -5063,6 +5108,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         frame.Retain();
         try
         {
+            while (_tileDiscards.TryPeek(out var discard) && discard.Version <= frame.Version &&
+                   _tileDiscards.TryDequeue(out discard))
+                _rootRasterizedDisplayList?.Discard(discard.Areas);
+
             int globalState = canvas.Save();
             try
             {
@@ -10206,7 +10255,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
-            _rootRasterizedDisplayList?.Discard(dirty);
+            DiscardRootTiles(dirty);
         }
         else
         {
@@ -16510,6 +16559,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void RerenderNow()
     {
         InvalidateDisplayLists();
+        // On the engine thread the batch-end publish repaints; forcing a
+        // paint here would show the old frame.
+        if (InvokeRequired) { InvalidateFromBatch(); return; }
         Invalidate();
         if (IsHandleCreated && !IsDisposed)
             Update();
@@ -16553,8 +16605,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _overlayBoxes.Clear();
         // Even a promoted element can still be baked into tiles from before
         // its promotion, so the old and new areas are always stale.
-        _rootRasterizedDisplayList?.Discard(new[] { before, after });
-        Invalidate();
+        DiscardRootTiles(new[] { before, after });
+        InvalidateFromBatch();
         return true;
     }
 
