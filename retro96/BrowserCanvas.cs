@@ -32,7 +32,7 @@ using LayoutEngineApi = Retro96.Engine.Layout.LayoutEngine;
 /// held; overflow wheel capture activates after a two-second hover; releasing
 /// the mouse OFF a pressed button cancels activation (browser behaviour).
 /// </summary>
-public class BrowserCanvas : SKGLControl, IVbsScriptHost
+public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 {
     private DomDocument? _document;
     private LayoutBox? _rootBox;
@@ -7890,9 +7890,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         float x = clientPoint.X / EffectiveZoom + PaintScrollX;
         float y = clientPoint.Y / EffectiveZoom + PaintScrollY;
 
-        if (_rootBox != null && OverflowBoxTakesWheel(_rootBox, x, y, horizontal: true))
+        if (FrameOverflowTakesWheel(x, y, horizontal: true))
         {
-            TryScrollOverflowBox(_rootBox, x, y, delta, horizontal: true);
+            ScrollOverflowViaFrame(x, y, delta, horizontal: true);
             CloseMenusOnScroll();
             Invalidate();
             return true;
@@ -8068,9 +8068,9 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
 
-        if (_rootBox != null && OverflowBoxTakesWheel(_rootBox, x, y, sideways))
+        if (FrameOverflowTakesWheel(x, y, sideways))
         {
-            TryScrollOverflowBox(_rootBox, x, y, e.Delta, sideways);
+            ScrollOverflowViaFrame(x, y, e.Delta, sideways);
             CloseMenusOnScroll();
             Invalidate();
             return;
