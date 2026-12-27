@@ -7405,19 +7405,26 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         g.Restore(oldClip);
 
         // Same focus ring the textarea overlay draws.
-        if (!HasAuthoredFieldBorder(el))
-        {
-            DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
-                face.Width, face.Height));
-        }
+        DrawFieldFocusRing(g, el, new RectangleF(face.X - scrollX, face.Y - scrollY,
+            face.Width, face.Height));
 
     }
 
     // Chromium-style ring: 2px, drawn over the bevel so only one edge shows.
-    private static void DrawFieldFocusRing(Graphics g, RectangleF field)
+    // An authored border or outline replaces it.
+    private static void DrawFieldFocusRing(Graphics g, DomElement el, RectangleF field)
     {
-        using var pen = new Pen(Color.FromArgb(0x10, 0x10, 0x10), 2);
-        g.DrawRectangle(pen, field.X + 1, field.Y + 1, field.Width - 2, field.Height - 2);
+        if (HasAuthoredFieldBorder(el) ||
+            el.Style is { OutlineWidth: > 0f } style &&
+            style.OutlineStyle != Engine.Css.BorderStyleValue.None)
+            return;
+
+        // Filled like the bevel underneath, so both snap to the same pixels.
+        using var brush = new SolidBrush(Color.FromArgb(0x10, 0x10, 0x10));
+        g.FillRectangle(brush, field.X, field.Y, field.Width, 2);
+        g.FillRectangle(brush, field.X, field.Bottom - 2, field.Width, 2);
+        g.FillRectangle(brush, field.X, field.Y, 2, field.Height);
+        g.FillRectangle(brush, field.Right - 2, field.Y, 2, field.Height);
     }
 
     private static bool HasAuthoredFieldBorder(DomElement el) =>
@@ -7669,7 +7676,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         g.Restore(state);
 
-        DrawFieldFocusRing(g, face);
+        DrawFieldFocusRing(g, el, face);
     }
 
     private readonly record struct TextareaScrollbarMetrics(
@@ -7857,13 +7864,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 scrollbarTrack);
         }
 
-        if (el.Style is not { } focusStyle ||
-            !(focusStyle.OwnBorderTopStyle || focusStyle.OwnBorderRightStyle ||
-              focusStyle.OwnBorderBottomStyle || focusStyle.OwnBorderLeftStyle))
-        {
-            DrawFieldFocusRing(g, new RectangleF(face.X - scrollX, face.Y - scrollY,
-                face.Width, face.Height));
-        }
+        DrawFieldFocusRing(g, el, new RectangleF(face.X - scrollX, face.Y - scrollY,
+            face.Width, face.Height));
     }
 
     private bool EmbeddedMidiUiAllowed()
