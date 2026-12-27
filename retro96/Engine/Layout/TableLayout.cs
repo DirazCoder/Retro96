@@ -622,7 +622,8 @@ public static class TableLayout
             }
         }
 
-        float borderBoxH = (y + cellSpacingY + bottomCaptionH) - tableBox.Y + tableFrameBottom;
+        float borderBoxH = (y + (nRows == 0 || bottomCaptions.Count > 0 ? cellSpacingY : 0f)
+                            + bottomCaptionH) - tableBox.Y + tableFrameBottom;
         tableBox.Height = Math.Max(0f, borderBoxH - tableFrameHeight);
         tableBox.TableGridTopInset = topCaptionH;
         tableBox.TableGridBottomInset = bottomCaptions.Count > 0
@@ -851,9 +852,16 @@ public static class TableLayout
             cellStyle.TextAlign = TextAlign.Left;
         }
 
+        // Bottom margin of the previous block, already included in currentY.
+        float prevMargin = 0f;
+        bool hasContent = false;
+        bool trailingQuirkP = false;
+        const bool isCell = true;
+
         void FlushInlineRun()
         {
             if (pendingInline.Count == 0) return;
+            if (!IsWhitespaceRun(pendingInline)) { prevMargin = 0f; hasContent = true; }
 
             if (!IsWhitespaceRun(pendingInline))
             {
@@ -903,7 +911,13 @@ public static class TableLayout
             FlushInlineRun();
 
             child.X = contentX + child.MarginLeft;
-            child.Y = currentY + child.MarginTop;
+            // Old documents: a <p> opening a cell has no top margin.
+            bool quirkP = child.Element?.TagName == "p" &&
+                          child.Element.OwnerDocument()?.UsesModernQuirks == true;
+            float marginTop = quirkP && isCell && !hasContent ? 0f : child.MarginTop;
+            // Adjacent vertical margins overlap rather than add up.
+            float overlap = Math.Max(0f, Math.Min(prevMargin, marginTop));
+            child.Y = currentY + marginTop - overlap;
 
             ResolveChildPercentageWidth(child, contentW);
 
@@ -922,14 +936,27 @@ public static class TableLayout
 
             AlignBlockChild(cell, child, contentX, contentW, cellStyle);
 
-            currentY = child.Y
-                + child.BorderTop + child.PaddingTop
-                + child.Height
-                + child.PaddingBottom + child.BorderBottom
-                + child.MarginBottom;
+            float borderH = child.BorderTop + child.PaddingTop + child.Height
+                          + child.PaddingBottom + child.BorderBottom;
+            if (borderH <= 0.01f)
+            {
+                // An empty block's margins fold into the neighbouring ones.
+                float folded = Math.Max(prevMargin, Math.Max(marginTop, child.MarginBottom));
+                currentY += folded - prevMargin;
+                prevMargin = folded;
+            }
+            else
+            {
+                currentY = child.Y + borderH + child.MarginBottom;
+                prevMargin = child.MarginBottom;
+                hasContent = true;
+            }
+            trailingQuirkP = quirkP;
         }
 
         FlushInlineRun();
+
+        if (trailingQuirkP && prevMargin > 0f) currentY -= prevMargin;
 
         float floatBottom = currentY;
         foreach (var cf in cell.Children)
@@ -988,9 +1015,16 @@ public static class TableLayout
         var floats = inheritedFloats ?? new FloatContext();
         var pendingInline = new List<LayoutBox>();
 
+        // Bottom margin of the previous block, already included in currentY.
+        float prevMargin = 0f;
+        bool hasContent = false;
+        bool trailingQuirkP = false;
+        const bool isCell = false;
+
         void FlushInlineRun()
         {
             if (pendingInline.Count == 0) return;
+            if (!IsWhitespaceRun(pendingInline)) { prevMargin = 0f; hasContent = true; }
             if (!IsWhitespaceRun(pendingInline))
             {
                 float inlineH = LayoutEngine.LayoutInlineRun(
@@ -1024,7 +1058,13 @@ public static class TableLayout
             FlushInlineRun();
 
             child.X = contentX + child.MarginLeft;
-            child.Y = currentY + child.MarginTop;
+            // Old documents: a <p> opening a cell has no top margin.
+            bool quirkP = child.Element?.TagName == "p" &&
+                          child.Element.OwnerDocument()?.UsesModernQuirks == true;
+            float marginTop = quirkP && isCell && !hasContent ? 0f : child.MarginTop;
+            // Adjacent vertical margins overlap rather than add up.
+            float overlap = Math.Max(0f, Math.Min(prevMargin, marginTop));
+            child.Y = currentY + marginTop - overlap;
 
             ResolveChildPercentageWidth(child, contentW);
 
@@ -1043,11 +1083,22 @@ public static class TableLayout
 
             AlignBlockChild(box, child, contentX, contentW, blockStyle);
 
-            currentY = child.Y
-                + child.BorderTop + child.PaddingTop
-                + child.Height
-                + child.PaddingBottom + child.BorderBottom
-                + child.MarginBottom;
+            float borderH = child.BorderTop + child.PaddingTop + child.Height
+                          + child.PaddingBottom + child.BorderBottom;
+            if (borderH <= 0.01f)
+            {
+                // An empty block's margins fold into the neighbouring ones.
+                float folded = Math.Max(prevMargin, Math.Max(marginTop, child.MarginBottom));
+                currentY += folded - prevMargin;
+                prevMargin = folded;
+            }
+            else
+            {
+                currentY = child.Y + borderH + child.MarginBottom;
+                prevMargin = child.MarginBottom;
+                hasContent = true;
+            }
+            trailingQuirkP = quirkP;
         }
 
         FlushInlineRun();
