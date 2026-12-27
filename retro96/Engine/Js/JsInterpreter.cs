@@ -3607,6 +3607,9 @@ public class JsInterpreter
         return result;
     }
 
+    // Lets the host service input while a long script holds its thread.
+    internal static Action? Breather;
+
     internal void CheckTimeout()
     {
         // Sampled: the stopwatch read dominated hot expression loops, and
@@ -3614,6 +3617,7 @@ public class JsInterpreter
         // budget. Check the clock every 64th node instead of every node.
         if (--_timeoutCheckCountdown > 0) return;
         _timeoutCheckCountdown = 64;
+        Breather?.Invoke();
         if (_stopwatch.ElapsedMilliseconds > _timeLimitMs)
             throw new JsTimeoutException();
     }

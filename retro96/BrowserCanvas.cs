@@ -575,6 +575,7 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        Engine.Js.JsInterpreter.Breather = PumpScroll;
         _vsyncConfigured = false;
         UpdateAnimationRefreshRate();
     }
@@ -1205,8 +1206,11 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 return PatchBail("unreported change", element);
 
         foreach (var element in changed)
+        {
+            PumpScroll();
             if (!TryPatchElement(document, element))
                 return false;
+        }
 
         LayoutInvalidation.RecordLaidBoxes(document);
         LayoutInvalidation.ClearAllDirty(document);
@@ -7675,6 +7679,99 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         base.WndProc(ref m);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct QueuedMessage
+    {
+        public IntPtr Window;
+        public uint Id;
+        public IntPtr WParam;
+        public IntPtr LParam;
+        public uint Time;
+        public System.Drawing.Point Cursor;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")]
+    private static extern bool PeekMessage(out QueuedMessage message, IntPtr window,
+        uint first, uint last, uint remove);
+
+    private long _lastScrollBreak;
+    private bool _inScrollBreak;
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        if (ReferenceEquals(Engine.Js.JsInterpreter.Breather?.Target, this))
+            Engine.Js.JsInterpreter.Breather = null;
+        base.OnHandleDestroyed(e);
+    }
+
+    // Applies waiting wheel input and repaints while script or patch work holds
+    // the UI thread. Only plain page scrolling: anything else stays queued.
+    // Must not be called during layout, when the box tree is half built.
+    private void PumpScroll()
+    {
+        const uint WM_MOUSEWHEEL = 0x020A, PM_NOREMOVE = 0, PM_REMOVE = 1;
+        if (_inScrollBreak || !IsHandleCreated || InvokeRequired ||
+            System.Diagnostics.Stopwatch.GetElapsedTime(_lastScrollBreak).TotalMilliseconds < 7)
+            return;
+        _lastScrollBreak = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        if (!PeekMessage(out _, Handle, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE) ||
+            !CanScrollDuringWork())
+            return;
+
+        _inScrollBreak = true;
+        try
+        {
+            using var timing = Retro96.DebugLog.Time("scroll-break");
+            float zoom = Math.Max(0.25f, EffectiveZoom);
+            float max = Math.Max(0f,
+                GetDocumentContentSize().Height - GetViewportSize().Height / zoom);
+            while (PeekMessage(out var message, Handle, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE))
+            {
+                int delta = (short)((message.WParam.ToInt64() >> 16) & 0xFFFF);
+                _scrollOffset.Y = Math.Clamp(_scrollOffset.Y - delta / 120f * 80f, 0f, max);
+            }
+            _lastPageWheelAt = Environment.TickCount64;
+            CloseMenusOnScroll();
+            Invalidate();
+            Update();
+        }
+        catch (Exception ex)
+        {
+            // A paint failure must not surface as an error in the page's script.
+            Retro96.DebugLog.WriteException("Scroll during script", ex);
+        }
+        finally
+        {
+            _inScrollBreak = false;
+        }
+    }
+
+    private bool CanScrollDuringWork()
+    {
+        if (_rootBox == null || _document == null || ModifierKeys != Keys.None ||
+            IsGestureZoomActive || _selecting || _frames.Count > 0 ||
+            _focusedEmbeddedElement != null || _focusedInput?.TagName == "textarea" ||
+            // expression() runs script from inside style resolution.
+            Engine.Css.ComputedStyle.ExpressionsEvaluated != 0)
+            return false;
+
+        // During navigation the boxes on screen can belong to another document.
+        var box = _document.ElementDescendants()
+            .FirstOrDefault(element => element.TagName == "body")?.LayoutBox;
+        while (box?.Parent != null)
+            box = box.Parent;
+        if (!ReferenceEquals(box, _rootBox))
+            return false;
+
+        var pointer = PointToClient(Cursor.Position);
+        float x = pointer.X / EffectiveZoom + PaintScrollX;
+        float y = pointer.Y / EffectiveZoom + PaintScrollY;
+        return !OverflowBoxTakesWheel(_rootBox, x, y, false) &&
+            !(GetWheelTargets(_rootBox).HasSelect &&
+              TryGetSelectAtPoint(x, y, out _, out _, out _, out _, out _));
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
