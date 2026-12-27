@@ -202,3 +202,94 @@ public sealed class PublishedFrame : IDisposable
         bool HasVerticalScrollbar,
         bool HasHorizontalScrollbar);
 }
+
+/// <summary>Builder used by the engine side; Publish hands the finished
+/// frame over. All inputs must already be engine-owned. Not part of the
+/// immutable frame contract itself.</summary>
+public sealed class PublishedFrameBuilder
+{
+    private readonly long _version;
+    private SharedPicture? _rootPicture;
+    private SKSize _rootSize;
+    private readonly List<PublishedFrame.FrameLayer> _frames = new();
+    private SharedPicture? _fixedPicture;
+    private SKSize _fixedSize;
+    private readonly List<PublishedFrame.AnimatedLayer> _animatedLayers = new();
+    private SKSize _documentExtent;
+    private bool _showVertical, _showHorizontal;
+    private readonly List<PublishedFrame.ScrollContainerInfo> _scrollContainers = new();
+    private DomDocument? _document;
+    private LayoutBox? _rootBox;
+    private DomElement? _hovered;
+    private bool _blinkVisible = true;
+    private DomElement? _focused;
+    private bool _showFocusOutline;
+    private string _title = "";
+    private float _recordedZoom = 1f;
+
+    public PublishedFrameBuilder(long version) => _version = version;
+
+    public void SetRoot(SharedPicture picture, SKSize size)
+    {
+        _rootPicture = picture;
+        _rootSize = size;
+    }
+
+    public void AddFrame(PublishedFrame.FrameLayer layer) => _frames.Add(layer);
+
+    /// <summary>Direct access for the engine's animated-layer recorder.</summary>
+    public List<PublishedFrame.AnimatedLayer> AnimatedLayersList => _animatedLayers;
+
+    public void SetFixed(SKPicture? picture, SKSize size)
+    {
+        _fixedPicture = picture == null ? null : SharedPicture.Adopt(picture);
+        _fixedSize = size;
+    }
+
+    public void SetDocumentExtent(SKSize extent) => _documentExtent = extent;
+
+    public void SetScrollbars(bool vertical, bool horizontal)
+    {
+        _showVertical = vertical;
+        _showHorizontal = horizontal;
+    }
+
+    public void AddScrollContainer(PublishedFrame.ScrollContainerInfo info) =>
+        _scrollContainers.Add(info);
+
+    public void SetState(
+        DomDocument document, LayoutBox rootBox,
+        DomElement? hoveredElement, bool blinkVisible,
+        DomElement? focusedElement, bool showFocusOutline, string title)
+    {
+        _document = document;
+        _rootBox = rootBox;
+        _hovered = hoveredElement;
+        _blinkVisible = blinkVisible;
+        _focused = focusedElement;
+        _showFocusOutline = showFocusOutline;
+        _title = title ?? "";
+    }
+
+    public void SetRecordedZoom(float zoom) => _recordedZoom = zoom;
+
+    /// <summary>Builds the immutable frame. Ownership of every Skia
+    /// object passes to the frame. Returns null when there is no
+    /// renderable engine state yet (no document).</summary>
+    public PublishedFrame? Build() =>
+        _document == null || _rootBox == null
+            ? null
+            : new PublishedFrame(
+                _version,
+                _rootPicture, _rootSize,
+                _frames.ToArray(),
+                _fixedPicture, _fixedSize,
+                _animatedLayers.ToArray(),
+                _documentExtent,
+                _showVertical, _showHorizontal,
+                _scrollContainers.ToArray(),
+                _document, _rootBox,
+                _hovered, _blinkVisible,
+                _focused, _showFocusOutline,
+                _recordedZoom);
+}

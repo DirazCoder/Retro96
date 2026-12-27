@@ -149,6 +149,19 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     private IntPtr _displayListGpuContextHandle;
     private Renderer? _animationRenderer;
 
+    // ── published-frame protocol (engine → UI) ───────────────────────
+    // The UI thread paints ONLY from the last published frame; it never
+    // reads _document/_rootBox or the display-list caches. Until the engine
+    // moves onto its own thread (step 3), PublishFrame() runs on the UI
+    // thread too, but the protocol is identical to the threaded one:
+    // build a frame, publish atomically, UI retains/releases.
+    private readonly FramePublisher _publisher = new();
+    private long _frameVersion;
+    // True once the current display-list state has been captured into a
+    // frame; cleared by anything that invalidates the display lists so the
+    // next paint-visible point republishes.
+    private bool _framePublishedForCurrentLists;
+
     // ── compositor (RETRO96_COMPOSITE_LAYERS, default on) ────────────
     // One persistent cache per canvas: chunks survive across frames and
     // navigations reset them wholesale.
@@ -3903,6 +3916,179 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 ReferenceEquals(box.Element.LayoutBox, box))
             .Skip(MaxCompositedParticipants)
             .Any();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Published frames
+    // ─────────────────────────────────────────────────────────────────────
+
+    /// <summary>Captures the current render state into a PublishedFrame and
+    /// swaps it in. Cheap when nothing invalidated since the last publish
+    /// (reuses the cached root/frame pictures through their refcounts);
+    /// the animated layers are re-recorded every call because they carry
+    /// per-tick state (marquee phase, GIF frame, blink phase).
+    /// Until the engine thread lands, this runs on the UI thread; the
+    /// protocol is already the threaded one.</summary>
+    private void PublishFrame()
+    {
+        if (_document == null || _rootBox == null)
+            return;
+
+        try
+        {
+            var builder = new PublishedFrameBuilder(++_frameVersion);
+
+            // Root picture: recorded without a GPU context. The UI's own
+            // GRContext promotes image textures at paint time (the draw path
+            // caches per context), so recording GPU-free keeps the picture
+            // valid across GPU-context recreation.
+            var rootPicture = GetRootDisplayList(null);
+            if (rootPicture == null)
+                return;
+            builder.SetRoot(SharedPicture.Adopt(rootPicture), new SKSize(
+                _rootDisplayListSize.Width, _rootDisplayListSize.Height));
+
+            // Nested frames: same recording rules, their own scroll offsets.
+            foreach (var (box, view) in _frames.ToArray())
+            {
+                var framePicture = GetFrameDisplayList(view, null);
+                if (framePicture == null) continue;
+                _frameDisplayListSizes.TryGetValue(view, out var size);
+                builder.AddFrame(new PublishedFrame.FrameLayer(
+                    box,
+                    SharedPicture.Adopt(framePicture),
+                    new SKSize(size.Width, size.Height),
+                    view.Scroll.X, view.Scroll.Y,
+                    view.ScrollingEnabled));
+            }
+
+            // Fixed layer: recorded without scroll, replayed by the UI at
+            // viewport coordinates (the fixed pass already receives 0,0).
+            builder.SetFixed(BuildFixedPicture(null), SKSize.Empty);
+
+            // Per-tick animated content.
+            foreach (var layer in RecordAnimatedLayers(null))
+                builder.AnimatedLayersList.Add(layer);
+
+            builder.SetDocumentExtent(new SKSize(
+                GetDocumentContentSize().Width,
+                GetDocumentContentSize().Height));
+            builder.SetScrollbars(_showVerticalScrollbar, _showHorizontalScrollbar);
+            CollectScrollContainerInfos(builder);
+            builder.SetState(
+                _document, _rootBox,
+                _lastHoveredElement, _blinkVisible,
+                _focusedInputFrame == null ? _focusedInput : null,
+                _keyboardFocusOutlineVisible && _keyboardFocusFrame == null,
+                _document.Title);
+            builder.SetRecordedZoom(Math.Max(0.25f, EffectiveZoom));
+
+            var frame = builder.Build();
+            if (frame == null)
+                return;
+            _publisher.Publish(frame);
+            _framePublishedForCurrentLists = true;
+        }
+        catch (Exception ex)
+        {
+            // Publishing must never break the render pipeline; the UI keeps
+            // the previous frame and the next publish retries from scratch.
+            Retro96.DebugLog.WriteException("PublishFrame", ex);
+        }
+    }
+
+    private SKPicture? BuildFixedPicture(GRContext? gpuContext)
+    {
+        if (_rootBox == null || _document == null || _fontCache == null ||
+            _imageCache == null || _resourceLoader == null)
+            return null;
+        var renderer = GetAnimationRenderer();
+        if (renderer == null) return null;
+
+        if (!_rootFixedBoxesCached)
+        {
+            _rootFixedBoxes.Clear();
+            _rootFixedBoxes.AddRange(Renderer.CollectTopLevelFixedBoxes(_rootBox));
+            _rootFixedBoxesCached = true;
+        }
+        if (_rootFixedBoxes.Count == 0)
+            return null;
+
+        var logicalViewport = GetLayoutViewportSize();
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(
+            SKRect.Create(0f, 0f, logicalViewport.Width, logicalViewport.Height), useRTree: true);
+        renderer.RenderFixedToCanvas(canvas, _rootBox, _document,
+            _fontCache, _imageCache, logicalViewport.Width, logicalViewport.Height,
+            0f, 0f, _lastHoveredElement, _blinkVisible,
+            _focusedInputFrame == null ? _focusedInput : null,
+            gpuContext, _rootFixedBoxes);
+        return recorder.EndRecording();
+    }
+
+    /// <summary>Re-records the per-tick animated regions (marquee
+    /// subtrees, animated GIF boxes) into fresh pictures. Blink is handled
+    /// by toggling _blinkVisible and republishing the whole frame: blink
+    /// subtrees are excluded from the root picture via the same flag the
+    /// engine pass uses, so no separate layer is needed for them.</summary>
+    private List<PublishedFrame.AnimatedLayer> RecordAnimatedLayers(GRContext? gpuContext)
+    {
+        var result = new List<PublishedFrame.AnimatedLayer>();
+        var renderer = GetAnimationRenderer();
+        if (renderer == null || _document == null || _fontCache == null || _imageCache == null)
+            return result;
+
+        if (!_rootAnimatedSubtreesCached && _rootBox != null)
+        {
+            _rootAnimatedSubtrees.Clear();
+            _rootAnimatedSubtrees.AddRange(CollectAnimatedSubtrees(_rootBox));
+            _rootAnimatedSubtreesCached = true;
+        }
+        foreach (var box in _rootAnimatedSubtrees)
+        {
+            if (box.Width <= 0f || box.Height <= 0f) continue;
+            try
+            {
+                var bounds = SKRect.Create(box.BorderRect.X, box.BorderRect.Y,
+                    box.BorderRect.Width, box.BorderRect.Height);
+                using var recorder = new SKPictureRecorder();
+                renderer.RenderAnimatedBoxToCanvas(recorder.BeginRecording(bounds), box,
+                    _document, _fontCache, _imageCache,
+                    _lastHoveredElement, _blinkVisible,
+                    _focusedInputFrame == null ? _focusedInput : null, gpuContext);
+                var picture = recorder.EndRecording();
+                if (picture != null)
+                    result.Add(new PublishedFrame.AnimatedLayer(
+                        null, bounds, SharedPicture.Adopt(picture)));
+            }
+            catch (Exception ex)
+            {
+                Retro96.DebugLog.WriteException("RecordAnimatedLayers", ex);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Flattens the wheel-scrollable overflow boxes into frame
+    /// data so the UI can route the wheel without reading the box
+    /// tree.</summary>
+    private void CollectScrollContainerInfos(PublishedFrameBuilder builder)
+    {
+        if (_rootBox == null) return;
+        foreach (var box in _rootBox.Descendants())
+        {
+            if (box.Element is not { } element ||
+                element.TagName is "textarea" or "select" ||
+                element.Style?.Overflow is not (OverflowValue.Scroll or OverflowValue.Auto) ||
+                !ReferenceEquals(element.LayoutBox, box))
+                continue;
+            var metrics = box.GetOverflowScrollMetrics();
+            var viewport = box.PaddingRect;
+            builder.AddScrollContainer(new PublishedFrame.ScrollContainerInfo(
+                SKRect.Create(viewport.X, viewport.Y, viewport.Width, viewport.Height),
+                metrics.MaxScrollX, metrics.MaxScrollY,
+                metrics.HasVerticalScrollbar, metrics.HasHorizontalScrollbar));
+        }
     }
 
     private SKPicture? BuildRootDisplayList(GRContext? gpuContext)
