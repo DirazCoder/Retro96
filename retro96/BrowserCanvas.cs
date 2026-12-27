@@ -7634,6 +7634,21 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         // The box keeps the wheel even at its end, so the page doesn't move under it.
         bool sideways = (ModifierKeys & Keys.Shift) == Keys.Shift;
 
+        // A selection drag is the exception: the box it started in scrolls to
+        // its end, then the page takes over.
+        if (!sideways && _selecting && _dragMoved && (MouseButtons & MouseButtons.Left) != 0 &&
+            _selectionFrame == null && _pendingSelectionFrame == null)
+        {
+            float step = -(e.Delta / 120f) * 40f;
+            CloseMenusOnScroll();
+            if (!TryScrollSelectionBox(step))
+                ScrollBy(0f, step * 2f);
+            var held = PointToClient(Cursor.Position);
+            OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, held.X, held.Y, 0));
+            Invalidate();
+            return;
+        }
+
         if (_rootBox != null && OverflowBoxTakesWheel(_rootBox, x, y, sideways))
         {
             TryScrollOverflowBox(_rootBox, x, y, e.Delta, sideways);
@@ -7817,6 +7832,25 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                 InvalidateScrolledBox(box);
                 return true;
             }
+        }
+        return false;
+    }
+
+    private bool TryScrollSelectionBox(float step)
+    {
+        for (var box = _pendingSelectionAnchor; box != null; box = box.Parent)
+        {
+            if (box.Element is not { Style.Overflow: OverflowValue.Scroll or OverflowValue.Auto } element ||
+                !ReferenceEquals(element.LayoutBox, box))
+                continue;
+
+            float max = Math.Max(0f, box.GetOverflowScrollMetrics().MaxScrollY);
+            float next = Math.Clamp(box.ScrollOffsetY + step, 0f, max);
+            if (Math.Abs(next - box.ScrollOffsetY) < 0.01f) continue;
+
+            box.ScrollOffsetY = next;
+            InvalidateScrolledBox(box);
+            return true;
         }
         return false;
     }
