@@ -157,7 +157,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _tileDiscards = new();
     private bool _displayListsDirty = true;
     private bool _documentContentExtentDirty = true;
-    private IntPtr _displayListGpuContextHandle;
     private Renderer? _animationRenderer;
     // Transitional: per-frame-view tile caches used to be keyed by FrameView;
     // frame layers arrive per publish now, so this is a single reuse slot
@@ -2521,8 +2520,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         public string VbsTypeName => "Window";
 
+        private IVbsDispatchObject? _location;
         public IVbsDispatchObject Location =>
-            new VbsLocationObject(_canvas, _frame, () =>
+            _location ??= new VbsLocationObject(_canvas, _frame, () =>
                 _frame == null ? _canvas.PageDocument?.BaseUrl?.ToAbsolute()
                 // This window's own document knows its URL while still parsing.
                 : ReferenceEquals(_frame, _page.Frame) ? _page.Document.BaseUrl?.ToAbsolute()
