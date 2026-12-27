@@ -382,16 +382,8 @@ public static class StyleResolver
         ResolveDocument(doc, cached.Index, viewportWidth);
     }
 
-    /// <summary>Restyles only the subtrees whose :hover state differs between
-    /// the two elements.  Returns false when the change can reach further and
-    /// the whole document has to be resolved.</summary>
-    internal static bool TryResolveHoverChange(
-        DomDocument doc, DomElement? previous, DomElement? current, float viewportWidth)
-    {
-        return CanRestyleSubtrees(doc, viewportWidth) &&
-            TryResolveSubtrees(doc, HoverRestyleRoots(doc, previous, current), viewportWidth);
-    }
-
+    /// <summary>Restyles the given subtrees.  Returns false when the change
+    /// can reach further and the whole document has to be resolved.</summary>
     internal static bool TryResolveSubtrees(
         DomDocument doc, IEnumerable<DomElement> roots, float viewportWidth)
     {
