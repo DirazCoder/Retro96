@@ -15,11 +15,15 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.rid }} (${{ inputs.configuration }})
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        rid: [win-x64, win-arm64]
+        include:
+          - rid: win-x64
+            os: windows-latest
+          - rid: win-arm64
+            os: windows-11-arm
 
     steps:
       - uses: actions/checkout@v7
