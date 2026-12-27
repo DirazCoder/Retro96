@@ -1189,6 +1189,120 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
         ReflowDocumentToStableViewport(restyleDirtyOnly: true);
     }
 
+    // Skips the page rebuild when a script only swapped one-line text or
+    // colours, such as a grid of counters ticking in a fixed-layout table.
+    // Returning false is always safe: the caller then reflows everything.
+    public bool TryPatchTextAndColors(DomDocument document, HashSet<DomElement> changed)
+    {
+        if (!ReferenceEquals(document, _document) || _rootBox == null || _batchingReflow ||
+            LayoutInvalidation.IsStyleRulesChanged(document))
+            return false;
+        using var timing = Retro96.DebugLog.Time("patch-text");
+
+        // Anything else marked dirty changed in a way this can't see.
+        foreach (var element in document.ElementDescendants())
+            if (LayoutInvalidation.GetDirty(element) == LayoutDirtyKind.Self && !changed.Contains(element))
+                return false;
+
+        foreach (var element in changed)
+            if (!TryPatchElement(document, element))
+                return false;
+
+        LayoutInvalidation.RecordLaidBoxes(document);
+        LayoutInvalidation.ClearAllDirty(document);
+        bool extentDirty = _documentContentExtentDirty;
+        InvalidateDisplayLists();
+        _documentContentExtentDirty = extentDirty;
+        Invalidate();
+        return true;
+    }
+
+    private bool TryPatchElement(DomDocument document, DomElement element)
+    {
+        if (element.ElementChildren().Any()) return false;
+        // An inline element has no box of its own; its text sits in the parent's.
+        var container = element.LayoutBox ?? (element.Parent as DomElement)?.LayoutBox;
+        if (container?.Element == null || !IsSizeIndependentOfText(container)) return false;
+
+        var root = container;
+        while (root.Parent != null) root = root.Parent;
+        if (!ReferenceEquals(root, _rootBox)) return false;
+
+        float viewportWidth = 0f;
+        for (var box = container; box != null && viewportWidth <= 0f; box = box.Parent)
+            viewportWidth = box.ViewportWidth;
+        if (viewportWidth <= 0f ||
+            !Engine.Css.StyleResolver.TryResolveElement(element, document, viewportWidth) ||
+            element.Style is not { } style)
+            return false;
+
+        var boxes = container.Descendants().Prepend(container).ToList();
+        // Row alignment gives cells a cloned style, which keeps the old colours.
+        foreach (var box in boxes)
+            if (ReferenceEquals(box.Element, element) &&
+                box.StyleOverride is { } clone && !ReferenceEquals(clone, style))
+            {
+                clone.BackgroundColor = style.BackgroundColor;
+                clone.Color = style.Color;
+            }
+
+        string text = Engine.Render.GlyphSubstitution.MapGlyphs(
+            string.Concat(element.Children.OfType<DomText>().Select(node => node.Data)).Trim());
+        var runs = boxes.Where(box => ReferenceEquals(box.Element, element) &&
+            !string.IsNullOrWhiteSpace(box.TextRun)).ToList();
+        if (text.Length == 0 && runs.Count == 0) return true;
+        if (runs.Count != 1 || text.Length == 0 || text.Any(char.IsWhiteSpace)) return false;
+
+        var run = runs[0];
+        if (run.TextRun == text) return true;
+
+        // A neighbour on the same line would have to move with it.
+        if (boxes.Any(box => !ReferenceEquals(box, run) &&
+                (!string.IsNullOrWhiteSpace(box.TextRun) || box.BoxType == BoxType.Replaced) &&
+                box.Y < run.Y + run.Height && box.Y + box.Height > run.Y))
+            return false;
+
+        var runStyle = run.StyleOverride ?? style;
+        if (runStyle.TextTransform != TextTransform.None ||
+            Math.Abs(InlineLayout.MeasureTextWidth(run.TextRun!, runStyle) - run.Width) > 1f)
+            return false;
+        float width = InlineLayout.MeasureTextWidth(text, runStyle);
+        if (width > container.Width) return false;
+
+        var align = (container.StyleOverride ?? container.Element.Style)?.TextAlign;
+        if (align == TextAlign.Center) run.X += (run.Width - width) / 2f;
+        else if (align == TextAlign.Right) run.X += run.Width - width;
+        run.TextRun = text;
+        run.Width = width;
+        return true;
+    }
+
+    // False when some ancestor shrink-wraps its contents.
+    private static bool IsSizeIndependentOfText(LayoutBox start)
+    {
+        for (var box = start; box != null; box = box.Parent)
+        {
+            if (box.Element is not { Style: { } style } element) continue;
+            if (element.TagName is "body" or "html") return true;
+            if (element.TagName is "td" or "th")
+            {
+                // Fixed layout takes column widths from the table, not the cells.
+                var node = element.Parent as DomElement;
+                while (node != null && node.TagName != "table")
+                    node = node.Parent as DomElement;
+                return node?.Style is { TableLayout: TableLayoutValue.Fixed } table &&
+                    (table.Width > 0f || table.WidthPercent > 0f);
+            }
+            if (element.TagName == "table" ||
+                style.Display is DisplayValue.InlineBlock or DisplayValue.InlineTable)
+                return false;
+            if (style.Float != FloatValue.None ||
+                style.Position is PositionValue.Absolute or PositionValue.Fixed)
+                return style.Width > 0f || style.WidthPercent > 0f;
+        }
+        return true;
+    }
+
     public bool TryApplyCompositedLayerUpdates(
         DomDocument document,
         IReadOnlyList<KeyValuePair<DomElement,

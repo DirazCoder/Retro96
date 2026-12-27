@@ -57,6 +57,11 @@ public sealed class DocumentBindingsState
 
     private JsInterpreter? _reflowInterpreter;
     private bool _reflowPending;
+    // What the next reflow flush may patch in place instead of rebuilding.
+    private readonly HashSet<DomElement> _textOrColorChanges = new();
+    private bool _needsFullReflow;
+
+    internal void NoteTextOrColorChange(DomElement element) => _textOrColorChanges.Add(element);
     private string? _pendingReflowSource;
     private readonly Dictionary<DomElement, CompositedStyleUpdate> _compositedStyleUpdates = new();
     private readonly Dictionary<DomElement, CompositedStyleSnapshot> _paintOnlyClassUpdates = new();
@@ -167,11 +172,15 @@ public sealed class DocumentBindingsState
         public bool ResolveStyle { get; set; }
     }
 
-    public void RequestReflow(string? reason = null,
+    public void RequestReflow(string? reason = null, DomElement? textOrColorChange = null,
         [CallerMemberName] string caller = "", [CallerLineNumber] int line = 0)
     {
         _compositedStyleUpdates.Clear();
         Retro96.DebugLog.Note(reason ?? $"{caller}:{line}");
+        if (textOrColorChange != null)
+            _textOrColorChanges.Add(textOrColorChange);
+        else
+            _needsFullReflow = true;
         if (Interpreter is { IsExecuting: true } interpreter)
         {
             WatchScriptCompletion(interpreter);
@@ -182,6 +191,8 @@ public sealed class DocumentBindingsState
         }
 
         ClearStyleDirty();
+        _textOrColorChanges.Clear();
+        _needsFullReflow = false;
         Canvas?.ReflowDocument();
     }
 
@@ -589,7 +600,13 @@ public sealed class DocumentBindingsState
             _compositedStyleUpdates.Clear();
             _paintOnlyClassUpdates.Clear();
             ClearStyleDirty();
-            Canvas?.ReflowDocument();
+            var changed = new HashSet<DomElement>(_textOrColorChanges);
+            bool patchable = !_needsFullReflow;
+            _textOrColorChanges.Clear();
+            _needsFullReflow = false;
+            if (!patchable || Document == null ||
+                Canvas?.TryPatchTextAndColors(Document, changed) != true)
+                Canvas?.ReflowDocument();
             return;
         }
 
@@ -3222,14 +3239,14 @@ public static class DomBindings
             "type", "color", "face"
         };
 
-        private void RequestReflow(
+        private void RequestReflow(DomElement? textOrColorChange = null,
             [CallerMemberName] string caller = "",
             [CallerLineNumber] int line = 0)
         {
             string elementName = _element.GetAttr("id") ??
                 _element.GetAttr("class") ?? _element.TagName;
             string reason = $"DOM {caller}:{line} on {elementName}";
-            if (_state != null) _state.RequestReflow(reason);
+            if (_state != null) _state.RequestReflow(reason, textOrColorChange);
             else _canvas?.ReflowDocument();
         }
 
@@ -4335,7 +4352,7 @@ public static class DomBindings
                     if (child == null) return JsValue.Null;
 
                     _element.AppendChild(child);
-                    RequestReflow();
+                    RequestReflow(child is DomText ? _element : null);
                     return child is DomElement childElement
                         ? WrapChildValue(childElement)
                         : JsValue.FromObject(WrapNode(child));
@@ -4377,7 +4394,7 @@ public static class DomBindings
                         return JsValue.Null;
 
                     _element.RemoveChild(child);
-                    RequestReflow();
+                    RequestReflow(child is DomText ? _element : null);
                     return child is DomElement childElement
                         ? WrapChildValue(childElement)
                         : JsValue.FromObject(WrapNode(child));
@@ -4860,8 +4877,12 @@ public static class DomBindings
                 _state?.RequestPaintOnlyStyleUpdate(_element, "background-color") == true;
             bool paintOnlyStyleUpdate =
                 _state?.RequestPaintOnlyStyleUpdate(_element, key) == true;
+            bool colorOnly = key is "color" or "background-color";
+            // Noted even when painted right away: the element stays layout-dirty.
+            if (colorOnly)
+                _state?.NoteTextOrColorChange(_element);
             if (!fastVisualUpdate && !paintOnlyStyleUpdate && !backgroundShorthandPaintOnly)
-                Reflow($"style.{key}");
+                Reflow($"style.{key}", colorOnly ? _element : null);
         }
 
         /// <summary>Writes an inline declaration as "<paramref name="property"/>: Npx"
@@ -4900,12 +4921,12 @@ public static class DomBindings
             return false;
         }
 
-        private void Reflow(string? reason = null)
+        private void Reflow(string? reason = null, DomElement? textOrColorChange = null)
         {
             if (_canvas == null) return;
             try
             {
-                if (_state != null) _state.RequestReflow(reason);
+                if (_state != null) _state.RequestReflow(reason, textOrColorChange);
                 else _canvas.ReflowDocument();
             }
             catch { /* best-effort reflow */ }
