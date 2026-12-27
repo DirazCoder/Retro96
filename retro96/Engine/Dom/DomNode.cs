@@ -181,11 +181,16 @@ public abstract class DomNode
     /// <summary>Walk the entire subtree (depth-first pre-order), including this node.</summary>
     public IEnumerable<DomNode> Descendants()
     {
-        yield return this;
-        foreach (var child in Children)
+        // An explicit stack: recursive iterators hand every node up through
+        // each ancestor, and layout walks the whole document many times.
+        var pending = new Stack<DomNode>();
+        pending.Push(this);
+        while (pending.Count > 0)
         {
-            foreach (var descendant in child.Descendants())
-                yield return descendant;
+            var node = pending.Pop();
+            yield return node;
+            for (int i = node.Children.Count - 1; i >= 0; i--)
+                pending.Push(node.Children[i]);
         }
     }
 
