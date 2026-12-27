@@ -691,7 +691,7 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
         return false;
     }
 
-    private static bool IsVisited(DomElement element)
+    internal static bool IsVisited(DomElement element)
     {
         if (element.TagName != "a" || !element.HasAttr("href"))
             return false;

@@ -3394,8 +3394,7 @@ public partial class Form1 : Form
         if (document == null)
             return;
 
-        document.VisitedUrls.Add(absoluteUrl);
-        _canvas.RunEngineWork(_canvas.ReflowDocument);
+        _canvas.RunEngineWork(() => _canvas.MarkVisited(absoluteUrl));
     }
 
     private void OnUiThread(Action action)

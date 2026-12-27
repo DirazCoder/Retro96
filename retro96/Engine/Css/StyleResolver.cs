@@ -32,7 +32,8 @@ public static class StyleResolver
     private sealed record HoverRuleEntry(
         IReadOnlyList<HoverSelectorEntry> Selectors, long Revision,
         string MediaType, bool StylesDisabled, float ViewportWidth,
-        IReadOnlyList<StateSelectorEntry> StateSelectors);
+        IReadOnlyList<StateSelectorEntry> StateSelectors,
+        bool LinkStateRequiresLayout);
     private sealed record StateSelectorEntry(
         CssSelector Selector, bool ReplacesFocusRing, bool RequiresLayout);
     private sealed record AuthorRuleEntry(
@@ -109,6 +110,13 @@ public static class StyleResolver
         return HoveredElementAndAncestors(element).Any(node =>
             entry.StateSelectors.Any(rule =>
                 rule.RequiresLayout && rule.Selector.StateCompoundFits(node, state)));
+    }
+
+    /// <summary>Whether a link turning visited can move boxes.</summary>
+    internal static bool LinkStateRequiresLayout(DomDocument doc)
+    {
+        EnsureAuthorRuleCache(doc, out _);
+        return HoverRuleCache.TryGetValue(doc, out var entry) && entry.LinkStateRequiresLayout;
     }
 
     /// <summary>Whether an author :focus rule draws its own outline or border
@@ -218,9 +226,14 @@ public static class StyleResolver
                     rule.Declarations.Any(declaration =>
                         !IsPaintOnlyHoverProperty(declaration.Property)))))
             .ToArray();
+        bool linkStateRequiresLayout = rules.Any(rule =>
+            rule.Selectors.Any(selector => selector.Parts.Any(part =>
+                part.Kind == PartType.PseudoClass &&
+                part.Value?.ToLowerInvariant() is "link" or "visited")) &&
+            rule.Declarations.Any(declaration => !IsPaintOnlyHoverProperty(declaration.Property)));
         var entry = new HoverRuleEntry(
             selectors, doc.StyleRulesRevision, doc.MediaType,
-            doc.AuthorStylesDisabled, viewportWidth, stateSelectors);
+            doc.AuthorStylesDisabled, viewportWidth, stateSelectors, linkStateRequiresLayout);
         lock (HoverRuleCacheLock)
         {
             HoverRuleCache.Remove(doc);
@@ -409,11 +422,11 @@ public static class StyleResolver
         return roots.Distinct().ToList();
     }
 
-    /// <summary>The subtrees a focus move can restyle. :focus also matches
-    /// ancestors here, so each side starts at the outermost element a :focus
-    /// rule fits, which is usually the control itself.</summary>
-    internal static List<DomElement> FocusRestyleRoots(
-        DomDocument doc, DomElement? previous, DomElement? current)
+    /// <summary>The subtrees an :active or :focus move can restyle. Both also
+    /// match ancestors here, so each side starts at the outermost element a
+    /// rule for that state fits, which is usually the control itself.</summary>
+    internal static List<DomElement> StateRestyleRoots(
+        DomDocument doc, DomElement? previous, DomElement? current, string state)
     {
         var roots = new List<DomElement>();
         EnsureAuthorRuleCache(doc, out _);
@@ -423,7 +436,7 @@ public static class StyleResolver
         {
             if (element == null) continue;
             var root = HoveredElementAndAncestors(element).LastOrDefault(node =>
-                entry.StateSelectors.Any(rule => rule.Selector.StateCompoundFits(node, "focus")));
+                entry.StateSelectors.Any(rule => rule.Selector.StateCompoundFits(node, state)));
             if (root == null) continue;
 
             roots.Add(root);

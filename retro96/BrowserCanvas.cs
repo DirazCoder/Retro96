@@ -1536,6 +1536,45 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // Set while JS timers run, so one tick costs at most one full reflow.
     private bool _batchingReflow, _reflowQueued;
 
+    /// <summary>Records a followed link and restyles just the links that
+    /// turn visited.</summary>
+    public void MarkVisited(string url)
+    {
+        var doc = _document;
+        // A second click on the same link changes nothing on screen.
+        if (doc == null || !doc.VisitedUrls.Add(url)) return;
+        if (_rootBox == null || StyleResolver.LinkStateRequiresLayout(doc))
+        {
+            ReflowDocument();
+            return;
+        }
+
+        var links = doc.ElementDescendants().Where(CssSelector.IsVisited).ToList();
+        if (links.Count == 0) return;
+
+        var roots = new List<DomElement>(links);
+        foreach (var link in links)
+            if (link.Parent is DomElement parent && StyleResolver.CanAffectSiblings(link, doc))
+                roots.AddRange(parent.ElementChildren().SkipWhile(child => child != link).Skip(1));
+
+        var stylesBefore = PaintDiff.Snapshot(roots
+            .SelectMany(root => root.ElementDescendants().Prepend(root))
+            .Distinct());
+        float width = GetLayoutViewportSize().Width;
+        if (!StyleResolver.CanRestyleSubtrees(doc, width) ||
+            !StyleResolver.TryResolveSubtrees(doc, roots.Distinct(), width))
+        {
+            StyleResolver.ResolveInteractionStyles(doc, width);
+            InvalidateDisplayLists();
+        }
+        // The links are listed because legacy VLINK colour is not a style.
+        else if (!TryRepaintChangedAreas(doc, stylesBefore, links))
+        {
+            InvalidateDisplayLists();
+        }
+        InvalidateFromBatch();
+    }
+
     public void ReflowDocument()
     {
         if (_document == null || _rootBox == null) return;
@@ -9460,7 +9499,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         EnsureFocusedTextareaCaretVisible();
         if (valueChanges)
-            RequestRerender();
+            RepaintFocusedField();
         else
             Invalidate();
         // Stop WinForms from delivering a second KeyPress for the command key.
@@ -9598,8 +9637,30 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         EnsureFocusedTextareaCaretVisible();
-        RequestRerender();
+        RepaintFocusedField();
         e.Handled = true;
+    }
+
+    // An edit changes only what the control shows, so re-recording the whole
+    // page for each key is wasted work.
+    private void RepaintFocusedField()
+    {
+        var el = _focusedInput;
+        var doc = _document;
+        if (el == null || doc == null || _focusedInputFrame != null)
+        {
+            RequestRerender();
+            return;
+        }
+        RunOnEngine(() =>
+        {
+            if (!TryRepaintChangedAreas(doc, new Dictionary<DomElement, int>(), [el]))
+            {
+                RerenderOnEngine();
+                return;
+            }
+            InvalidateFromBatch();
+        });
     }
 
     // ── Field text helpers ────────────────────────────────────────────────
@@ -10808,15 +10869,19 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     styleViewportWidth = Math.Max(1f, frameKey.Width);
                 }
 
-                // A hover or focus change that restyles only some subtrees
-                // only needs those resolved and compared.
+                // A state change that restyles only some subtrees only needs
+                // those resolved and compared.
                 List<DomElement>? restyleRoots = null;
-                if (!activeChanged && hoverStyleChanged != focusedChanged &&
-                    StyleResolver.CanRestyleSubtrees(doc, styleViewportWidth))
+                if (StyleResolver.CanRestyleSubtrees(doc, styleViewportWidth))
                 {
-                    restyleRoots = focusedChanged
-                        ? StyleResolver.FocusRestyleRoots(doc, previousStateFocused, focused)
-                        : StyleResolver.HoverRestyleRoots(doc, previousHovered, hovered);
+                    var roots = new List<DomElement>();
+                    if (hoverStyleChanged)
+                        roots.AddRange(StyleResolver.HoverRestyleRoots(doc, previousHovered, hovered));
+                    if (activeChanged)
+                        roots.AddRange(StyleResolver.StateRestyleRoots(doc, previousStateActive, active, "active"));
+                    if (focusedChanged)
+                        roots.AddRange(StyleResolver.StateRestyleRoots(doc, previousStateFocused, focused, "focus"));
+                    restyleRoots = roots.Distinct().ToList();
                 }
                 bool scopedDiff = restyleRoots != null;
                 stylesBefore = PaintDiff.Snapshot(restyleRoots != null
@@ -10835,9 +10900,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     {
                         bool needsDocumentResolve = restyleRoots != null
                             ? !StyleResolver.TryResolveSubtrees(doc, restyleRoots, styleViewportWidth)
-                            : stateCanRestyle ||
-                              hoverStyleChanged && !StyleResolver.TryResolveHoverChange(
-                                  doc, previousHovered, hovered, styleViewportWidth);
+                            : stateCanRestyle || hoverStyleChanged;
                         if (needsDocumentResolve)
                         {
                             // A document resolve can reach past the subtrees
