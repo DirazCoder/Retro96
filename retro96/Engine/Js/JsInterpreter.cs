@@ -104,6 +104,8 @@ public class JsInterpreter
     private readonly JsScope _globalScope;
     private JsScope _currentScope;
     internal readonly Action<string> _onNavigate;
+    /// <summary>Null for the top-level page.</summary>
+    internal FrameNavigation? Frame;
     private readonly Action<string> _setStatus;
 
     private readonly int _timeLimitMs;

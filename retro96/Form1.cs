@@ -637,6 +637,7 @@ public partial class Form1 : Form
 
         // Context-menu navigation hooks
         _canvas.BackRequested += NavigateBack;
+        _canvas.FrameReloadRequested += view => OnUiThread(() => ReloadFrame(view));
         _canvas.ForwardRequested += NavigateForward;
         _canvas.ReloadRequested += Reload;
 
@@ -2260,18 +2261,6 @@ public partial class Form1 : Form
                 MarginHeight = frameElem.GetAttrInt("marginheight", -1)
             };
 
-            // Without a subscriber, history.back()/go() inside the frame only
-            // moves the pointer and nothing loads.
-            view.History.NavigationRequested += url =>
-            {
-                string? postData = view.History.CurrentEntry?.PostData;
-                BeginInvoke(() =>
-                {
-                    _lastNavigatedFrame = view;
-                    _ = LoadFrameAsync(view, url, postData);
-                });
-            };
-
             // Per-frame scripting context, created BEFORE the load so
             // parse-time scripts (the document.write streaming pattern)
             // execute exactly like they do for the top-level document —
@@ -2383,7 +2372,6 @@ public partial class Form1 : Form
         var state = new DocumentBindingsState
         {
             Interpreter = interpreter,
-            FrameNavigate = navigateFrame,
             Canvas = _canvas,
             TopWindowObject = view.TopWindowObject,
             ParentWindowObject = view.ParentWindowObject,
@@ -2392,6 +2380,10 @@ public partial class Form1 : Form
             EmbeddedScriptInfoResolver = _canvas.EmbeddedScriptInfoResolver,
             EmbeddedScriptCall = _canvas.EmbeddedScriptCall
         };
+        interpreter.Frame = new FrameNavigation(
+            navigateFrame,
+            delta => BeginInvoke(() => GoFromFrame(view, delta)),
+            () => view.History.Count);
         interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, state);
         interpreter.RegisterRuntimeBuiltins();
 
@@ -3077,17 +3069,57 @@ public partial class Form1 : Form
         if (entry == null)
             return false;
 
-        if (entry.CameFromPost &&
-            MessageBox.Show(
-                "This frame was produced by a form submission.  Returning " +
-                "to it will send the form data again.",
-                "Retro96",
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Warning) != DialogResult.OK)
+        if (!ConfirmFrameResubmit(entry))
             return true;
 
         _ = LoadFrameAsync(frame, entry.Url, entry.PostData);
         return true;
+    }
+
+    private bool ConfirmFrameResubmit(HistoryEntry entry) =>
+        !entry.CameFromPost ||
+        MessageBox.Show(
+            "This frame was produced by a form submission.  Loading " +
+            "it again will send the form data again.",
+            "Retro96",
+            MessageBoxButtons.OKCancel,
+            MessageBoxIcon.Warning) == DialogResult.OK;
+
+    private void ReloadFrame(BrowserCanvas.FrameView view)
+    {
+        var entry = view.History.CurrentEntry;
+        if (entry == null || !ConfirmFrameResubmit(entry))
+            return;
+        _lastNavigatedFrame = view;
+        _ = LoadFrameAsync(view, entry.Url, entry.PostData);
+    }
+
+    /// <summary>history.back/forward/go called by a script inside a frame.
+    /// A single step past the frame's own history falls through to the
+    /// window's Back/Forward.</summary>
+    private void GoFromFrame(BrowserCanvas.FrameView view, int delta)
+    {
+        if (delta == 0)
+        {
+            ReloadFrame(view);
+            return;
+        }
+
+        var entry = view.History.Peek(delta);
+        if (entry == null)
+        {
+            if (delta == -1) NavigateBack();
+            else if (delta == 1) NavigateForward();
+            else _history.Go(delta);
+            return;
+        }
+
+        if (!ConfirmFrameResubmit(entry))
+            return;
+        // Move first: a multi-step jump is not recognised by the load's Push.
+        view.History.Go(delta);
+        _lastNavigatedFrame = view;
+        _ = LoadFrameAsync(view, entry.Url, entry.PostData);
     }
 
     // ─────────────────────────────────────────────────────────────────────

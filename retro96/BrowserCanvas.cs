@@ -682,6 +682,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     public event Action? BackRequested;
     public event Action? ForwardRequested;
     public event Action? ReloadRequested;
+    public event Action<FrameView>? FrameReloadRequested;
     public event Action? PageChanged;
     public event Action<System.Windows.Forms.ContextMenuStrip, Retro96.Plugins.ContextMenuContext>? PluginContextMenuRequested;
     public event Action<string>? EmbeddedMidiControlRequested;
@@ -2213,6 +2214,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         var page = _vbsSessions.GetValue(document, _ => new VbsPageState(document, this));
         page.WriteBuffer.Clear();
+        // Set before the script runs; event-time calls pass no interpreter and
+        // keep the value from the first run.
+        if (jsInterpreter?.Frame is { } frame)
+            page.Frame = frame;
 
         VbsErrorInfo? error;
         bool succeeded;
@@ -2451,12 +2456,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         public readonly StringBuilder WriteBuffer = new();
         public readonly VbsDocumentObject DocumentObject;
         public VbsSession? Session;
+        public readonly DomDocument Document;
+        /// Null for the top-level page.
+        public FrameNavigation? Frame;
         /// The page's JS interpreter — VBS timer callbacks ride its timer
         /// queue (the shell UI timer pumps TickTimers for both engines).
         public JsInterpreter? Js;
 
         public VbsPageState(DomDocument document, BrowserCanvas canvas)
         {
+            Document = document;
             DocumentObject = new VbsDocumentObject(document, canvas, WriteBuffer, this);
         }
 
@@ -2494,10 +2503,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         private string _status = "";
         private string _defaultStatus = "";
 
+        private readonly FrameNavigation? _frame;
+
         public VbsWindowObject(BrowserCanvas canvas, VbsPageState page)
+            : this(canvas, page, page.Frame) { }
+
+        private VbsWindowObject(BrowserCanvas canvas, VbsPageState page, FrameNavigation? frame)
         {
             _canvas = canvas;
             _page = page;
+            _frame = frame;
         }
         public string VbsTypeName => "Window";
 
@@ -2519,9 +2534,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return true;
                 case "self":
                 case "window":
+                    value = VbsVariant.Of(this);
+                    return true;
+                // Frame-busting scripts write top.location, which must leave the frame.
                 case "top":
                 case "parent":
-                    value = VbsVariant.Of(this);
+                    value = VbsVariant.Of(_frame == null
+                        ? this : new VbsWindowObject(_canvas, _page, null));
                     return true;
                 case "document":
                     value = VbsVariant.Of(_page.DocumentObject);
@@ -2533,10 +2552,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     value = VbsVariant.Of(new VbsNavigatorObject());
                     return true;
                 case "history":
-                    value = VbsVariant.Of(new VbsHistoryObject(_canvas));
+                    value = VbsVariant.Of(new VbsHistoryObject(_canvas, _frame));
                     return true;
                 case "location":
-                    value = VbsVariant.Of(new VbsLocationObject(_canvas));
+                    value = VbsVariant.Of(new VbsLocationObject(_canvas, _page.Document, _frame));
                     return true;
                 case "screen":
                     value = VbsVariant.Of(new VbsScreenObject(_canvas));
@@ -2763,14 +2782,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private sealed class VbsHistoryObject : IVbsDispatchObject
     {
         private readonly BrowserCanvas _canvas;
-        public VbsHistoryObject(BrowserCanvas canvas) => _canvas = canvas;
+        private readonly FrameNavigation? _frame;
+        public VbsHistoryObject(BrowserCanvas canvas, FrameNavigation? frame)
+        {
+            _canvas = canvas;
+            _frame = frame;
+        }
         public string VbsTypeName => "history";
         public bool TryGetMember(string name, out VbsVariant value)
         {
             if (name.Equals("length", StringComparison.OrdinalIgnoreCase))
             {
                 var form = _canvas.FindForm();
-                value = form is Form1 f ? VbsVariant.FromLong(f.HistoryCount) : VbsVariant.FromLong(0);
+                value = _frame != null ? VbsVariant.FromLong(_frame.HistoryLength())
+                    : form is Form1 f ? VbsVariant.FromLong(f.HistoryCount) : VbsVariant.FromLong(0);
                 return true;
             }
             value = default;
@@ -2780,6 +2805,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         public bool TryInvoke(string name, VbsVariant[] args, out VbsVariant result)
         {
             result = VbsVariant.Empty;
+            if (_frame != null)
+            {
+                switch (name.ToLowerInvariant())
+                {
+                    case "back": _frame.Go(-1); return true;
+                    case "forward": _frame.Go(1); return true;
+                    case "go":
+                        _frame.Go(args.Length > 0 ? (int)args[0].ToDoubleMath() : 0);
+                        return true;
+                }
+                return false;
+            }
             switch (name.ToLowerInvariant())
             {
                 case "back":
@@ -2832,11 +2869,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private sealed class VbsLocationObject : IVbsDispatchObject
     {
         private readonly BrowserCanvas _canvas;
-        public VbsLocationObject(BrowserCanvas canvas) => _canvas = canvas;
+        private readonly DomDocument _document;
+        private readonly FrameNavigation? _frame;
+        public VbsLocationObject(BrowserCanvas canvas, DomDocument document,
+                                 FrameNavigation? frame)
+        {
+            _canvas = canvas;
+            _document = document;
+            _frame = frame;
+        }
         public string VbsTypeName => "location";
 
         private string CurrentUrl =>
-            _canvas.PageDocument?.BaseUrl?.ToAbsolute() ?? "about:blank";
+            (_frame != null ? _document : _canvas.PageDocument)?.BaseUrl?.ToAbsolute()
+                ?? "about:blank";
 
         public bool TryGetMember(string name, out VbsVariant value)
         {
@@ -2877,6 +2923,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             if (name.Equals("href", StringComparison.OrdinalIgnoreCase))
             {
+                if (_frame != null)
+                {
+                    _frame.Navigate(value.ToStringVariant());
+                    return true;
+                }
                 if (_canvas.FindForm() is Form1 f)
                 {
                     f.NavigateTo(value.ToStringVariant());
@@ -2896,11 +2947,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     return true;
                 // location.reload/replace navigate to the given/current URL.
                 case "reload":
-                    if (_canvas.FindForm() is Form1 f && f.HistoryCurrent is { } cur)
+                    if (_frame != null)
+                        _frame.Go(0);
+                    else if (_canvas.FindForm() is Form1 f && f.HistoryCurrent is { } cur)
                         f.NavigateTo(cur);
                     return true;
                 case "replace":
-                    if (args.Length > 0 && _canvas.FindForm() is Form1 f2)
+                    if (args.Length > 0 && _frame != null)
+                        _frame.Navigate(args[0].ToStringVariant());
+                    else if (args.Length > 0 && _canvas.FindForm() is Form1 f2)
                         f2.NavigateTo(args[0].ToStringVariant());
                     return true;
             }
@@ -13402,6 +13457,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         menu.Items.Add("Back", null, (s, e) => BackRequested?.Invoke());
         menu.Items.Add("Forward", null, (s, e) => ForwardRequested?.Invoke());
         menu.Items.Add("Reload", null, (s, e) => ReloadRequested?.Invoke());
+        if (TryHitFrame(x, y, out var frameHit) && frameHit.View.Url.Length > 0)
+            menu.Items.Add("Reload Frame", null,
+                (s, e) => FrameReloadRequested?.Invoke(frameHit.View));
         menu.Items.Add(new ToolStripSeparator());
 
         var copy = menu.Items.Add("Copy", null, (s, e) => CopySelectionToClipboard());

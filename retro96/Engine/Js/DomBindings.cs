@@ -12,6 +12,9 @@ using Retro96.Plugins;
 
 namespace Retro96.Engine.Js;
 
+internal sealed record FrameNavigation(
+    Action<string> Navigate, Action<int> Go, Func<int> HistoryLength);
+
 /// <summary>
 /// Per-page scripting state shared between the bindings, the HTML parser's
 /// inline-script executor, and the browser shell.
@@ -30,10 +33,6 @@ public sealed class DocumentBindingsState
     public int WriteBufferAppliedTo;
 
     public JsInterpreter? Interpreter;
-
-    /// <summary>Set for frame documents so location changes load into that
-    /// frame; null means the top-level page.</summary>
-    public Action<string>? FrameNavigate;
 
     /// <summary>
     /// Frame-content resolver installed by the shell: maps a frame/iframe
@@ -760,9 +759,9 @@ public static class DomBindings
         RegisterWindow(globalScope, document, history, canvas, state);
         RegisterNavigator(globalScope);
         RegisterScreen(globalScope, canvas);
-        RegisterLocation(globalScope, document, canvas, state.FrameNavigate);   // before document (document.location)
+        RegisterLocation(globalScope, document, canvas, state.Interpreter?.Frame?.Navigate);   // before document (document.location)
         RegisterDocument(globalScope, document, canvas, state);
-        RegisterHistory(globalScope, history);
+        RegisterHistory(globalScope, history, state.Interpreter?.Frame);
         RegisterImageConstructor(globalScope, canvas, state);
         RegisterOptionConstructor(globalScope);
 
@@ -1796,7 +1795,8 @@ public static class DomBindings
     // history
     // ─────────────────────────────────────────────────────────────────────
 
-    private static void RegisterHistory(JsScope scope, NavigationHistory history)
+    private static void RegisterHistory(JsScope scope, NavigationHistory history,
+                                        FrameNavigation? frame)
     {
         var h = new JsObject();
 
@@ -1804,19 +1804,23 @@ public static class DomBindings
 
         h.Set("back", Fn(scope, "back", (self, args) =>
         {
-            if (history.CanGoBack) history.GoBack();
+            if (frame != null) frame.Go(-1);
+            else if (history.CanGoBack) history.GoBack();
             return JsValue.Undefined;
         }));
 
         h.Set("forward", Fn(scope, "forward", (self, args) =>
         {
-            if (history.CanGoForward) history.GoForward();
+            if (frame != null) frame.Go(1);
+            else if (history.CanGoForward) history.GoForward();
             return JsValue.Undefined;
         }));
 
         h.Set("go", Fn(scope, "go", (self, args) =>
         {
-            if (args.Length > 0)
+            if (frame != null)
+                frame.Go(args.Length > 0 ? (int)args[0].ToNumber() : 0);
+            else if (args.Length > 0)
                 history.Go((int)args[0].ToNumber());
             return JsValue.Undefined;
         }));
