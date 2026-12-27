@@ -361,10 +361,10 @@ public static class StyleResolver
     internal static bool TryResolveHoverChange(
         DomDocument doc, DomElement? previous, DomElement? current, float viewportWidth)
     {
-        if (!CanResolveSubtrees(doc, viewportWidth))
+        if (!CanRestyleSubtrees(doc, viewportWidth))
             return false;
 
-        foreach (var root in HoverChangeRoots(previous, current))
+        foreach (var root in HoverRestyleRoots(doc, previous, current))
         {
             if (!TryResolveElement(root, doc, viewportWidth)) return false;
             // Generated content is only filled in by a document resolve.
@@ -374,6 +374,21 @@ public static class StyleResolver
                 return false;
         }
         return true;
+    }
+
+    /// <summary>The subtrees a hover change can restyle: those whose :hover
+    /// state flipped, and later siblings a + or ~ rule can reach from them.</summary>
+    internal static List<DomElement> HoverRestyleRoots(
+        DomDocument doc, DomElement? previous, DomElement? current)
+    {
+        var roots = HoverChangeRoots(previous, current);
+        foreach (var root in roots.ToArray())
+        {
+            if (root.Parent is DomElement parent && CanAffectSiblings(root, doc))
+                roots.AddRange(parent.ElementChildren().SkipWhile(child => child != root).Skip(1));
+        }
+        // Moving between neighbours lists one of them twice.
+        return roots.Distinct().ToList();
     }
 
     /// <summary>The roots of the subtrees whose :hover state differs between
@@ -393,17 +408,9 @@ public static class StyleResolver
         return roots;
     }
 
-    /// <summary>True when restyling a subtree on its own gives the same result
-    /// as resolving the whole document.</summary>
-    internal static bool CanResolveSubtrees(DomDocument doc, float viewportWidth) =>
-        AuthorRuleCache.TryGetValue(doc, out var cached) &&
-        IsAuthorRuleCacheCurrent(doc, cached) &&
-        cached.ViewportWidth.Equals(viewportWidth) &&
-        !cached.Index.HasSiblingSelectors &&
-        doc.TextSizeScale == 1f;
-
-    /// <summary>Like <see cref="CanResolveSubtrees"/>, for a caller that also
-    /// restyles the siblings <see cref="CanAffectSiblings"/> points at.</summary>
+    /// <summary>True when restyling subtrees gives the same result as resolving
+    /// the whole document, provided the caller also restyles the siblings
+    /// <see cref="CanAffectSiblings"/> points at.</summary>
     internal static bool CanRestyleSubtrees(DomDocument doc, float viewportWidth) =>
         AuthorRuleCache.TryGetValue(doc, out var cached) &&
         IsAuthorRuleCacheCurrent(doc, cached) &&
@@ -786,8 +793,6 @@ public static class StyleResolver
             }
             return subjectTags;
         }
-
-        public bool HasSiblingSelectors => _siblingSelectors.Any();
 
         // Only the tag is compared: the class or attribute that used to match
         // may be the very thing that was just removed.
