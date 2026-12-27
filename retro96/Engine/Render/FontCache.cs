@@ -100,7 +100,9 @@ public class FontCache : IDisposable
             // names to the platform default, which has no CJK glyphs).
             "Yu Gothic", "MS Gothic", "Meiryo", "Noto Sans CJK JP",
             "Noto Sans JP", "Arial Unicode MS", "IPAGothic", "IPAPGothic",
-            "Noto Sans SC", "Noto Serif SC", "WenQuanYi Zen Hei", "Unifont-JP"
+            "Noto Sans SC", "Noto Serif SC", "WenQuanYi Zen Hei", "Unifont-JP",
+            // Symbols the CJK faces lack (ceil/floor brackets).
+            "Segoe UI Symbol", "DejaVu Sans"
         })
         {
             var candidate = Resolve([fallback], sizePx, weight, italic, oblique, scaleX);

@@ -22,6 +22,8 @@ namespace Retro96.Engine.Render;
 /// Latin-1 and typographic-punctuation code point the core fonts DO have
 /// (— – ‘ ’ “ ” • … ™ © ® ° ± × ÷ ¼ ½ ¾ ¹ ² ³) passes through untouched.
 ///
+/// HTML 4.01 entity characters (other than the bullet) are never substituted.
+///
 /// CJK glyphs are left intact so text-aware font resolution can select an
 /// installed fallback family. Idempotent: substitutions are ordinary western
 /// text or engine-private sentinels, so a second pass is safe.
@@ -68,22 +70,20 @@ public static class GlyphSubstitution
         // ── Arrows (U+2190–U+21FF) beyond the core ←↑→↓ ↔ ↕ ──
         ['↻'] = "»", ['↺'] = "«", ['⇄'] = "<->", ['⇆'] = "<->",
         ['↩'] = "<-", ['↪'] = "->", ['➔'] = "->", ['➜'] = "->",
-        ['➤'] = ">", ['⇒'] = "=>", ['⇐'] = "<=", ['⇑'] = "^", ['⇓'] = "v",
+        ['➤'] = ">",
 
         // ── Miscellaneous symbols (U+2600–U+26FF) ──
         ['⚠'] = "!!", ['⚡'] = "!", ['⏱'] = "»", ['⏰'] = "»", ['⌛'] = "o", ['⏳'] = "o",
         ['♪'] = "~", ['♫'] = "~~", ['♬'] = "~~", ['☎'] = "tel", ['☏'] = "tel",
         ['☞'] = ">>", ['☜'] = "<<", ['✌'] = "V", ['✍'] = "W", ['✎'] = "W",
         ['✔'] = "v", ['✗'] = "x", ['✘'] = "x", ['✚'] = "+", ['✖'] = "x",
-        ['♥'] = "H", ['♦'] = "*", ['♣'] = "*", ['♠'] = "*",
         ['⌂'] = "n", ['⌐'] = "r",
         ['☁'] = "o", ['☂'] = "*", ['☼'] = "*", ['☽'] = "(", ['☾'] = ")",
         ['ⓐ'] = "(a)", ['ⓑ'] = "(b)", ['Ⓒ'] = "(c)",
 
         // ── Letterlike (U+2100–U+214F) beyond ™ ──
         ['⅓'] = "1/3", ['⅔'] = "2/3", ['⅛'] = "1/8", ['⅜'] = "3/8",
-        ['⅝'] = "5/8", ['⅞'] = "7/8", ['∞'] = "oo", ['≈'] = "~=",
-        ['≠'] = "!=", ['≤'] = "<=", ['≥'] = ">=", ['∅'] = "0",
+        ['⅝'] = "5/8", ['⅞'] = "7/8",
 
         // ── CJK-adjacent full-width forms that leak onto western pages ──
         ['　'] = " ",
