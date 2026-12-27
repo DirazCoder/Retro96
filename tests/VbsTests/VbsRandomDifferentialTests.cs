@@ -12,7 +12,7 @@ namespace RetroTests;
 /// interpreter is the oracle. On failure, the seed and the generated source
 /// print for reproduction. Fixed time budget well under a minute.
 /// </summary>
-public sealed class VbsRandomDifferentialTests
+public sealed partial class VbsRandomDifferentialTests
 {
     private sealed class RecordingHost : WshStyleVbsHost
     {

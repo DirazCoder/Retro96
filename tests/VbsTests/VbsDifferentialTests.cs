@@ -13,7 +13,7 @@ namespace RetroTests;
 /// Each case is one small feature snippet from the language coverage list;
 /// loop-wrapped variants exercise loop regions and back-edge counting.
 /// </summary>
-public sealed class VbsDifferentialTests
+public sealed partial class VbsDifferentialTests
 {
     private sealed class RecordingHost : WshStyleVbsHost
     {
