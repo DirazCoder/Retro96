@@ -220,10 +220,13 @@ public sealed class VbsParser
                 case "SUB": return ParseProcedure(line, isFunction: false);
                 case "FUNCTION": return ParseProcedure(line, isFunction: true);
                 case "CALL": return ParseCall(line, col);
+                case "ME": return ParseMeStatement(line, isSet: false);
                 case "SET":
                     Advance();
                     if (CheckPunct(".") && _withDepth > 0)
                         return ParseWithQualifiedStatement(line, isSet: true);
+                    if (CheckKw("ME"))
+                        return ParseMeStatement(Peek().Line, isSet: true);
                     return ParseCallOrAssignment(line, isSet: true);
                 case "LET": Advance(); return ParseCallOrAssignment(line, isSet: false);
                 case "STOP": Advance(); return new VbsNopStatement(line);
@@ -892,6 +895,28 @@ public sealed class VbsParser
     {
         int col = Peek().Column;
         VbsExpr callee = new VbsNameExpr(line, ExpectIdentifierName());
+        while (CheckPunct("."))
+        {
+            Advance();
+            callee = new VbsMemberExpr(line, callee, ExpectMemberName());
+        }
+        return ParseCalleeTail(line, col, callee, isSet);
+    }
+
+    /// <summary>`Me.Member = v`, `Set Me.Child = o`, `Me.Method a, b` —
+    /// a statement whose callee starts at the current instance. Only
+    /// valid inside a class, like the Me expression.</summary>
+    private VbsStmt ParseMeStatement(int line, bool isSet)
+    {
+        if (!_inClass)
+            throw Syntax(VbsErrorNumbers.SyntaxError,
+                "'Me' is only valid inside a class", line, Peek().Column);
+        Advance();   // Me
+        int col = Peek().Column;
+        VbsExpr callee = new VbsMeExpr(line);
+        if (!CheckPunct("."))
+            throw Syntax(VbsErrorNumbers.ExpectedStatement,
+                "Expected '.' after 'Me'", line, col);
         while (CheckPunct("."))
         {
             Advance();

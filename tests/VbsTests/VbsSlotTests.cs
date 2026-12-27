@@ -250,4 +250,44 @@ End Function
 WScript.Echo F()");
         Assert.Equal(new[] { "15" }, lines);
     }
+
+
+    private sealed class Rec : WshStyleVbsHost
+    {
+        public override void WriteLine(string text) { }
+    }
+
+    [Fact]
+    public void MeStatementAssignmentAndCall()
+    {
+        // Me.Member = v (assignment target), Me.Method args (call), and
+        // Set Me.Field = o all start statements at the current instance.
+        var lines = Run(@"Class Node
+  Public Name
+  Public Child
+  Sub Configure(n)
+    Me.Name = n
+  End Sub
+  Function Label
+    Label = ""["" & Name & ""]""
+  End Function
+End Class
+Dim a, b
+Set a = New Node
+Set b = New Node
+a.Configure ""root""
+b.Configure ""leaf""
+Set a.Child = b
+WScript.Echo a.Name & ""->"" & a.Child.Name
+WScript.Echo a.Label");
+        Assert.Equal(new[] { "root->leaf", "[root]" }, lines);
+    }
+
+    [Fact]
+    public void MeOutsideClassIsASyntaxError()
+    {
+        Assert.False(VbsEngine.TryCompile("Me.x = 1", out _, out var error));
+        Assert.NotNull(error);
+        Assert.Equal(1002, error!.Number);
+    }
 }
