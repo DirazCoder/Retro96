@@ -52,3 +52,6 @@ desktop.ini
 # es3 conformance generated output
 tests/Es3Conformance/results/
 core
+
+# PerfLab generated frames and diffs
+perfout/
