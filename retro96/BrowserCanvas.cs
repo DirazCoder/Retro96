@@ -6417,8 +6417,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
                     g.FillRectangle(background, face.X + 2, face.Y + 2,
                         Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
                 using (var foreground = new SolidBrush(foregroundColor))
-                    Engine.Render.TextareaOverlay.DrawLines(g, text, geo.Font, geo.Lines,
-                        foreground, textX, textY, geo.TextWidth, lineHeight, scrollLine,
+                    Engine.Render.TextareaOverlay.DrawLines(g.Canvas, text, geo.Font, geo.Lines,
+                        foreground.Prepare(antialias: true), textX, textY, geo.TextWidth, geo.Font.GetHeight(), scrollLine,
                         visibleLines + 1);
 
                 float Measure(int start, int end) => end <= start ? 0f
@@ -6692,8 +6692,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             g.FillRectangle(background, face.X + 2 - scrollX, face.Y + 2 - scrollY,
                 Math.Max(1, face.Width - 4), Math.Max(1, face.Height - 4));
         using (var foreground = new SolidBrush(fieldForeground))
-            Engine.Render.TextareaOverlay.DrawLines(g, text, font, lines, foreground,
-                textX, textY, geo.TextWidth, lineHeight, scrollLine, visibleLines + 1);
+            Engine.Render.TextareaOverlay.DrawLines(g.Canvas, text, font, lines, foreground.Prepare(antialias: true),
+                textX, textY, geo.TextWidth, font.GetHeight(), scrollLine, visibleLines + 1);
 
         if (selEnd > selStart)
         {
