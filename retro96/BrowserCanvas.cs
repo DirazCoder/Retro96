@@ -4260,6 +4260,8 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void OnPaintSurface(SKPaintGLSurfaceEventArgs e)
     {
         using var timing = Retro96.DebugLog.Time("paint");
+        // Scrolling and reflow move boxes, so the covers only last one paint.
+        _occluders = null;
         base.OnPaintSurface(e);
 
         if (!_vsyncConfigured)
@@ -5413,40 +5415,53 @@ public class BrowserCanvas : SKGLControl, IVbsScriptHost
             return Array.Empty<RectangleF>();
 
         var visible = new List<RectangleF> { initial };
-        var pathChild = box;
-        while (pathChild.Parent is { } parent)
-        {
-            var orderedSiblings = parent.Children
-                .Select((sibling, index) => (sibling, index))
-                .OrderBy(item => item.sibling.Element?.Style?.ZIndex ?? 0)
-                .ThenBy(item => item.index)
-                .Select(item => item.sibling)
-                .ToList();
-            int childIndex = orderedSiblings.IndexOf(pathChild);
-            if (childIndex >= 0)
-            {
-                for (int i = childIndex + 1; i < orderedSiblings.Count; i++)
-                {
-                    foreach (var surface in EnumerateSelectionTree(orderedSiblings[i]))
-                    {
-                        if (!HasOpaqueSelectionOccluder(surface))
-                            continue;
+        var root = box;
+        while (root.Parent != null)
+            root = root.Parent;
+        if (_occluders?.Root != root)
+            _occluders = new Occluders(root);
+        if (!_occluders.PaintedAfter.TryGetValue(box, out int first))
+            return visible;
 
-                        var cover = ClipOverlayRectToAncestors(
-                            surface, surface.BorderRect, offsetX, offsetY);
-                        if (cover.Width <= 0.01f || cover.Height <= 0.01f)
-                            continue;
-                        visible = visible.SelectMany(rect => SubtractRect(rect, cover))
-                            .ToList();
-                        if (visible.Count == 0)
-                            return Array.Empty<RectangleF>();
-                    }
-                }
-            }
-            pathChild = parent;
+        for (int i = first; i < _occluders.Covers.Count; i++)
+        {
+            if (_occluders.Covers[i] is not { } cover || !cover.IntersectsWith(initial))
+                continue;
+            visible = visible.SelectMany(rect => SubtractRect(rect, cover)).ToList();
+            if (visible.Count == 0)
+                return Array.Empty<RectangleF>();
         }
 
         return visible;
+    }
+
+    // Built at most once per paint. Walking the later siblings for every
+    // selected span cost spans x boxes, which took seconds on large tables.
+    private static Occluders? _occluders;
+
+    private sealed class Occluders
+    {
+        public readonly LayoutBox Root;
+        // One entry per box in paint order; null when the box hides nothing.
+        public readonly List<RectangleF?> Covers = new();
+        // Index of the first entry painted over a box and its subtree.
+        public readonly Dictionary<LayoutBox, int> PaintedAfter = new();
+
+        public Occluders(LayoutBox root)
+        {
+            Root = root;
+            Add(root);
+        }
+
+        private void Add(LayoutBox box)
+        {
+            Covers.Add(HasOpaqueSelectionOccluder(box)
+                ? ClipOverlayRectToAncestors(box, box.BorderRect, 0f, 0f)
+                : null);
+            foreach (var child in box.Children.OrderBy(c => c.Element?.Style?.ZIndex ?? 0))
+                Add(child);
+            PaintedAfter[box] = Covers.Count;
+        }
     }
 
     private static bool HasOpaqueSelectionOccluder(LayoutBox box)
