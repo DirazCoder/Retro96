@@ -243,16 +243,20 @@ public static class LayoutEngine
             // unaffected, so adoption still works.
             // Adoption republishes only the subtree root, so remember the
             // descendants' links before they are cleared.
-            var previousLinks = document.ElementDescendants()
-                .Where(e => !ReferenceEquals(e, body) && e.LayoutBox != null)
-                .Select(e => (Element: e, Box: e.LayoutBox!))
-                .ToList();
-            foreach (var e in document.ElementDescendants())
+            List<(DomElement Element, LayoutBox Box)> previousLinks;
+            using (Retro96.DebugLog.Time("inc-unlink"))
             {
-                if (!ReferenceEquals(e, body))
+                previousLinks = document.ElementDescendants()
+                    .Where(e => !ReferenceEquals(e, body) && e.LayoutBox != null)
+                    .Select(e => (Element: e, Box: e.LayoutBox!))
+                    .ToList();
+                foreach (var e in document.ElementDescendants())
                 {
-                    e.Box = null;
-                    e.LayoutBox = null;
+                    if (!ReferenceEquals(e, body))
+                    {
+                        e.Box = null;
+                        e.LayoutBox = null;
+                    }
                 }
             }
             bodyBox.Children.Clear();
@@ -267,10 +271,13 @@ public static class LayoutEngine
             using (Retro96.DebugLog.Time("inc-layout"))
                 LayoutBlock(bodyBox, viewportWidth, viewportHeight);
 
-            var liveBoxes = bodyBox.Descendants().ToHashSet();
-            foreach (var (element, box) in previousLinks)
-                if (element.LayoutBox == null && liveBoxes.Contains(box))
-                    PublishBox(element, box);
+            using (Retro96.DebugLog.Time("inc-relink"))
+            {
+                var liveBoxes = bodyBox.Descendants().ToHashSet();
+                foreach (var (element, box) in previousLinks)
+                    if (element.LayoutBox == null && liveBoxes.Contains(box))
+                        PublishBox(element, box);
+            }
 
             foreach (var child in bodyBox.Children)
             {

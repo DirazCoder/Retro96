@@ -83,13 +83,19 @@ internal static class IncrementalLayout
         }
 
         // Has to come first: it can dirty blocks the float check looks at.
-        bool partialRestyle = WillRestyleDirty(document, viewportWidth, viewportHeight);
-        if (partialRestyle)
-            DirtyDependentSiblings(document, body);
+        bool partialRestyle;
+        using (Retro96.DebugLog.Time("inc-check"))
+        {
+            partialRestyle = WillRestyleDirty(document, viewportWidth, viewportHeight);
+            if (partialRestyle)
+                DirtyDependentSiblings(document, body);
+        }
 
         // Floats cross block boundaries, and band math cannot be replayed
         // partially. One that stays inside an untouched block is safe.
-        bool hasFloats = HasFloats(previousRoot);
+        bool hasFloats;
+        using (Retro96.DebugLog.Time("inc-floats"))
+            hasFloats = HasFloats(previousRoot);
         if (hasFloats &&
             (!partialRestyle || LayoutInvalidation.GetDirty(body) == LayoutDirtyKind.Self ||
              !FloatsStayContained(previousRoot, bodyBox)))
@@ -105,7 +111,10 @@ internal static class IncrementalLayout
         }
 
         // Frameset documents have no body-driven flow.
-        if (document.ElementDescendants().Any(e => e.TagName == "frameset"))
+        bool isFrameset;
+        using (Retro96.DebugLog.Time("inc-frameset"))
+            isFrameset = document.ElementDescendants().Any(e => e.TagName == "frameset");
+        if (isFrameset)
         {
             NoteFallback("frameset document");
             return null;
@@ -131,7 +140,8 @@ internal static class IncrementalLayout
 
         // 3 ─ root extent from the live (half-reused) tree, then the new
         //     reusable state is what this pass produced.
-        LayoutEngine.ExpandRootPublic(previousRoot, viewportWidth, viewportHeight);
+        using (Retro96.DebugLog.Time("inc-expand"))
+            LayoutEngine.ExpandRootPublic(previousRoot, viewportWidth, viewportHeight);
         using (Retro96.DebugLog.Time("inc-record"))
         {
             LayoutInvalidation.RecordLaidBoxes(document);
