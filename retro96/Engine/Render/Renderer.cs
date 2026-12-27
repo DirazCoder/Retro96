@@ -2534,9 +2534,9 @@ public class Renderer : IDisposable
             // has to round the same way or it peeks out beside them.
             if (CrispRects && DeviceScale != 1f)
             {
-                float Snap(float v) => MathF.Round(v * DeviceScale) / DeviceScale;
                 rect = RectangleF.FromLTRB(
-                    Snap(rect.Left), Snap(rect.Top), Snap(rect.Right), Snap(rect.Bottom));
+                    SnapToDevice(rect.Left), SnapToDevice(rect.Top),
+                    SnapToDevice(rect.Right), SnapToDevice(rect.Bottom));
             }
 
             g.FillRectangle(FillPaintFor(bg), rect.X, rect.Y, rect.Width, rect.Height);
@@ -3665,23 +3665,27 @@ public class Renderer : IDisposable
         }
     }
 
+    // Halves always round up. MathF.Round's round-to-even would move a box and
+    // the child inside its border by different amounts.
+    private static float SnapToDevice(float v) =>
+        MathF.Floor(v * DeviceScale + 0.5f) / DeviceScale;
+
     private static void FillSnappedSide(
         SkiaRenderContext g, RectangleF rect, float w, Color color, BorderSide side)
     {
         float scale = DeviceScale;
-        float Snap(float v) => MathF.Round(v * scale) / scale;
         float thickness = MathF.Max(1f, MathF.Floor(w * scale)) / scale;
 
         using var brush = CreateFillPaint(color);
         if (side is BorderSide.Top or BorderSide.Bottom)
         {
-            float y = side == BorderSide.Top ? Snap(rect.Top) : Snap(rect.Bottom) - thickness;
-            g.FillRectangle(brush, Snap(rect.Left), y, Snap(rect.Right) - Snap(rect.Left), thickness);
+            float y = side == BorderSide.Top ? SnapToDevice(rect.Top) : SnapToDevice(rect.Bottom) - thickness;
+            g.FillRectangle(brush, SnapToDevice(rect.Left), y, SnapToDevice(rect.Right) - SnapToDevice(rect.Left), thickness);
         }
         else
         {
-            float x = side == BorderSide.Left ? Snap(rect.Left) : Snap(rect.Right) - thickness;
-            g.FillRectangle(brush, x, Snap(rect.Top), thickness, Snap(rect.Bottom) - Snap(rect.Top));
+            float x = side == BorderSide.Left ? SnapToDevice(rect.Left) : SnapToDevice(rect.Right) - thickness;
+            g.FillRectangle(brush, x, SnapToDevice(rect.Top), thickness, SnapToDevice(rect.Bottom) - SnapToDevice(rect.Top));
         }
     }
 
