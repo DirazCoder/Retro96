@@ -2006,7 +2006,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             // unchanged page on each read makes every script pay for page size.
             if (IsLayoutCurrent(document))
                 return;
-            ReflowDocumentToStableViewport();
+            ReflowDocumentToStableViewport(restyleDirtyOnly: true);
             return;
         }
 

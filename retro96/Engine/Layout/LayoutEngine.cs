@@ -230,10 +230,11 @@ public static class LayoutEngine
         {
             var body = BodyOwnerElement(document);
             var previousChildren = bodyBox.Children.ToList();
-            var previousByElement = new Dictionary<DomElement, LayoutBox>();
+            // Positions by value: an adopted child is the same object, moved in place.
+            var previousPositions = new Dictionary<DomElement, (float X, float Y)>();
             foreach (var child in previousChildren)
                 if (child.Element != null)
-                    previousByElement.TryAdd(child.Element, child);
+                    previousPositions.TryAdd(child.Element, (child.X, child.Y));
 
             // Same shape as the full path: regenerate, normalise, lay out.
             // Publishing starts from a clean slate so elements that stop
@@ -271,25 +272,12 @@ public static class LayoutEngine
                 if (element.LayoutBox == null && liveBoxes.Contains(box))
                     PublishBox(element, box);
 
-            // Translation pass: an adopted (frozen) child that placement
-            // moved needs its whole subtree shifted — descendants keep
-            // document-absolute coordinates from the previous pass.
             foreach (var child in bodyBox.Children)
             {
-                if (child.Element == null ||
-                    !previousByElement.TryGetValue(child.Element, out var old))
-                    continue;
-                float dx = child.X - old.X;
-                float dy = child.Y - old.Y;
-                if (Math.Abs(dx) <= 0.01f && Math.Abs(dy) <= 0.01f)
-                    continue;
-                if (child.IsReusedSubtree)
-                {
-                    child.X = old.X;
-                    child.Y = old.Y;
-                    OffsetBoxTree(child, dx, dy);
-                }
-                LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
+                if (child.Element != null &&
+                    previousPositions.TryGetValue(child.Element, out var old) &&
+                    (Math.Abs(child.X - old.X) > 0.01f || Math.Abs(child.Y - old.Y) > 0.01f))
+                    LayoutInvalidation.AddPaintRects(child, old.X, old.Y);
             }
         }
         finally
@@ -1765,7 +1753,8 @@ public static class LayoutEngine
 
             float placedX = contentX + child.MarginLeft;
             float placedY = currentY + collapsedMargin;
-            if (child.MovesAsSubtree)
+            // A reused box still has last pass's descendants, so they move with it.
+            if (child.MovesAsSubtree || child.IsReusedSubtree)
             {
                 OffsetBoxTree(child, placedX - child.X, placedY - child.Y);
             }
