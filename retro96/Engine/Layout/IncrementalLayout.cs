@@ -85,8 +85,15 @@ internal static class IncrementalLayout
         // Floats cross block boundaries: band math cannot be replayed
         // partially.  Conservative gate — no floats anywhere in the tree,
         // or we rebuild.
+        // The restyle can still be partial.  Only do it when the caller skipped
+        // the document resolve: restyling after one would drop generated content.
         if (HasFloats(previousRoot))
         {
+            if (WillRestyleDirty(document, viewportWidth, viewportHeight))
+            {
+                using (Retro96.DebugLog.Time("inc-restyle"))
+                    RestyleDirty(document, body, viewportWidth);
+            }
             NoteFallback("floats present");
             return null;
         }
@@ -134,9 +141,9 @@ internal static class IncrementalLayout
         return root;
     }
 
-    /// <summary>True when the next pass at this size is sure to run
-    /// incrementally and restyle every changed element itself, so the caller
-    /// can skip resolving the whole document first.</summary>
+    /// <summary>True when the next pass at this size is sure to restyle every
+    /// changed element itself, even if its box pass falls back to a full
+    /// build, so the caller can skip resolving the whole document first.</summary>
     internal static bool WillRestyleDirty(
         DomDocument document, float viewportWidth, float viewportHeight)
     {
@@ -154,7 +161,7 @@ internal static class IncrementalLayout
         if (bodyBox == null)
             return false;
         var root = RootOf(bodyBox);
-        if (root == null || root.Element != null || HasFloats(root))
+        if (root == null || root.Element != null)
             return false;
 
         return !document.ElementDescendants().Any(e => e.TagName == "frameset" ||
