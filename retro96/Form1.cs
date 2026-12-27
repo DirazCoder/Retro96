@@ -3885,7 +3885,7 @@ public partial class Form1 : Form
 <HEAD>
 <TITLE>Retro96</TITLE>
 <STYLE TYPE=""text/css"">
-#gear { position: absolute; top: 8px; right: 12px; }
+#gear { position: absolute; top: 8px; right: 12px; z-index: 1; }
 __STYLE__
 </STYLE>
 </HEAD>
