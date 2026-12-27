@@ -132,6 +132,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private SKPicture? _rootDisplayList;
     private RasterizedDisplayList? _rootRasterizedDisplayList;
+    // UI-side: the page the root tiles were last painted for.
+    private DomDocument? _tiledDocument;
     private SizeF _rootDisplayListSize;
     private readonly Dictionary<FrameView, SKPicture> _frameDisplayLists = new();
     private readonly Dictionary<FrameView, RasterizedDisplayList> _frameRasterizedDisplayLists = new();
@@ -5427,6 +5429,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         frame.Retain();
         try
         {
+            // Tiles carry no page identity, and the queued discards can miss
+            // some while a gesture overlaps a page swap.
+            if (!ReferenceEquals(_tiledDocument, frame.Document))
+            {
+                System.Threading.Interlocked.Exchange(ref _rootRasterizedDisplayList, null)?.Dispose();
+                _tiledDocument = frame.Document;
+            }
             while (_tileDiscards.TryPeek(out var discard) && discard.Version <= frame.Version &&
                    _tileDiscards.TryDequeue(out discard))
                 _rootRasterizedDisplayList?.Discard(discard.Areas);
