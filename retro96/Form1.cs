@@ -1158,6 +1158,10 @@ public partial class Form1 : Form
                     {
                         await RenderHtmlAsync(Retro96HomePageHtml(), rawUrl, replaceHistory, myGeneration);
                     }
+                    else if (url.Path.Equals("customise", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await RenderHtmlAsync(HomeCustomization.Load().SettingsPage(), rawUrl, replaceHistory, myGeneration);
+                    }
                     else
                     {
                         HandleInternalScheme(url.Path);
@@ -1313,6 +1317,29 @@ public partial class Form1 : Form
             NavigateTo("retro96://home");
             return;
         }
+    }
+
+    private void SaveHomeCustomization(string formBody)
+    {
+        try
+        {
+            HomeCustomization.Save(formBody);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DebugLog.WriteException("Save home customisation", ex);
+            _statusLabel.Text = "Couldn't save the home page settings: " + ex.Message;
+            return;
+        }
+        NavigateTo("retro96:home");
+    }
+
+    private static bool IsInternalPage(string? value, string page)
+    {
+        if (string.IsNullOrWhiteSpace(value) ||
+            !value.StartsWith("retro96:", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return value["retro96:".Length..].Trim('/').Equals(page, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsWelcomeUrl(string? value)
@@ -3362,6 +3389,14 @@ public partial class Form1 : Form
                                   IReadOnlyList<Engine.Forms.MultipartField>? MultipartFields,
                                   IReadOnlyList<Engine.Forms.MultipartFile>? MultipartFiles) submit)
     {
+        if (IsInternalPage(submit.Url, "save-home"))
+        {
+            // Only our own customise page may write the file; a web page can post here too.
+            if (submit.Frame == null && IsInternalPage(_currentPageUrl, "customise"))
+                SaveHomeCustomization(submit.Body);
+            return;
+        }
+
         if (!BrowserRuntime.FormSubmissionsEnabled)
         {
             _statusLabel.Text = "Form submission blocked by Preferences → Advanced.";
@@ -3834,16 +3869,22 @@ public partial class Form1 : Form
 
     private static string Retro96HomePageHtml()
     {
-        return @"<!DOCTYPE HTML PUBLIC ""-//W3C//DTD HTML 3.2 Final//EN"">
+        var custom = HomeCustomization.Load();
+        string html = @"<!DOCTYPE HTML PUBLIC ""-//W3C//DTD HTML 3.2 Final//EN"">
 <HTML>
 <HEAD>
 <TITLE>Retro96</TITLE>
+<STYLE TYPE=""text/css"">
+#gear { position: absolute; top: 8px; right: 12px; font-family: ""Segoe UI Symbol""; font-size: 18pt; text-decoration: none; }
+__STYLE__
+</STYLE>
 </HEAD>
-<BODY BGCOLOR=""#FFFFFF"" TEXT=""#000000"" LINK=""#0000EE"" VLINK=""#551A8B"" ALINK=""#FF0000"">
+<BODY BGCOLOR=""__BACKGROUND__"" TEXT=""__TEXT__"" LINK=""#0000EE"" VLINK=""#551A8B"" ALINK=""#FF0000"">
+<A ID=""gear"" HREF=""retro96:customise"" TITLE=""Customise this page"">&#9881;</A>
 <CENTER>
 <TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""0"" CELLSPACING=""0"">
 <TR><TD ALIGN=""LEFT"">
-<FONT COLOR=""#000080"" SIZE=""6"" FACE=""Arial, Helvetica""><B>Retro96</B></FONT><BR>
+<FONT COLOR=""#000080"" SIZE=""6"" FACE=""Arial, Helvetica""><B>__HEADING__</B></FONT><BR>
 <FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">A from-scratch browser for the late-1990s web.</FONT><BR>
 <FONT COLOR=""#666666"" SIZE=""2"" FACE=""Arial, Helvetica"">HTML 4.01 &middot; CSS2 &middot; JavaScript &middot; VBScript &middot; Frames &middot; MIDI</FONT>
 </TD></TR>
@@ -3851,7 +3892,7 @@ public partial class Form1 : Form
 
 <BR>
 
-<TABLE WIDTH=""600"" BORDER=""0"" STYLE=""border: 1px solid #AAB6C5"" CELLPADDING=""10"" CELLSPACING=""0"" BGCOLOR=""#F2F2F2"">
+<TABLE ID=""search"" WIDTH=""600"" BORDER=""0"" STYLE=""border: 1px solid #AAB6C5"" CELLPADDING=""10"" CELLSPACING=""0"" BGCOLOR=""#F2F2F2"">
 <TR><TD ALIGN=""LEFT"">
 <FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>Search with FrogFind</B></FONT><BR>
 <FORM ACTION=""http://frogfind.com"" METHOD=""GET"">
@@ -3862,7 +3903,7 @@ public partial class Form1 : Form
 
 <BR>
 
-<TABLE WIDTH=""600"" BORDER=""0"" CELLPADDING=""6"" CELLSPACING=""0"">
+<TABLE ID=""explore"" WIDTH=""600"" BORDER=""0"" CELLPADDING=""6"" CELLSPACING=""0"">
 <TR><TD ALIGN=""LEFT""><FONT SIZE=""3"" FACE=""Arial, Helvetica""><B>Explore</B></FONT></TD></TR>
 <TR><TD ALIGN=""LEFT""><A HREF=""https://web.archive.org/web/19961020015116/http://www3.netscape.com/""><B>Netscape</B></A><BR><FONT SIZE=""2"">Netscape's home page, preserved from October 1996.</FONT></TD></TR>
 <TR><TD ALIGN=""LEFT""><A HREF=""https://web.archive.org/web/19961220034419/http://www.ncsa.uiuc.edu/SDG/Software/Mosaic/NCSAMosaicHome.html""><B>NCSA Mosaic</B></A><BR><FONT SIZE=""2"">The Mosaic home page as captured on December 20, 1996.</FONT></TD></TR>
@@ -3872,9 +3913,13 @@ public partial class Form1 : Form
 <BR>
 <HR WIDTH=""600"" SIZE=""1"">
 <FONT SIZE=""2"" COLOR=""#666666"">The Explore links open Wayback Machine captures from 1996 and 1997.</FONT>
+__HTML__
 </CENTER>
+__SCRIPT__
 </BODY>
 </HTML>";
+
+        return custom.Apply(html);
     }
 
     private static string Retro96AboutPageHtml()
