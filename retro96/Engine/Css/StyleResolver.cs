@@ -967,27 +967,6 @@ public static class StyleResolver
             if (style.BorderLeftStyle is BorderStyleValue.None or BorderStyleValue.Hidden)
                 style.BorderLeftWidth = 0f;
 
-            // CSS list-style-type:none has no marker to reserve the normal
-            // list gutter for.  Keep an explicitly authored margin-left, but
-            // remove the UA 40px list margin when the marker is suppressed.
-            if (elem.TagName is "ul" or "ol" or "menu" or "dir" &&
-                style.ListStyleType == ListStyleType.None &&
-                !style.OwnMarginLeft && style.MarginLeft == 40f)
-            {
-                style.MarginLeft = 0f;
-            }
-
-            // The UA list gutter is represented by 40px of left padding, not
-            // by the marker itself.  list-style-type:none suppresses that
-            // UA padding unless the author explicitly supplied padding-left
-            // or padding shorthand.
-            if (elem.TagName is "ul" or "ol" or "menu" or "dir" &&
-                style.ListStyleType == ListStyleType.None &&
-                !style.OwnPaddingLeft && style.PaddingLeft == 40f)
-            {
-                style.PaddingLeft = 0f;
-            }
-
             if (elem.TagName == "basefont")
                 activeBaseFontSize = doc.BaseFontSize;
 

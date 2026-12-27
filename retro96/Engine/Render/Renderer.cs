@@ -5700,7 +5700,10 @@ public class Renderer : IDisposable
             {
                 float markerX = inside ? insideContentStart - frame.Width - 2f
                     : box.X - frame.Width - 4f - Math.Max(0f, style.MarkerOffset);
-                g.DrawImage(frame, markerX, markerY,
+                float imageLineHeight = firstContent?.Height > 0f
+                    ? firstContent.Height
+                    : font.GetHeight();
+                g.DrawImage(frame, markerX, markerY + (imageLineHeight - frame.Height) * 0.5f,
                     frame.Width, frame.Height);
                 return;
             }

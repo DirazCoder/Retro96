@@ -1019,7 +1019,7 @@ public static class CssParser
                     foreach (var part in SplitTopLevel(value))
                     {
                         var lower = part.ToLowerInvariant();
-                        if (IsListStyleType(lower))
+                        if (lower != "none" && IsListStyleType(lower))
                         {
                             type = part;
                             hasType = true;

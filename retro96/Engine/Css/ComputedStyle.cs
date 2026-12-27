@@ -2277,7 +2277,7 @@ public class ComputedStyle
         foreach (var part in SplitTopLevel(value))
         {
             string lower = part.ToLowerInvariant();
-            if (IsValidListStyleType(part))
+            if (lower != "none" && IsValidListStyleType(part))
             {
                 type = ParseListStyleType(part);
                 hasType = true;
