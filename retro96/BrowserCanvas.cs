@@ -229,8 +229,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private int _engineBatchOwnerThread = -1;
     private volatile bool _publishNeedsInvalidate;
 
-    /// <summary>Invalidate callable from the engine thread: marshals to the
-    /// UI thread via BeginInvoke; direct when already there.</summary>
     // A WinForms timer ticks on the thread that starts it. The engine thread
     // has no message loop, so a timer started there never fires.
     private sealed class UiTimer : Timer
@@ -254,6 +252,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
+    /// <summary>Invalidate callable from the engine thread: marshals to the
+    /// UI thread via BeginInvoke; direct when already there.</summary>
     private void InvalidateFromEngine()
     {
         if (IsDisposed) return;
