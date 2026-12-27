@@ -193,4 +193,61 @@ P = G * 2
 WScript.Echo P");
         Assert.Equal(new[] { "10" }, lines);
     }
+
+    [Fact]
+    public void BareParameterlessFunctionNameCallsIt()
+    {
+        // Real VBScript calls a zero-argument Function on a bare-name
+        // reference, the same way the engine already calls parameterless
+        // builtins (`dtmCreated = Now`).
+        var lines = Run(@"Function F
+  F = 42
+End Function
+Dim q
+q = F
+WScript.Echo ""q="" & q
+If F Then WScript.Echo ""truthy""");
+        Assert.Equal(new[] { "q=42", "truthy" }, lines);
+    }
+
+    [Fact]
+    public void BareParameterizedFunctionStillEmpty()
+    {
+        // (unverified vs cscript) parameterized functions on bare names
+        // keep the historical no-call Empty.
+        var lines = Run(@"Function F(n)
+  F = n * 2
+End Function
+Dim q
+q = F
+WScript.Echo ""q="" & q");
+        Assert.Equal(new[] { "q=" }, lines);
+    }
+
+    [Fact]
+    public void BareSubNameStillEmpty()
+    {
+        // (unverified vs cscript) bare Sub names never call.
+        var lines = Run(@"Dim hits
+hits = 0
+Sub S
+  hits = hits + 1
+End Sub
+Dim q
+q = S
+WScript.Echo ""q="" & q & "" hits="" & hits");
+        Assert.Equal(new[] { "q= hits=0" }, lines);
+    }
+
+    [Fact]
+    public void ReturnVarInsideFunctionIsNotARecursiveCall()
+    {
+        // Inside F, the bare name F is the return variable, not a call.
+        var lines = Run(@"Function F
+  F = 10
+  F = F + 5
+End Function
+WScript.Echo F()");
+        Assert.Equal(new[] { "15" }, lines);
+    }
 }

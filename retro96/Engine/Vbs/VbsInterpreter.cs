@@ -1090,8 +1090,19 @@ public sealed class VbsInterpreter
         if (VbsBuiltins.Constants.TryGetValue(e.Name, out var constant))
             return constant;
 
-        if (_procedures.ContainsKey(e.Name))
-            return VbsVariant.Empty;    // bare function name outside a call
+        if (_procedures.TryGetValue(e.Name, out var proc))
+        {
+            // A parameterless user Function is CALLED on a bare-name
+            // reference, exactly as the engine already treats the
+            // parameterless builtins (Now, Timer, ...) through the Table
+            // path above, and as VBA/VBScript examples use intrinsics
+            // (`dtmCreated = Now`). Subs and parameterized functions keep
+            // the historical no-call Empty (unverified vs cscript — see
+            // the checklist).
+            if (proc.IsFunction && proc.Params.Count == 0)
+                return InvokeProcedure(proc, Array.Empty<VbsExpr>(), f, byrefAllowed: false);
+            return VbsVariant.Empty;
+        }
 
         if (_fallbackItems != null && _fallbackItems.TryGetValue(e.Name, out var hostItem))
             return VbsVariant.Of(hostItem);
