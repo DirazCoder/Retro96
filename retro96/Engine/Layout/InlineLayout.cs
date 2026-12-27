@@ -871,7 +871,13 @@ public static class InlineLayout
                         GetVAlignMode(frag), atomic,
                         atomic || isFirstLetter ? frag.MarginLeft : frag.InlineWrapperMarginLeft,
                         atomic || isFirstLetter ? frag.MarginRight : frag.InlineWrapperMarginRight));
-                    lastWasSpace = isSpace;
+                    // A hidden input draws nothing, so the spaces on either side
+                    // of it still collapse into one.
+                    bool isHiddenInput = frag.Element?.TagName == "input" &&
+                        frag.BoxType == BoxType.Replaced &&
+                        frag.Element.GetAttrOrDefault("type", "text").Trim()
+                            .Equals("hidden", StringComparison.OrdinalIgnoreCase);
+                    if (!isHiddenInput) lastWasSpace = isSpace;
                 }
             }
         }
