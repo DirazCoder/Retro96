@@ -1119,8 +1119,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _framePublishedForCurrentLists = false;
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _rebuildCauses = new();
+
+    // Call chains that dropped the display list, for the timing log.
+    private void NoteRebuildCause()
+    {
+        if (_rebuildCauses.Count >= 6) return;
+        var frames = new System.Diagnostics.StackTrace(1, false).GetFrames();
+        _rebuildCauses.TryAdd(
+            string.Join(" < ", frames.Take(5).Select(frame => frame.GetMethod()?.Name)), 0);
+    }
+
     private void InvalidateDisplayLists()
     {
+        NoteRebuildCause();
         DiscardRootTiles(new[] { new RectangleF(-1e7f, -1e7f, 2e7f, 2e7f) });
         _rootDisplayList?.Dispose();
         _rootDisplayList = null;
@@ -4270,6 +4282,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         var incrementalRects = Engine.Layout.LayoutInvalidation.TakePaintRects();
         if (incrementalRects.Count > 0 && !_displayListsDirty)
         {
+            NoteRebuildCause();
             _rootDisplayList?.Dispose();
             _rootDisplayList = null;
             _rootCompositor?.KeepBlocksOnNextRecord();
@@ -4721,7 +4734,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private SKPicture? BuildRootDisplayList(GRContext? gpuContext)
     {
-        using var timing = Retro96.DebugLog.Time("build-display-list");
+        var causes = string.Join("; ", _rebuildCauses.Keys);
+        _rebuildCauses.Clear();
+        using var timing = Retro96.DebugLog.Time($"build-display-list {{{causes}}}");
         if (_rootBox == null || _document == null ||
             _fontCache == null || _imageCache == null || _resourceLoader == null)
             return null;
@@ -10630,6 +10645,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             !PaintDiff.TryGetDirtyRects(root, stylesBefore, out var dirty, alsoRepaint))
             return false;
 
+        NoteRebuildCause();
         if (view == null)
         {
             _rootDisplayList?.Dispose();
@@ -17113,6 +17129,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         LayoutEngineApi.OffsetBoxTree(box, dx, dy);
         GetRootCompositor()?.NoteMove(element);
+        NoteRebuildCause();
 
         // Glyphs and outlines can paint slightly outside their box.
         before.Inflate(8f, 8f);
@@ -17140,7 +17157,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     // Display lists belong to the engine thread; disposing them from the UI
     // thread races a batch that is recording or wrapping them.
-    public void RequestRerender() => RunOnEngine(RerenderOnEngine);
+    public void RequestRerender()
+    {
+        NoteRebuildCause();
+        RunOnEngine(RerenderOnEngine);
+    }
 
     /// <summary>Repaint for a script write that can't move anything: only the
     /// tiles under the given elements are redrawn.</summary>
