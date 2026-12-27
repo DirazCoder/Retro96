@@ -159,7 +159,7 @@ public class Renderer : IDisposable
     /// <summary>Animation clock seam. Null (default) means the real
     /// wall clock; tests pin it so marquee phases are deterministic and
     /// two renders of the same frame compare pixel-identical.</summary>
-    internal static long? AnimationClockOverride;
+    internal static long? AnimationClockOverride = null;
     internal static long AnimationNow => AnimationClockOverride ?? Environment.TickCount64;
 
     private sealed class SkiaRenderContext : IDisposable
@@ -1067,8 +1067,9 @@ public class Renderer : IDisposable
         };
         canvas.DrawRect(bounds, paint);
         using var text = new SKPaint { Color = color, IsAntialias = true };
+        using var font = new SKFont(SKTypeface.Default, 9);
         canvas.DrawText(label, bounds.Left, Math.Max(10f, bounds.Top - 2f),
-            new SKFont(SKTypeface.Default, 9), text);
+            SKTextAlign.Left, font, text);
     }
 
     private void PaintDocument(SkiaRenderContext g, LayoutBox rootBox, FontCache fonts,

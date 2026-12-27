@@ -577,10 +577,12 @@ public class JsObject
     // deleting the dense slot would bring back the stale dictionary value.
     private void MigrateSparseElements()
     {
+        var elements = FastElements!;
+        var present = FastElementPresent!;
         List<uint>? migrate = null;
         foreach (var k in Properties.Keys)
         {
-            if (IsElementIndex(k, out uint idx) && idx < (uint)FastElements.Length)
+            if (IsElementIndex(k, out uint idx) && idx < (uint)elements.Length)
                 (migrate ??= new List<uint>()).Add(idx);
         }
         if (migrate != null)
@@ -589,8 +591,8 @@ public class JsObject
             {
                 if (Properties.TryGetValue(IndexString(idx), out var v))
                 {
-                    FastElements[idx] = v;
-                    FastElementPresent[idx] = true;
+                    elements[idx] = v;
+                    present[idx] = true;
                     Properties.Remove(IndexString(idx));
                 }
             }

@@ -714,7 +714,7 @@ public sealed class CompositedPageCache : IDisposable
 
             // ABSOLUTE coordinates in the key: a moved chunk re-records
             // (its picture replays at absolute page coordinates).
-            long key = SubtreeKey(chunk.Owner, new SKPoint(0f, 0f),
+            long key = SubtreeKey(chunk.Owner!, new SKPoint(0f, 0f),
                 hoveredElement, focusedElement);
             chunk.Dirty = chunk.Picture == null || chunk.Dirty || key != chunk.StyleKey ||
                           forcedDirtyElements?.Contains(chunk.Element) == true;
