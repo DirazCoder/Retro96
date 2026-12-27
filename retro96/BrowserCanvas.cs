@@ -229,10 +229,24 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// UI thread via BeginInvoke; direct when already there.</summary>
     private void InvalidateFromEngine()
     {
-        if (IsDisposed || !IsHandleCreated) return;
+        if (IsDisposed) return;
         if (!InvokeRequired) { Invalidate(); return; }
+        if (!IsHandleCreated) return;
         try { BeginInvoke(Invalidate); }
         catch (InvalidOperationException) { /* handle torn down under us */ }
+    }
+
+    /// <summary>Invalidate usable INSIDE engine batches: same-thread calls
+    /// invalidate directly (the UI thread); engine-thread calls coalesce to
+    /// one marshalled invalidate at batch end (RunOnEngine).</summary>
+    private void InvalidateFromBatch()
+    {
+        if (InvokeRequired)
+        {
+            _publishNeedsInvalidate = true;
+            return;
+        }
+        Invalidate();
     }
 
     /// <summary>Public wrapper so the shell (Form1) can post engine
@@ -10935,6 +10949,32 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             return;
         }
 
+        // The rest is engine work (hit tests, hover restyle, selection);
+        // coalesce into the newest move through the engine queue so a
+        // pointer storm cannot queue unbounded batches. UI-owned drag state
+        // is read inside the batch (it only changes on UI-thread input).
+        float mx = e.X, my = e.Y;
+        _pendingMouseMove = (mx, my);
+        if (_mouseMoveBatchQueued) return;
+        _mouseMoveBatchQueued = true;
+        if (!RunOnEngine(() =>
+            {
+                _mouseMoveBatchQueued = false;
+                var pending = _pendingMouseMove;
+                RunMouseMoveBatch(new MouseEventArgs(
+                    MouseButtons.None, 0, (int)pending.X, (int)pending.Y, 0));
+            }))
+        {
+            _mouseMoveBatchQueued = false;
+        }
+    }
+
+    private (float X, float Y) _pendingMouseMove;
+    private bool _mouseMoveBatchQueued;
+
+    private void RunMouseMoveBatch(MouseEventArgs e)
+    {
+
         if (_overflowDragElement != null && Capture)
         {
             UpdateOverflowScrollbarDrag(e.X / EffectiveZoom + PaintScrollX,
@@ -11033,7 +11073,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                             : (thumbLeft - metrics.TrackLeft - 1f) /
                                 metrics.Travel * metrics.MaxScroll;
                         PersistFocusedTextareaScrollState();
-                        Invalidate();
+                        InvalidateFromBatch();
                     }
                 }
             }
@@ -11078,7 +11118,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                                     metrics.Travel * metrics.MaxScrollLine),
                                 0, metrics.MaxScrollLine);
                         PersistFocusedTextareaScrollState();
-                        Invalidate();
+                        InvalidateFromBatch();
                     }
                 }
             }
@@ -11103,7 +11143,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         _embeddedMidiVolume = volume;
                         _embeddedMidiPressedAction = "volume:" + volume;
                         EmbeddedMidiControlRequested?.Invoke(_embeddedMidiPressedAction);
-                        Invalidate();
+                        InvalidateFromBatch();
                     }
                 }
             }
@@ -11297,13 +11337,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 _selAnchorOffset = _pendingSelectionAnchorOffset;
                 _selFocus = f ?? _pendingSelectionAnchor;
                 if (f == null) _selFocusOffset = _pendingSelectionAnchorOffset;
-                Invalidate();
+                InvalidateFromBatch();
             }
             else if (_dragMoved && f != null &&
                      (f != oldFocus || _selFocusOffset != oldFocusOffset))
             {
                 _selFocus = f;
-                Invalidate();
+                InvalidateFromBatch();
             }
             if (_dragMoved) _selectionAutoScrollTimer.Start();
             return;
