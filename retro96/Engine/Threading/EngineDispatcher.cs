@@ -55,6 +55,10 @@ public sealed class EngineDispatcher
         IsDeferred = isDeferred;
     }
 
+    /// <summary>True when the caller may read engine-owned state directly.</summary>
+    public bool OwnsCurrentThread =>
+        _inlineThreadId < 0 || Environment.CurrentManagedThreadId == _inlineThreadId;
+
     /// <summary>Runs work on the engine (or inline). Re-entrant calls from
     /// the engine thread itself execute immediately, preserving batch
     /// ordering. Returns false when the work will not run (engine shut

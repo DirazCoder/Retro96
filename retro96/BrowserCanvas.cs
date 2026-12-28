@@ -868,6 +868,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        RegisterRawKeyboard();
         _vsyncConfigured = false;
         UpdateAnimationRefreshRate();
     }
@@ -998,10 +999,62 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return base.ProcessDialogKey(keyData);
     }
 
-    // A touchpad pinch reports Ctrl as held, so letters typed during one reached
-    // the shortcuts instead of the field (d bookmarked the page, x cut text).
-    private const long PinchCtrlHoldMs = 1500;
-    private long? _lastPinchTicks;
+    // A touchpad pinch makes Windows report Ctrl as held although no keyboard
+    // is holding it, so letters typed then reached the shortcuts. Raw input
+    // tells the two apart: only a real keyboard's events carry a device handle.
+    private bool _rawKeyboard, _leftCtrlDown, _rightCtrlDown, _phantomCtrl;
+
+    [System.Runtime.InteropServices.StructLayout(
+        System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct RawInputDevice
+    {
+        public ushort UsagePage, Usage;
+        public uint Flags;
+        public IntPtr Target;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool RegisterRawInputDevices(
+        RawInputDevice[] devices, uint count, uint size);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetRawInputData(IntPtr input, uint command,
+        byte[] data, ref uint size, uint headerSize);
+
+    private void RegisterRawKeyboard()
+    {
+        // Generic desktop page, keyboard usage. Normal key messages still arrive.
+        var keyboard = new RawInputDevice { UsagePage = 1, Usage = 6, Target = Handle };
+        _rawKeyboard = RegisterRawInputDevices([keyboard], 1,
+            (uint)System.Runtime.InteropServices.Marshal.SizeOf<RawInputDevice>());
+    }
+
+    private void TrackPhysicalCtrl(IntPtr input)
+    {
+        const uint RidInput = 0x10000003;
+        const int KeyboardType = 1, KeyBreak = 1, KeyE0 = 2;
+        int header = 8 + 2 * IntPtr.Size;
+        var data = new byte[header + 16];
+        uint size = (uint)data.Length;
+        uint read = GetRawInputData(input, RidInput, data, ref size, (uint)header);
+        if (read == uint.MaxValue || read < header + 8 ||
+            BitConverter.ToInt32(data, 0) != KeyboardType ||
+            BitConverter.ToInt64(data, 8) == 0 && IntPtr.Size == 8 ||
+            BitConverter.ToInt32(data, 8) == 0 && IntPtr.Size == 4 ||
+            BitConverter.ToUInt16(data, header + 6) != (ushort)Keys.ControlKey)
+            return;
+        int flags = BitConverter.ToUInt16(data, header + 2);
+        bool down = (flags & KeyBreak) == 0;
+        if ((flags & KeyE0) != 0) _rightCtrlDown = down;
+        else _leftCtrlDown = down;
+    }
+
+    // Releases made while another window has focus are never reported.
+    protected override void OnLostFocus(EventArgs e)
+    {
+        _leftCtrlDown = _rightCtrlDown = false;
+        base.OnLostFocus(e);
+    }
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool GetKeyboardState(byte[] keyState);
@@ -1023,16 +1076,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (ToUnicode((uint)msg.WParam.ToInt64(), scanCode, keyState, typed, typed.Length, 0) != 1 ||
             typed[0] != '\b' && (typed[0] < ' ' || typed[0] == '\x7f'))
             return false;
-        _lastPinchTicks = Environment.TickCount64;
         OnCanvasKeyPress(this, new KeyPressEventArgs(typed[0]));
         return true;
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (_focusedInput != null && IsEditableField(_focusedInput) &&
-            (keyData & Keys.Control) != 0 && (keyData & Keys.Alt) == 0 &&
-            Environment.TickCount64 - _lastPinchTicks < PinchCtrlHoldMs &&
+        if ((keyData & Keys.Control) == 0)
+            _phantomCtrl = false;
+        else if (_phantomCtrl && !_leftCtrlDown && !_rightCtrlDown &&
+            _focusedInput != null && IsEditableField(_focusedInput) &&
+            (keyData & Keys.Alt) == 0 &&
             TryTypeThroughPinch(msg))
             return true;
 
@@ -8160,6 +8214,19 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_rootBox == null)
             return (Math.Max(1f, viewport.Width / layoutZoom), Math.Max(1f, viewport.Height / layoutZoom));
 
+        // The engine thread rebuilds the tree in place. A UI-thread walk could
+        // see it half laid out and cache that height, so use the engine's last
+        // measurement instead.
+        if (!_engineDispatcher.OwnsCurrentThread)
+        {
+            var known = _documentContentExtentDirty
+                ? new SizeF(PublishedExtent.Width, PublishedExtent.Height)
+                : _documentContentExtent;
+            return (
+                Math.Max(known.Width, viewport.Width / layoutZoom),
+                Math.Max(known.Height, viewport.Height / layoutZoom));
+        }
+
         if (IsTopLevelFrameset && !IsGestureZoomActive)
         {
             return (
@@ -8747,6 +8814,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     protected override void WndProc(ref Message m)
     {
         const int WM_MOUSEHWHEEL = 0x020E;
+        const int WM_INPUT = 0x00FF;
+        if (m.Msg == WM_INPUT)
+            TrackPhysicalCtrl(m.LParam); // base.WndProc still has to clean up
         if (m.Msg == WM_MOUSEHWHEEL)
         {
             long lp = m.LParam.ToInt64();
@@ -8782,9 +8852,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // therefore a no-op; it cannot freely zoom the page below the control zoom.
         if ((ModifierKeys & Keys.Control) == Keys.Control)
         {
-            // A mouse wheel moves in whole notches; anything else is a pinch.
-            if (e.Delta % 120 != 0)
-                _lastPinchTicks = Environment.TickCount64;
+            // Remote Desktop keystrokes may have no device handle, so leave
+            // Ctrl alone there.
+            _phantomCtrl = _rawKeyboard && !SystemInformation.TerminalServerSession &&
+                !_leftCtrlDown && !_rightCtrlDown;
 
             // Touchpad pinches arrive as many small deltas, so only a full
             // notch moves one step on the zoom ladder.
@@ -11140,10 +11211,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Everything from here reads the box tree (hit tests, press states,
         // :active restyle, selection anchors): engine work. Fast-path UI
         // captures (scrollbar drags) return without queuing.
-        RunOnEngine(() => RunMouseDownBatch(e));
+        // Multi-click timing is about the clicks, not about when a busy engine
+        // gets round to them.
+        long clickTicks = Environment.TickCount64;
+        RunOnEngine(() => RunMouseDownBatch(e, clickTicks));
     }
 
-    private void RunMouseDownBatch(MouseEventArgs e)
+    private void RunMouseDownBatch(MouseEventArgs e, long clickTicks)
     {
         var currentDocument = _document;
         if (e.Button != MouseButtons.Left || _rootBox == null || currentDocument == null)
@@ -11456,7 +11530,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 int frameTextOffset = frameTextHit.Value.Offset;
                 _focusedFrame = frameHit.Box;
                 _selStart = e.Location;
-                long frameNow = Environment.TickCount64;
+                long frameNow = clickTicks;
                 var frameTextClickIdentity = GetTextClickIdentity(frameTextAnchor);
                 bool continuingFrameTextClick =
                     _lastTextClickFrame == frameView &&
@@ -11604,7 +11678,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         int anchorOffset = textHit?.Offset ?? 0;
         // A triple click beside the text in a cell still selects its line.
         var clickedLine = anchor ?? NearestTextInCell(deepest, y);
-        long now = Environment.TickCount64;
+        long now = clickTicks;
         var textClickIdentity = GetTextClickIdentity(clickedLine);
         bool continuingTextClick = clickedLine != null &&
             _lastTextClickFrame == null &&
@@ -11616,6 +11690,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _textClickCount = continuingTextClick
             ? Math.Min(3, Math.Max(_textClickCount + 1, eventClicks))
             : eventClicks;
+        Retro96.DebugLog.Write($"text-click count={_textClickCount} clicks={e.Clicks} " +
+            $"gap={now - _lastTextClickTicks}ms block={textClickIdentity?.TagName}");
         _lastTextClickBox = clickedLine;
         _lastTextClickElement = textClickIdentity;
         _lastTextClickFrame = null;
