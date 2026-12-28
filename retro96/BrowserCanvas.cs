@@ -846,9 +846,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _imageRepaintTimer.Tick += (_, _) =>
         {
             _imageRepaintTimer.Stop();
-            if (MarkArrivedImagesDirty())
-                ReflowDocument();
-            RequestRerender();
+            var arrived = _arrivedImages.ToHashSet(StringComparer.Ordinal);
+            _arrivedImages.Clear();
+            // A reflow rewrites the box tree in place, so doing it here would
+            // pull it out from under the engine thread while the page loads.
+            RunOnEngine(() =>
+            {
+                if (MarkArrivedImagesDirty(arrived))
+                    ReflowDocument();
+                RequestRerender();
+            });
         };
         _caretTimer.Tick += OnCaretTick;
         _fieldDragAutoScrollTimer.Tick += OnFieldDragAutoScrollTick;
@@ -1385,7 +1392,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     // Only images without both WIDTH and HEIGHT can change the layout.
-    private bool MarkArrivedImagesDirty()
+    private bool MarkArrivedImagesDirty(HashSet<string> arrived)
     {
         bool marked = false;
         string? baseUrl = _document?.BaseUrl?.ToAbsolute();
@@ -1395,12 +1402,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 continue;
             string? src = img.GetAttr("src") ?? img.GetAttr("lowsrc");
             if (string.IsNullOrEmpty(src) ||
-                !_arrivedImages.Contains(Engine.Render.ImageCache.ResolveUrl(src, baseUrl)))
+                !arrived.Contains(Engine.Render.ImageCache.ResolveUrl(src, baseUrl)))
                 continue;
             LayoutInvalidation.MarkSelfDirty(img);
             marked = true;
         }
-        _arrivedImages.Clear();
         return marked;
     }
 
@@ -8795,8 +8801,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // relayout triggered by a DOM/style change. Do one synchronous stable
         // pass in that case so the bottom scrollbar and its viewport geometry
         // agree before we calculate the scroll range.
-        if (_scrollbarVisibilityDirty && !IsGestureZoomActive)
-            ReflowDocumentToStableViewport();
+        ReflowForStaleScrollbars();
 
         var viewport = GetViewportSize();
         var content = GetDocumentContentSize();
@@ -8987,8 +8992,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             // Shift+wheel: horizontal. Keep the committed scrollbar state
             // synchronized before the first horizontal move after a reflow.
-            if (_scrollbarVisibilityDirty && !IsGestureZoomActive)
-                ReflowDocumentToStableViewport();
+            ReflowForStaleScrollbars();
             CloseMenusOnScroll();
             ScrollBy(-(e.Delta / 120f) * 60f, 0f);
             return;
@@ -9259,6 +9263,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// the other scrollbar is needed; probing the four states avoids the old
     /// one-frame V/H oscillation during repeated zoom operations.
     /// </summary>
+    // Wheel messages arrive on the UI thread; the reflow belongs to the engine.
+    private void ReflowForStaleScrollbars()
+    {
+        if (!_scrollbarVisibilityDirty || IsGestureZoomActive) return;
+        RunOnEngine(() =>
+        {
+            // Ticks queued behind a slow batch find the work already done.
+            if (_scrollbarVisibilityDirty && !IsGestureZoomActive)
+                ReflowDocumentToStableViewport();
+        });
+    }
+
     private bool ReflowDocumentToStableViewport(bool preserveGestureViewport = false, bool restyleDirtyOnly = false)
     {
         // Zoom and wheel reach here on the UI thread while the engine thread may
