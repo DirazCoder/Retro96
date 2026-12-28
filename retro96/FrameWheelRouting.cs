@@ -154,9 +154,10 @@ public partial class BrowserCanvas
         {
             int index = FrameScrollContainerIndexAt(frame, docX, docY);
             if (index < 0) return;
-            var info = frame.ScrollContainers[index];
-            PostEngineScrollMessage(new EngineScrollMessage(
-                EngineScrollTarget.OverflowContainer, info, wheelDelta, horizontal));
+            var message = new EngineScrollMessage(EngineScrollTarget.OverflowContainer,
+                frame.ScrollContainers[index], wheelDelta, horizontal);
+            // As an engine batch, so the scrolled box is published right away.
+            RunOnEngine(() => PostEngineScrollMessage(message));
         }
         finally
         {

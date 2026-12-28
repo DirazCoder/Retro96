@@ -1189,7 +1189,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void InvalidateScrolledBox(LayoutBox box)
     {
         var element = box.Element!;
-        if (element.IsCompositedLayer) return;
+        if (element.IsCompositedLayer)
+        {
+            // The box has its own layer, but the frame still holds the old
+            // picture of it until the next publish.
+            _framePublishedForCurrentLists = false;
+            return;
+        }
 
         bool nested = false;
         for (var ancestor = box.Parent; ancestor != null; ancestor = ancestor.Parent)
