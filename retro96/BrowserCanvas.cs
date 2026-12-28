@@ -9263,13 +9263,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _scrollOffset.Y = 0f;
     }
 
-    /// <summary>
-    /// Reflows the top-level document against all four scrollbar states and
-    /// commits the least-reserved exact fixed point. A scrollbar changes the
-    /// available width/height, which can change wrapping and therefore whether
-    /// the other scrollbar is needed; probing the four states avoids the old
-    /// one-frame V/H oscillation during repeated zoom operations.
-    /// </summary>
     // Wheel messages arrive on the UI thread; the reflow belongs to the engine.
     private void ReflowForStaleScrollbars()
     {
@@ -9282,6 +9275,13 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         });
     }
 
+    /// <summary>
+    /// Reflows the top-level document against all four scrollbar states and
+    /// commits the least-reserved exact fixed point. A scrollbar changes the
+    /// available width/height, which can change wrapping and therefore whether
+    /// the other scrollbar is needed; probing the four states avoids the old
+    /// one-frame V/H oscillation during repeated zoom operations.
+    /// </summary>
     private bool ReflowDocumentToStableViewport(bool preserveGestureViewport = false, bool restyleDirtyOnly = false)
     {
         // Zoom and wheel reach here on the UI thread while the engine thread may
