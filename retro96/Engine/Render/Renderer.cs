@@ -35,6 +35,10 @@ public class Renderer : IDisposable
     private int _clippedPaintDepth;
     private readonly Dictionary<LayoutBox, SKRect?> _cullBounds = new();
 
+    /// <summary>Recorded contents of scroll boxes, owned by the caller so they
+    /// survive a scroll. A null entry marks a box that can't be replayed.</summary>
+    internal Dictionary<LayoutBox, SKPicture?>? ScrollContentCache { get; set; }
+
     internal static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
     private static readonly List<string> MonospaceFamily = ["Courier New", "monospace"];
 
@@ -1755,29 +1759,49 @@ public class Renderer : IDisposable
         bool reuseBlocks = _reusableBlocks != null && !clipsChildren &&
             box.Element?.TagName == "body";
 
-        foreach (var child in PaintOrder(box))
+        void PaintChildren(SkiaRenderContext target)
         {
-            if (_clippedPaintDepth > 0 && CullBounds(child) is { } bounds &&
-                g.Canvas.QuickReject(bounds))
-                continue;
-
-            if (reuseBlocks && TryPaintCachedBlock(g, child, fonts, images, hoveredElement,
-                    blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
-                    skipFixedPositioned))
-                continue;
-
-            // FIX: one bad subtree used to abort every sibling after it
-            // (the exception unwound straight to the root catch).  Skip the
-            // failure, log it, keep painting the rest of the page.
-            try
+            foreach (var child in PaintOrder(box))
             {
-                PaintBox(g, child, fonts, images, hoveredElement, blinkVisible, focusedElement,
-                    skipAnimatedContent, skipAnimatedImages, skipFixedPositioned);
+                if (_clippedPaintDepth > 0 && CullBounds(child) is { } bounds &&
+                    target.Canvas.QuickReject(bounds))
+                    continue;
+
+                if (reuseBlocks && TryPaintCachedBlock(target, child, fonts, images, hoveredElement,
+                        blinkVisible, focusedElement, skipAnimatedContent, skipAnimatedImages,
+                        skipFixedPositioned))
+                    continue;
+
+                // FIX: one bad subtree used to abort every sibling after it
+                // (the exception unwound straight to the root catch).  Skip the
+                // failure, log it, keep painting the rest of the page.
+                try
+                {
+                    PaintBox(target, child, fonts, images, hoveredElement, blinkVisible, focusedElement,
+                        skipAnimatedContent, skipAnimatedImages, skipFixedPositioned);
+                }
+                catch (Exception ex)
+                {
+                    Retro96.DebugLog.WriteException("Renderer.PaintBox(child)", ex);
+                }
             }
-            catch (Exception ex)
-            {
-                Retro96.DebugLog.WriteException("Renderer.PaintBox(child)", ex);
-            }
+        }
+
+        if (overflow is OverflowValue.Scroll or OverflowValue.Auto &&
+            ScrollContentCache is { } cache)
+        {
+            if (!cache.TryGetValue(box, out var content))
+                cache[box] = content = CanReplayScrollContent(box)
+                    ? RecordScrollContent(PaintChildren)
+                    : null;
+            if (content != null)
+                g.Canvas.DrawPicture(content);
+            else
+                PaintChildren(g);
+        }
+        else
+        {
+            PaintChildren(g);
         }
 
         if (clipsChildren)
@@ -1790,6 +1814,31 @@ public class Renderer : IDisposable
                 PaintOverflowScrollbars(g, box, scrollMetrics);
         }
     }
+
+    private SKPicture RecordScrollContent(Action<SkiaRenderContext> paint)
+    {
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(SKRect.Create(-1e6f, -1e6f, 2e6f, 2e6f));
+        // No culling: what's out of view now is what gets scrolled to.
+        int depth = _clippedPaintDepth;
+        _clippedPaintDepth = 0;
+        using (var context = new SkiaRenderContext(canvas))
+            paint(context);
+        _clippedPaintDepth = depth;
+        return recorder.EndRecording();
+    }
+
+    // Only content that looks the same at every scroll offset and on every
+    // tick can be replayed.
+    private static bool CanReplayScrollContent(LayoutBox box) =>
+        box.Descendants().All(child =>
+            !child.IsPositioned && !child.IsFloated &&
+            (child.EffectiveStyle?.ZIndex ?? 0) == 0 &&
+            !(child.Element is { } element && ReferenceEquals(element.LayoutBox, child) &&
+              element.Style?.Overflow is not (null or OverflowValue.Visible)) &&
+            child.Element?.TagName is not ("marquee" or "blink" or "img" or "input" or "select" or
+                "textarea" or "button" or "embed" or "object" or "applet" or "iframe") &&
+            !InsideBlink(child.Element));
 
     /// <summary>Everything a subtree can paint, or null when it must never be
     /// skipped (fixed boxes and marquees draw away from their layout position).</summary>

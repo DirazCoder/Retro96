@@ -182,7 +182,24 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // True once the current display-list state has been captured into a
     // frame; cleared by anything that invalidates the display lists so the
     // next paint-visible point republishes.
-    private bool _framePublishedForCurrentLists;
+    // Going stale for any reason drops the recorded scroll box contents, so a
+    // new invalidation path can't leave old content on screen. Wheel scrolling
+    // writes the field directly to keep them.
+    private bool _framePublishedForCurrentLists
+    {
+        get => _framePublished;
+        set
+        {
+            if (!value) _boxContentVersion++;
+            _framePublished = value;
+        }
+    }
+    private bool _framePublished;
+    private int _boxContentVersion;
+
+    // Engine thread only.
+    private readonly Dictionary<LayoutBox, SKPicture?> _scrollContents = new();
+    private int _scrollContentsVersion;
     // UI→engine scroll hand-off with version guards (see ScrollSync). The
     // UI scrolls the last frame immediately and posts the offset; the
     // publisher adopts it so the next frame carries it.
@@ -1192,8 +1209,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (element.IsCompositedLayer)
         {
             // The box has its own layer, but the frame still holds the old
-            // picture of it until the next publish.
-            _framePublishedForCurrentLists = false;
+            // picture of it until the next publish. Only the offset changed.
+            _framePublished = false;
             return;
         }
 
@@ -4785,12 +4802,22 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _rootAnimatedImagesCached = true;
         }
         var rootLayers = _rootBox == null ? new List<LayoutBox>() : Renderer.OverlayLayers(_rootBox);
+        if (_scrollContentsVersion != _boxContentVersion)
+        {
+            foreach (var picture in _scrollContents.Values)
+                picture?.Dispose();
+            _scrollContents.Clear();
+            _scrollContentsVersion = _boxContentVersion;
+        }
+        renderer.ScrollContentCache = _scrollContents;
         foreach (var box in _rootAnimatedSubtrees)
             RecordAnimatedLayer(result, null, box, rootLayers, canvas =>
                 renderer.RenderAnimatedBoxToCanvas(canvas, box,
                     _document, _fontCache, _imageCache,
                     _lastHoveredElement, _blinkVisible,
                     _focusedInputFrame == null ? _focusedInput : null, gpuContext));
+        // The same renderer also paints live and for frames.
+        renderer.ScrollContentCache = null;
         // The display lists skip animated GIFs, so these layers are the
         // only place they get drawn.
         foreach (var box in _rootAnimatedImages)
