@@ -9649,21 +9649,88 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void RepaintFocusedField()
     {
         var el = _focusedInput;
-        var doc = _document;
-        if (el == null || doc == null || _focusedInputFrame != null)
+        var frame = _focusedInputFrame;
+        var doc = frame?.Document ?? _document;
+        if (el == null || doc == null)
         {
             RequestRerender();
             return;
         }
         RunOnEngine(() =>
         {
+            if (frame == null && TryPatchFieldIntoPage(el))
+            {
+                InvalidateFromBatch();
+                return;
+            }
             if (!TryRepaintChangedAreas(doc, new Dictionary<DomElement, int>(), [el]))
             {
                 RerenderOnEngine();
                 return;
             }
+            // A frame-only repaint leaves the root list intact, so nothing
+            // else would trigger a republish.
+            if (frame != null) _framePublishedForCurrentLists = false;
             InvalidateFromBatch();
         });
+    }
+
+    // The page picture as it was before the last patch, and the patched one.
+    // Patching always starts from the former, so pictures never nest deeper.
+    private SKPicture? _fieldBasePicture;
+    private SKPicture? _fieldPatchedPicture;
+
+    /// <summary>Paints one field over the existing page picture instead of
+    /// re-recording the page. Declines where painting the box on top would not
+    /// match a real recording.</summary>
+    private bool TryPatchFieldIntoPage(DomElement el)
+    {
+        if (_displayListsDirty || _rootDisplayList == null || _rootBox == null ||
+            _document == null || _fontCache == null || _imageCache == null ||
+            GetRootCompositor() is not { } compositor || _compositorRenderer == null)
+            return false;
+
+        var box = FindBoxForElement(_rootBox, el);
+        if (box == null || Renderer.HasFixedPositionedAncestor(box))
+            return false;
+        for (var ancestor = box; ancestor != null; ancestor = ancestor.Parent)
+            if (ancestor.ScrollOffsetX != 0f || ancestor.ScrollOffsetY != 0f ||
+                ancestor.Element is { } owner &&
+                (owner.IsCompositedLayer || owner.TagName is "marquee" or "blink"))
+                return false;
+
+        var area = box.BorderRect;
+        float bleed = 8f + (el.Style?.OutlineWidth ?? 0f);
+        area.Inflate(bleed, bleed);
+
+        bool alreadyPatched = ReferenceEquals(_rootDisplayList, _fieldPatchedPicture);
+        var basePicture = alreadyPatched ? _fieldBasePicture! : _rootDisplayList;
+
+        Renderer.CrispRects = EffectiveZoom >= 1f;
+        Renderer.DeviceScale = EffectiveZoom;
+        using var recorder = new SKPictureRecorder();
+        var canvas = recorder.BeginRecording(SKRect.Create(0f, 0f,
+            _rootDisplayListSize.Width, _rootDisplayListSize.Height), useRTree: true);
+        canvas.DrawPicture(basePicture);
+        _compositorRenderer.RecordParticipantChunk(canvas, box, _document,
+            _fontCache, _imageCache, _lastHoveredElement, _blinkVisible,
+            _keyboardFocusOutlineVisible && _keyboardFocusFrame == null
+                ? _document.FocusedElement : null);
+        var patched = recorder.EndRecording();
+
+        if (alreadyPatched)
+            _rootDisplayList.Dispose();
+        else
+        {
+            _fieldBasePicture?.Dispose();
+            _fieldBasePicture = basePicture;
+        }
+        _rootDisplayList = _fieldPatchedPicture = patched;
+
+        // The compositor's chunks still hold the old value.
+        compositor.MarkContentStale(new[] { area });
+        DiscardRootTiles(new[] { area });
+        return true;
     }
 
     // ── Field text helpers ────────────────────────────────────────────────

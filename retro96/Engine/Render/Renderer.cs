@@ -1324,7 +1324,7 @@ public class Renderer : IDisposable
         return false;
     }
 
-    private static bool HasFixedPositionedAncestor(LayoutBox box)
+    internal static bool HasFixedPositionedAncestor(LayoutBox box)
     {
         for (var current = box; current != null; current = current.Parent)
             if (IsFixedPrincipalBox(current))
@@ -1500,12 +1500,8 @@ public class Renderer : IDisposable
     /// <summary>Pixels per CSS pixel, so a moved picture stays on the grid.</summary>
     internal float BlockSnapScale { get; set; } = 1f;
 
-    // TODO: drop once the repeat re-records are explained.
-    private readonly Dictionary<LayoutBox, string> _dropReasons = new();
-
     internal void DropBlockPictures()
     {
-        _dropReasons.Clear();
         foreach (var block in _blockPictures.Values)
             block.Picture.Dispose();
         _blockPictures.Clear();
@@ -1518,21 +1514,21 @@ public class Renderer : IDisposable
     {
         foreach (var (box, block) in _blockPictures.ToArray())
         {
-            // Without this every block near the repaint gets re-recorded. The
-            // repainted areas already allow for overhang.
-            var bounds = block.Picture.CullRect;
-            bounds.Inflate(-BlockRecordMargin, -BlockRecordMargin);
-            bounds.Offset(box.X - block.X, box.Y - block.Y);
-            var hit = repainted.FirstOrDefault(area => bounds.IntersectsWith(
-                SKRect.Create(area.X, area.Y, area.Width, area.Height)));
-            if (hit.IsEmpty)
+            // Box by box: one rectangle around the whole subtree can stretch
+            // to the top of the page and drop blocks nowhere near the repaint.
+            if (!box.Descendants().Prepend(box).Any(Repainted))
                 continue;
-            _dropReasons[box] = $"dropped, covers y {bounds.Top:0}..{bounds.Bottom:0}, " +
-                $"repaint y {hit.Top:0}..{hit.Bottom:0}";
             block.Picture.Dispose();
             _blockPictures.Remove(box);
         }
         KeepBlockPictures = true;
+
+        bool Repainted(LayoutBox current)
+        {
+            var bounds = current.BorderRect;
+            bounds.Inflate(8f, 8f);
+            return repainted.Any(area => area.IntersectsWith(bounds));
+        }
     }
 
     private bool TryPaintCachedBlock(SkiaRenderContext g, LayoutBox block, FontCache fonts,
@@ -1545,8 +1541,6 @@ public class Renderer : IDisposable
 
         float dx = 0f, dy = 0f;
         BlockPicture? cached = null;
-        string missReason = _dropReasons.Remove(block, out var dropReason)
-            ? dropReason : "no picture";
         if (_reusableBlocks!.Remove(block, out var previous))
         {
             dx = block.X - previous.X;
@@ -1554,17 +1548,12 @@ public class Renderer : IDisposable
             if (previous.Key == key && OnPixelGrid(dx) && OnPixelGrid(dy))
                 cached = previous;
             else
-            {
-                missReason = previous.Key != key ? "key changed" : "off pixel grid";
                 previous.Picture.Dispose();
-            }
         }
 
         if (cached == null)
         {
-            // TODO: drop the detail once the repeat re-records are explained.
-            using var timing = Retro96.DebugLog.Time(
-                $"rec-block <{block.Element?.TagName}> y={block.Y:0} h={block.Height:0} {missReason}");
+            using var timing = Retro96.DebugLog.Time("rec-block");
             var bounds = SKRect.Create(block.BorderRect.X, block.BorderRect.Y,
                 block.BorderRect.Width, block.BorderRect.Height);
             bounds.Union(CompositedPageCache.SubtreeBounds(block));
