@@ -4609,6 +4609,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
 
         _lastPublishStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+        using var publishTiming = Retro96.DebugLog.Time("publish-frame");
         try
         {
             var builder = new PublishedFrameBuilder(++_frameVersion);
@@ -4759,6 +4760,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// engine pass uses, so no separate layer is needed for them.</summary>
     private List<PublishedFrame.AnimatedLayer> RecordAnimatedLayers(GRContext? gpuContext)
     {
+        using var timing = Retro96.DebugLog.Time("record-animated");
         var result = new List<PublishedFrame.AnimatedLayer>();
         var renderer = GetAnimationRenderer();
         if (renderer == null || _document == null || _fontCache == null || _imageCache == null)
