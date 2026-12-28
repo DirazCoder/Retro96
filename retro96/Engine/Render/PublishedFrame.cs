@@ -196,7 +196,8 @@ public sealed class PublishedFrame : IDisposable
         // Owning frame box, or null for the top-level document.
         LayoutBox? OwnerFrameBox,
         SKRect DestRect,              // document-space (or frame-space) rect
-        SharedPicture Picture);
+        SharedPicture Picture,
+        bool Offscreen = false);      // scroll boxes: replay via a surface
 
     /// <summary>One wheel-scrollable overflow box, pre-resolved.</summary>
     public readonly record struct ScrollContainerInfo(

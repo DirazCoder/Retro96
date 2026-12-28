@@ -4830,7 +4830,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             var picture = recorder.EndRecording();
             if (picture != null)
                 layers.Add(new PublishedFrame.AnimatedLayer(
-                    ownerFrameBox, bounds, SharedPicture.Adopt(picture)));
+                    ownerFrameBox, bounds, SharedPicture.Adopt(picture),
+                    Offscreen: box.Element?.Style?.Overflow is
+                        OverflowValue.Scroll or OverflowValue.Auto));
         }
         catch (Exception ex)
         {
@@ -5649,7 +5651,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                                 dest.Right <= scrollX || dest.Bottom <= scrollY ||
                                 dest.Left >= scrollX + logicalVw || dest.Top >= scrollY + logicalVh)
                                 continue;
-                            canvas.DrawPicture(animated.Picture.Picture);
+                            if (!animated.Offscreen)
+                            {
+                                canvas.DrawPicture(animated.Picture.Picture);
+                                continue;
+                            }
+                            // As in PaintAnimatedSubtrees: a scroll box goes
+                            // through a surface, not straight to the GL framebuffer.
+                            int boxState = canvas.Save();
+                            canvas.ClipRect(dest);
+                            DrawSharedPictureViaViewport(canvas, animated.Picture, currentGpuContext);
+                            canvas.RestoreToCount(boxState);
                         }
                         FlushForTiming(canvas);
                     }
