@@ -476,9 +476,7 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
                 element.TagName.Equals(part.Value, StringComparison.OrdinalIgnoreCase),
             PartType.Class =>
                 part.Value != null &&
-                element.HasAttr("class") &&
-                element.GetAttr("class")!.Split()
-                       .Contains(part.Value, StringComparer.Ordinal),
+                HasClass(element.GetAttr("class"), part.Value),
             PartType.Id =>
                 part.Value != null &&
                 element.HasAttr("id") &&
@@ -492,6 +490,28 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
             PartType.Universal => true,
             _ => false
         };
+    }
+
+    // Scans in place: this runs per element per rule, so no Split().
+    internal static bool HasClass(string? classList, string? className)
+    {
+        if (string.IsNullOrEmpty(classList) || string.IsNullOrEmpty(className))
+            return false;
+
+        int start = 0;
+        while (start < classList.Length)
+        {
+            while (start < classList.Length && char.IsWhiteSpace(classList[start]))
+                start++;
+            int end = start;
+            while (end < classList.Length && !char.IsWhiteSpace(classList[end]))
+                end++;
+            if (end > start &&
+                classList.AsSpan(start, end - start).SequenceEqual(className))
+                return true;
+            start = end;
+        }
+        return false;
     }
 
     private static bool IsIdentifierStart(char value) =>

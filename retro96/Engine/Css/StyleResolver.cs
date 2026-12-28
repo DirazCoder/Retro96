@@ -526,7 +526,7 @@ public static class StyleResolver
         if (!cached.Index.HasImportantDeclaration(property))
             return false;
 
-        foreach (var rule in cached.Index.ForTag(element.TagName))
+        foreach (var rule in cached.Index.ForElement(element))
         {
             foreach (var selector in rule.Selectors)
             {
@@ -796,6 +796,11 @@ public static class StyleResolver
         private readonly Dictionary<string, CssRule[]> _rulesByTag = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _importantProperties;
         private readonly CssSelector[] _siblingSelectors;
+        // Rule positions, bucketed by what each selector's subject requires.
+        private readonly Dictionary<string, List<int>> _rulesById = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<int>> _rulesByClass = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<int>> _otherRulesByTag = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<int> _universalRules = new();
 
         public AuthorRuleIndex(IReadOnlyList<CssRule> rules)
         {
@@ -812,6 +817,67 @@ public static class StyleResolver
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             _rules = rules.Select(rule => (rule, SubjectTags(rule))).ToArray();
+
+            for (int i = 0; i < _rules.Length; i++)
+                foreach (var selector in _rules[i].Rule.Selectors)
+                    Bucket(selector, i);
+        }
+
+        // One bucket per selector, the most selective first: id, class, tag.
+        private void Bucket(CssSelector selector, int rule)
+        {
+            string? id = null, className = null, tag = null;
+            for (int i = selector.Parts.Count - 1; i >= 0; i--)
+            {
+                var part = selector.Parts[i];
+                if (part.Kind is PartType.Descendant or PartType.Child or
+                    PartType.AdjacentSibling or PartType.GeneralSibling)
+                    break;
+                if (part.Kind == PartType.Id) id ??= part.Value;
+                else if (part.Kind == PartType.Class) className ??= part.Value;
+                else if (part.Kind == PartType.Type) tag ??= part.Value;
+            }
+
+            if (!string.IsNullOrEmpty(id)) Add(_rulesById, id);
+            else if (!string.IsNullOrEmpty(className)) Add(_rulesByClass, className);
+            else if (!string.IsNullOrEmpty(tag)) Add(_otherRulesByTag, tag);
+            else _universalRules.Add(rule);
+
+            void Add(Dictionary<string, List<int>> buckets, string key)
+            {
+                if (!buckets.TryGetValue(key, out var list))
+                    buckets[key] = list = new();
+                list.Add(rule);
+            }
+        }
+
+        // Every rule that could match this element, in source order. Reads the
+        // element's live id and class, so script changes need no invalidation.
+        public IEnumerable<CssRule> ForElement(DomElement element)
+        {
+            var positions = new List<int>(_universalRules);
+            if (_otherRulesByTag.TryGetValue(element.TagName, out var byTag))
+                positions.AddRange(byTag);
+            if (element.GetAttr("id") is { } id && _rulesById.TryGetValue(id, out var byId))
+                positions.AddRange(byId);
+            if (_rulesByClass.Count > 0 && element.GetAttr("class") is { } classes)
+            {
+                foreach (var name in classes.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    if (_rulesByClass.TryGetValue(name, out var byClass))
+                        positions.AddRange(byClass);
+                }
+            }
+
+            positions.Sort();
+            int previous = -1;
+            foreach (int position in positions)
+            {
+                // A selector list or a repeated class can queue a rule twice.
+                if (position == previous) continue;
+                previous = position;
+                yield return _rules[position].Rule;
+            }
         }
 
         // null means the rule can match any tag.
@@ -906,33 +972,11 @@ public static class StyleResolver
                     {
                         var part = selector.Parts[j];
                         if (part.Kind == PartType.Class &&
-                            (HasClass(currentClass, part.Value) ||
-                             HasClass(newClass, part.Value)))
+                            (CssSelector.HasClass(currentClass, part.Value) ||
+                             CssSelector.HasClass(newClass, part.Value)))
                             return true;
                     }
                 }
-            }
-            return false;
-        }
-
-        private static bool HasClass(string? classList, string? className)
-        {
-            if (string.IsNullOrEmpty(classList) || string.IsNullOrEmpty(className))
-                return false;
-
-            int start = 0;
-            while (start < classList.Length)
-            {
-                while (start < classList.Length && char.IsWhiteSpace(classList[start]))
-                    start++;
-                int end = start;
-                while (end < classList.Length && !char.IsWhiteSpace(classList[end]))
-                    end++;
-                if (end > start &&
-                    classList.AsSpan(start, end - start).Equals(
-                        className.AsSpan(), StringComparison.Ordinal))
-                    return true;
-                start = end;
             }
             return false;
         }
@@ -979,7 +1023,7 @@ public static class StyleResolver
             Dictionary<string, List<(CssDeclaration Decl, (int b, int c, int d) Spec, int Order)>>? pseudoNormalDecls = null;
             Dictionary<string, List<(CssDeclaration Decl, (int b, int c, int d) Spec, int Order)>>? pseudoImportantDecls = null;
             int order = 0;
-            foreach (var rule in authorRules.ForTag(elem.TagName))
+            foreach (var rule in authorRules.ForElement(elem))
             {
                 List<CssSelector>? matched = null;
                 foreach (var selector in rule.Selectors)
