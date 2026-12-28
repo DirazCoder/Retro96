@@ -198,7 +198,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private int _boxContentVersion;
 
     // Engine thread only.
-    private readonly Dictionary<LayoutBox, SKPicture?> _scrollContents = new();
+    private readonly Dictionary<LayoutBox, Renderer.ScrollContent> _scrollContents = new();
     private int _scrollContentsVersion;
     // UI→engine scroll hand-off with version guards (see ScrollSync). The
     // UI scrolls the last frame immediately and posts the offset; the
@@ -4804,8 +4804,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         var rootLayers = _rootBox == null ? new List<LayoutBox>() : Renderer.OverlayLayers(_rootBox);
         if (_scrollContentsVersion != _boxContentVersion)
         {
-            foreach (var picture in _scrollContents.Values)
-                picture?.Dispose();
+            foreach (var content in _scrollContents.Values)
+                content.Picture?.Dispose();
             _scrollContents.Clear();
             _scrollContentsVersion = _boxContentVersion;
         }

@@ -35,9 +35,15 @@ public class Renderer : IDisposable
     private int _clippedPaintDepth;
     private readonly Dictionary<LayoutBox, SKRect?> _cullBounds = new();
 
-    /// <summary>Recorded contents of scroll boxes, owned by the caller so they
-    /// survive a scroll. A null entry marks a box that can't be replayed.</summary>
-    internal Dictionary<LayoutBox, SKPicture?>? ScrollContentCache { get; set; }
+    /// <summary>The part of a scroll box's contents that has been recorded.
+    /// A null picture marks a box that can't be replayed.</summary>
+    internal readonly record struct ScrollContent(SKPicture? Picture, SKRect Area);
+
+    /// <summary>Owned by the caller so recordings survive a scroll.</summary>
+    internal Dictionary<LayoutBox, ScrollContent>? ScrollContentCache { get; set; }
+
+    // Recorded beyond each edge of the box, so most wheel notches replay.
+    private const float ScrollRecordMargin = 500f;
 
     internal static readonly List<string> DefaultFontFamily = ["Times New Roman", "serif"];
     private static readonly List<string> MonospaceFamily = ["Courier New", "monospace"];
@@ -1790,12 +1796,23 @@ public class Renderer : IDisposable
         if (overflow is OverflowValue.Scroll or OverflowValue.Auto &&
             ScrollContentCache is { } cache)
         {
-            if (!cache.TryGetValue(box, out var content))
-                cache[box] = content = CanReplayScrollContent(box)
-                    ? RecordScrollContent(PaintChildren)
+            var visible = SKRect.Create(
+                box.PaddingRect.X + box.ScrollOffsetX, box.PaddingRect.Y + box.ScrollOffsetY,
+                box.PaddingRect.Width, box.PaddingRect.Height);
+            bool cached = cache.TryGetValue(box, out var content);
+            if (!cached || (content.Picture != null && !content.Area.Contains(visible)))
+            {
+                content.Picture?.Dispose();
+                var area = visible;
+                area.Inflate(ScrollRecordMargin, ScrollRecordMargin);
+                // A box already rejected stays rejected until the cache is dropped.
+                var picture = cached || CanReplayScrollContent(box)
+                    ? RecordScrollContent(area, PaintChildren)
                     : null;
-            if (content != null)
-                g.Canvas.DrawPicture(content);
+                cache[box] = content = new ScrollContent(picture, area);
+            }
+            if (content.Picture != null)
+                g.Canvas.DrawPicture(content.Picture);
             else
                 PaintChildren(g);
         }
@@ -1815,16 +1832,14 @@ public class Renderer : IDisposable
         }
     }
 
-    private SKPicture RecordScrollContent(Action<SkiaRenderContext> paint)
+    // The clip makes the usual out-of-view culling skip everything outside area.
+    private static SKPicture RecordScrollContent(SKRect area, Action<SkiaRenderContext> paint)
     {
         using var recorder = new SKPictureRecorder();
-        var canvas = recorder.BeginRecording(SKRect.Create(-1e6f, -1e6f, 2e6f, 2e6f));
-        // No culling: what's out of view now is what gets scrolled to.
-        int depth = _clippedPaintDepth;
-        _clippedPaintDepth = 0;
+        var canvas = recorder.BeginRecording(area);
+        canvas.ClipRect(area);
         using (var context = new SkiaRenderContext(canvas))
             paint(context);
-        _clippedPaintDepth = depth;
         return recorder.EndRecording();
     }
 
