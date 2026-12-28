@@ -7317,6 +7317,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
+    private static readonly Color InputSelectionColor = Color.FromArgb(0x33, 0x90, 0xFF);
+
     private void PaintFieldOverlay(Graphics g)
     {
         var el = _focusedInput;
@@ -7443,7 +7445,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 float sx2 = Math.Min(visibleRight, x + MeasureTo(selEnd));
                 if (sx2 > sx1)
                 {
-                    using var selBrush = new SolidBrush(Color.FromArgb(120, 0, 0, 170));
+                    using var selBrush = new SolidBrush(InputSelectionColor);
                     g.FillRectangle(selBrush, sx1, top, Math.Max(1f, sx2 - sx1 + 1f), Math.Max(1f, bottom - top));
                 }
 
@@ -7718,7 +7720,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     float sx2 = Math.Min(visibleRight, textX + MeasureTo(selEnd));
                     if (sx2 > sx1)
                     {
-                        using var highlight = new SolidBrush(Color.FromArgb(120, 0, 0, 170));
+                        using var highlight = new SolidBrush(InputSelectionColor);
                         g.FillRectangle(highlight, sx1, face.Y, Math.Max(1f, sx2 - sx1 + 1f), face.Height);
                     }
                     DrawFrameSegment(0, selStart, foregroundColor);
@@ -8201,11 +8203,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return (true, true);
     }
 
-    // Document size as of the last UpdateScrollBars. Painting must not measure
-    // the live tree: mid-render the engine is still building it, and the bar
-    // came out filling the whole track.
-    private (float Width, float Height) _scrollbarContent;
-
     private void UpdateScrollBars(bool scheduleReflow = true, bool recomputeVisibility = true)
     {
         if (_rootBox == null)
@@ -8213,7 +8210,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _showVerticalScrollbar = false;
             _showHorizontalScrollbar = false;
             _scrollbarVisibilityDirty = true;
-            _scrollbarContent = default;
             _vScroll.Visible = false;
             _hScroll.Visible = false;
             _scrollOffset = PointF.Empty;
@@ -8242,7 +8238,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         float zoom = Math.Max(0.25f, EffectiveZoom);
         var content = GetDocumentContentSize();
-        _scrollbarContent = content;
         float logicalDocW = content.Width;
         float logicalDocH = content.Height;
         float physicalDocW = logicalDocW * zoom;
@@ -8341,6 +8336,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
+    // UpdateScrollBars runs before the matching frame is published, and scripts
+    // can hold that publish for seconds. Measuring the live page meanwhile put
+    // the new page's bars over the old page's pixels.
+    private SKSize PublishedExtent => _publisher.Current?.DocumentExtent ?? SKSize.Empty;
+
     private RectangleF GetTopVerticalScrollbarRect(int clientW, int clientH, int viewportW, int viewportH) =>
         new RectangleF(viewportW, 0, TopScrollbarExtent, viewportH);
 
@@ -8353,7 +8353,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float usable = Math.Max(1f, track.Height - 2f * arrow);
         float ratio = maxScroll <= 0 ? 1f : Math.Clamp(scroll / maxScroll, 0f, 1f);
         float viewportLogical = GetViewportSize().Height / Math.Max(0.25f, EffectiveZoom);
-        float docLogical = Math.Max(viewportLogical, _scrollbarContent.Height);
+        float docLogical = Math.Max(viewportLogical, PublishedExtent.Height);
         float thumb = Math.Clamp(usable * viewportLogical / Math.Max(1f, docLogical), 18f, usable);
         float travel = Math.Max(1f, usable - thumb);
         return new RectangleF(track.X + 2f, track.Y + arrow + travel * ratio,
@@ -8366,7 +8366,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float usable = Math.Max(1f, track.Width - 2f * arrow);
         float ratio = maxScroll <= 0 ? 1f : Math.Clamp(scroll / maxScroll, 0f, 1f);
         float viewportLogical = GetViewportSize().Width / Math.Max(0.25f, EffectiveZoom);
-        float docLogical = Math.Max(viewportLogical, _scrollbarContent.Width);
+        float docLogical = Math.Max(viewportLogical, PublishedExtent.Width);
         float thumb = Math.Clamp(usable * viewportLogical / Math.Max(1f, docLogical), 18f, usable);
         float travel = Math.Max(1f, usable - thumb);
         return new RectangleF(track.Left + arrow + travel * ratio, track.Y + 2f,
@@ -8403,14 +8403,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private void PaintTopLevelScrollbars(SKCanvas canvas, int clientW, int clientH, int viewportW, int viewportH)
     {
-        if (IsTopLevelFrameset && !IsGestureZoomActive)
+        var frame = _publisher.Current;
+        if (frame == null || IsTopLevelFrameset && !IsGestureZoomActive)
             return;
 
+        // A gesture zoom changes the bars on the UI side without publishing.
+        bool showVertical = IsGestureZoomActive ? _showVerticalScrollbar : frame.ShowVerticalScrollbar;
+        bool showHorizontal = IsGestureZoomActive ? _showHorizontalScrollbar : frame.ShowHorizontalScrollbar;
         float zoom = Math.Max(0.25f, EffectiveZoom);
-        float maxX = Math.Max(0f, _scrollbarContent.Width - viewportW / zoom);
-        float maxY = Math.Max(0f, _scrollbarContent.Height - viewportH / zoom);
+        float maxX = Math.Max(0f, frame.DocumentExtent.Width - viewportW / zoom);
+        float maxY = Math.Max(0f, frame.DocumentExtent.Height - viewportH / zoom);
 
-        if (_showVerticalScrollbar)
+        if (showVertical)
         {
             var track = GetTopVerticalScrollbarRect(clientW, clientH, viewportW, viewportH);
             using var bg = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
@@ -8426,7 +8430,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             canvas.DrawRect(SKRect.Create(thumb.X + .5f, thumb.Y + .5f, thumb.Width - 1, thumb.Height - 1), te);
         }
 
-        if (_showHorizontalScrollbar)
+        if (showHorizontal)
         {
             var track = GetTopHorizontalScrollbarRect(clientW, clientH, viewportW, viewportH);
             using var bg = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
@@ -8442,7 +8446,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             canvas.DrawRect(SKRect.Create(thumb.X + .5f, thumb.Y + .5f, thumb.Width - 1, thumb.Height - 1), te);
         }
 
-        if (_showVerticalScrollbar && _showHorizontalScrollbar)
+        if (showVertical && showHorizontal)
         {
             using var corner = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
             using var edge = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
@@ -12629,7 +12633,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 foreach (var box in EnumerateSelectionTree(selectionRoot))
                 {
                     // No ancestry check: the <br>s made from <pre> newlines are detached.
-                    if (box.Element?.TagName == "br")
+                    // A table cell can hold loose text beside nested blocks.
+                    bool nestedBlock = IsSelectionEligibleBox(box) && IsElementWithin(box.Element, scope) &&
+                        !ReferenceEquals(GetTextClickIdentity(box), scope);
+                    if (box.Element?.TagName == "br" || nestedBlock)
                     {
                         if (hasWord) break;
                         line.Clear();
