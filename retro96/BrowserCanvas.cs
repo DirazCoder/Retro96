@@ -7392,8 +7392,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // visible mask glyph outside the highlight. Repainting the content face
         // when a selection exists keeps the masked text, its character advances,
         // and the selection rectangle on exactly the same coordinate system.
-        bool paintLiveFieldText = OverlayOwnsFieldText(el) ||
-            needsTextRepaint || selEnd > selStart;
+        bool paintLiveFieldText = needsTextRepaint || selEnd > selStart;
         using var focusedTextFormat = NewFieldFormat(noWrap: true);
         focusedTextFormat.LineAlignment = StringAlignment.Center;
 
@@ -9650,35 +9649,22 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private void RepaintFocusedField()
     {
         var el = _focusedInput;
-        var frame = _focusedInputFrame;
-        var doc = frame?.Document ?? _document;
-        if (el == null || doc == null)
+        var doc = _document;
+        if (el == null || doc == null || _focusedInputFrame != null)
         {
             RequestRerender();
             return;
         }
         RunOnEngine(() =>
         {
-            // The overlay draws over the recorded text; blur re-records it.
-            if (OverlayOwnsFieldText(el))
-            {
-                InvalidateFromBatch();
-                return;
-            }
             if (!TryRepaintChangedAreas(doc, new Dictionary<DomElement, int>(), [el]))
             {
                 RerenderOnEngine();
                 return;
             }
-            // A frame-only repaint leaves the root list intact, so nothing
-            // else would trigger a republish.
-            if (frame != null) _framePublishedForCurrentLists = false;
             InvalidateFromBatch();
         });
     }
-
-    private bool OverlayOwnsFieldText(DomElement el) =>
-        el.TagName is "input" or "textarea" && _focusedInputFrame == null;
 
     // ── Field text helpers ────────────────────────────────────────────────
 

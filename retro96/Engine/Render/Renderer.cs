@@ -1500,8 +1500,12 @@ public class Renderer : IDisposable
     /// <summary>Pixels per CSS pixel, so a moved picture stays on the grid.</summary>
     internal float BlockSnapScale { get; set; } = 1f;
 
+    // TODO: drop once the repeat re-records are explained.
+    private readonly Dictionary<LayoutBox, string> _dropReasons = new();
+
     internal void DropBlockPictures()
     {
+        _dropReasons.Clear();
         foreach (var block in _blockPictures.Values)
             block.Picture.Dispose();
         _blockPictures.Clear();
@@ -1519,9 +1523,12 @@ public class Renderer : IDisposable
             var bounds = block.Picture.CullRect;
             bounds.Inflate(-BlockRecordMargin, -BlockRecordMargin);
             bounds.Offset(box.X - block.X, box.Y - block.Y);
-            if (!repainted.Any(area => bounds.IntersectsWith(
-                    SKRect.Create(area.X, area.Y, area.Width, area.Height))))
+            var hit = repainted.FirstOrDefault(area => bounds.IntersectsWith(
+                SKRect.Create(area.X, area.Y, area.Width, area.Height)));
+            if (hit.IsEmpty)
                 continue;
+            _dropReasons[box] = $"dropped, covers y {bounds.Top:0}..{bounds.Bottom:0}, " +
+                $"repaint y {hit.Top:0}..{hit.Bottom:0}";
             block.Picture.Dispose();
             _blockPictures.Remove(box);
         }
@@ -1538,7 +1545,8 @@ public class Renderer : IDisposable
 
         float dx = 0f, dy = 0f;
         BlockPicture? cached = null;
-        string missReason = "no picture";
+        string missReason = _dropReasons.Remove(block, out var dropReason)
+            ? dropReason : "no picture";
         if (_reusableBlocks!.Remove(block, out var previous))
         {
             dx = block.X - previous.X;
