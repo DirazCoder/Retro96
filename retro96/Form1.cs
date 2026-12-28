@@ -42,7 +42,7 @@ public static class DebugLog
     public static readonly bool JsTraceEnabled =
         Environment.GetEnvironmentVariable("RETRO96_JS_TRACE") == "1";
 
-    private static readonly bool PerformanceDiagnosticsEnabled =
+    internal static readonly bool PerformanceDiagnosticsEnabled =
         Environment.GetEnvironmentVariable("RETRO96_PERF_DEBUG") == "1";
     private static readonly string Path =
         System.IO.Path.Combine(AppContext.BaseDirectory, "retro96-debug.log");

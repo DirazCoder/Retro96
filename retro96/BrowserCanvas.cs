@@ -5614,37 +5614,44 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 try
                 {
                     canvas.Translate(-scrollX, -scrollY);
+                    using (Retro96.DebugLog.Time("root-picture"))
                     if (frame.RootPicture is { } root)
                     {
                         if (!DrawRasterizedSharedDisplayList(canvas, root, currentGpuContext,
                                 frame.RootSize.Width, frame.RootSize.Height,
                                 zoom, _zoomRasterTimer.Enabled))
                             DrawSharedPictureViaViewport(canvas, root, currentGpuContext);
+                        FlushForTiming(canvas);
                     }
 
-                    // Nested frame contents, from the frame snapshot.
-                    // The canvas is already scrolled, so these are page coordinates.
-                    var visiblePage = new RectangleF(scrollX, scrollY, logicalVw, logicalVh);
-                    foreach (var layer in frame.Frames)
+                    using (Retro96.DebugLog.Time(
+                        $"layers frames={frame.Frames.Count} animated={frame.AnimatedLayers.Count}"))
                     {
-                        var destRect = new RectangleF(
-                            layer.Box.X,
-                            layer.Box.Y,
-                            Math.Max(0f, layer.Box.Width),
-                            Math.Max(0f, layer.Box.Height));
-                        PaintFrameLayer(canvas, layer, frame.AnimatedLayers, destRect,
-                            visiblePage, zoom, currentGpuContext);
-                    }
+                        // Nested frame contents, from the frame snapshot.
+                        // The canvas is already scrolled, so these are page coordinates.
+                        var visiblePage = new RectangleF(scrollX, scrollY, logicalVw, logicalVh);
+                        foreach (var layer in frame.Frames)
+                        {
+                            var destRect = new RectangleF(
+                                layer.Box.X,
+                                layer.Box.Y,
+                                Math.Max(0f, layer.Box.Width),
+                                Math.Max(0f, layer.Box.Height));
+                            PaintFrameLayer(canvas, layer, frame.AnimatedLayers, destRect,
+                                visiblePage, zoom, currentGpuContext);
+                        }
 
-                    // Per-tick animated layers (marquee/GIF/blink phase).
-                    foreach (var animated in frame.AnimatedLayers)
-                    {
-                        var dest = animated.DestRect;
-                        if (animated.OwnerFrameBox != null ||
-                            dest.Right <= scrollX || dest.Bottom <= scrollY ||
-                            dest.Left >= scrollX + logicalVw || dest.Top >= scrollY + logicalVh)
-                            continue;
-                        canvas.DrawPicture(animated.Picture.Picture);
+                        // Per-tick animated layers (marquee/GIF/blink phase).
+                        foreach (var animated in frame.AnimatedLayers)
+                        {
+                            var dest = animated.DestRect;
+                            if (animated.OwnerFrameBox != null ||
+                                dest.Right <= scrollX || dest.Bottom <= scrollY ||
+                                dest.Left >= scrollX + logicalVw || dest.Top >= scrollY + logicalVh)
+                                continue;
+                            canvas.DrawPicture(animated.Picture.Picture);
+                        }
+                        FlushForTiming(canvas);
                     }
                 }
                 finally
@@ -5667,6 +5674,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     }
                 }
 
+                using var overlayTiming = Retro96.DebugLog.Time("overlays");
                 using var g = Graphics.FromCanvas(canvas, GRContext);
                 int overlayState = g.Save();
                 try
@@ -5684,6 +5692,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         PaintFieldOverlay(g);
                     PaintFindHighlights(g, scrollX, scrollY);
                     PaintEmbeddedMidiControls(g);
+                    FlushForTiming(canvas);
                 }
                 finally
                 {
@@ -5702,8 +5711,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         // Physical-pixel scrollbar UI is drawn in the same GL surface after
         // the page transform is restored, preventing thumb/page phase mismatch.
-        PaintTopLevelScrollbars(canvas, clientW, clientH, viewportW, viewportH);
-        e.Surface.Flush();
+        using (Retro96.DebugLog.Time("scrollbars"))
+            PaintTopLevelScrollbars(canvas, clientW, clientH, viewportW, viewportH);
+        using (Retro96.DebugLog.Time("flush"))
+            e.Surface.Flush();
+    }
+
+    private static void FlushForTiming(SKCanvas canvas)
+    {
+        if (Retro96.DebugLog.PerformanceDiagnosticsEnabled)
+            canvas.Flush();
     }
 
     /// <summary>Tile-rasterized blit of a shared picture. Same cache and
