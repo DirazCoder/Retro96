@@ -1449,6 +1449,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         InvalidateDisplayLists();
         _document = doc;
         _rootBox = rootBox;
+        // A UI paint between the invalidate above and this swap caches the old tree's size.
+        _documentContentExtentDirty = true;
         _jsInterpreter = js;
         if (js != null)
             js.VbsEventHook = (element, eventName) => FireVbsEvent(element, eventName);
@@ -1492,6 +1494,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (_rootBox != null)
             CarryOverflowScroll(_rootBox, newRoot);
         _rootBox = newRoot;
+        _documentContentExtentDirty = true;
         foreach (var (frameBox, frameView) in _frames.ToArray())
             UpdateFrameMetrics(frameBox, frameView);
 
@@ -7454,7 +7457,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             }
         }
 
-        if ((uint)Environment.TickCount / 500 % 2 == 0)
+        if (selStart == selEnd && (uint)Environment.TickCount / 500 % 2 == 0)
         {
             float cx = textX + MeasureTo(caret);
             using var caretPen = new Pen(fieldForeground, 1);
@@ -7629,7 +7632,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     }
                 }
 
-                if ((uint)Environment.TickCount / 500 % 2 == 0 && geo.Lines.Count > 0)
+                if (selStart == selEnd && (uint)Environment.TickCount / 500 % 2 == 0 && geo.Lines.Count > 0)
                 {
                     int line = CaretLineIndex(geo.Lines, caret);
                     var (start, _) = geo.Lines[line];
@@ -7727,7 +7730,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     DrawFrameSegment(0, text.Length, foregroundColor);
                 }
             }
-            if ((uint)Environment.TickCount / 500 % 2 == 0)
+            if (selStart == selEnd && (uint)Environment.TickCount / 500 % 2 == 0)
             {
                 float cx = textX + MeasureTo(caret);
                 using var caretPen = new Pen(foregroundColor, 1);
@@ -8198,6 +8201,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return (true, true);
     }
 
+    // Document size as of the last UpdateScrollBars. Painting must not measure
+    // the live tree: mid-render the engine is still building it, and the bar
+    // came out filling the whole track.
+    private (float Width, float Height) _scrollbarContent;
+
     private void UpdateScrollBars(bool scheduleReflow = true, bool recomputeVisibility = true)
     {
         if (_rootBox == null)
@@ -8205,6 +8213,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _showVerticalScrollbar = false;
             _showHorizontalScrollbar = false;
             _scrollbarVisibilityDirty = true;
+            _scrollbarContent = default;
             _vScroll.Visible = false;
             _hScroll.Visible = false;
             _scrollOffset = PointF.Empty;
@@ -8233,6 +8242,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         float zoom = Math.Max(0.25f, EffectiveZoom);
         var content = GetDocumentContentSize();
+        _scrollbarContent = content;
         float logicalDocW = content.Width;
         float logicalDocH = content.Height;
         float physicalDocW = logicalDocW * zoom;
@@ -8342,9 +8352,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         const float arrow = TopScrollbarExtent;
         float usable = Math.Max(1f, track.Height - 2f * arrow);
         float ratio = maxScroll <= 0 ? 1f : Math.Clamp(scroll / maxScroll, 0f, 1f);
-        var content = GetDocumentContentSize();
         float viewportLogical = GetViewportSize().Height / Math.Max(0.25f, EffectiveZoom);
-        float docLogical = Math.Max(viewportLogical, content.Height);
+        float docLogical = Math.Max(viewportLogical, _scrollbarContent.Height);
         float thumb = Math.Clamp(usable * viewportLogical / Math.Max(1f, docLogical), 18f, usable);
         float travel = Math.Max(1f, usable - thumb);
         return new RectangleF(track.X + 2f, track.Y + arrow + travel * ratio,
@@ -8356,9 +8365,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         const float arrow = TopScrollbarExtent;
         float usable = Math.Max(1f, track.Width - 2f * arrow);
         float ratio = maxScroll <= 0 ? 1f : Math.Clamp(scroll / maxScroll, 0f, 1f);
-        var content = GetDocumentContentSize();
         float viewportLogical = GetViewportSize().Width / Math.Max(0.25f, EffectiveZoom);
-        float docLogical = Math.Max(viewportLogical, content.Width);
+        float docLogical = Math.Max(viewportLogical, _scrollbarContent.Width);
         float thumb = Math.Clamp(usable * viewportLogical / Math.Max(1f, docLogical), 18f, usable);
         float travel = Math.Max(1f, usable - thumb);
         return new RectangleF(track.Left + arrow + travel * ratio, track.Y + 2f,
@@ -8398,10 +8406,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (IsTopLevelFrameset && !IsGestureZoomActive)
             return;
 
-        var content = GetDocumentContentSize();
         float zoom = Math.Max(0.25f, EffectiveZoom);
-        float maxX = Math.Max(0f, content.Width - viewportW / zoom);
-        float maxY = Math.Max(0f, content.Height - viewportH / zoom);
+        float maxX = Math.Max(0f, _scrollbarContent.Width - viewportW / zoom);
+        float maxY = Math.Max(0f, _scrollbarContent.Height - viewportH / zoom);
 
         if (_showVerticalScrollbar)
         {
@@ -9436,6 +9443,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // need a new document bitmap.
         bool valueChanges = e.KeyCode is Keys.Delete or Keys.V or Keys.X;
 
+        float scrollBefore = _fieldScrollX;
         switch (e.KeyCode)
         {
             case Keys.Left:
@@ -9500,8 +9508,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 break;
         }
 
-        EnsureFocusedTextareaCaretVisible();
-        if (valueChanges)
+        EnsureFocusedCaretVisible();
+        // A scrolled input is baked into the page picture, so it needs
+        // re-recording even when only the caret moved.
+        if (valueChanges || (!isTextarea && _fieldScrollX != scrollBefore))
             RepaintFocusedField();
         else
             Invalidate();
@@ -9639,7 +9649,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             FieldInsertText(e.KeyChar.ToString());
         }
 
-        EnsureFocusedTextareaCaretVisible();
+        EnsureFocusedCaretVisible();
         RepaintFocusedField();
         e.Handled = true;
     }
@@ -9758,7 +9768,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (s.Length == 0) return;
         SetFieldText(el, text.Insert(pos, s));
         _fieldCaret = _fieldSelAnchor = pos + s.Length;
-        EnsureFocusedTextareaCaretVisible();
+        EnsureFocusedCaretVisible();
     }
 
     private void DeleteFieldSelection()
@@ -9771,7 +9781,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (s == e2) return;
         SetFieldText(el, text.Remove(s, e2 - s));
         _fieldCaret = _fieldSelAnchor = s;
-        EnsureFocusedTextareaCaretVisible();
+        EnsureFocusedCaretVisible();
     }
 
     private void CopyFieldSelectionToClipboard()
@@ -9971,10 +9981,23 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return _textareaScrollLine;
     }
 
-    private void EnsureFocusedTextareaCaretVisible()
+    private void EnsureFocusedCaretVisible()
     {
         var el = _focusedInput;
-        if (el?.TagName != "textarea") return;
+        if (el == null || !IsEditableField(el)) return;
+        if (el.TagName != "textarea")
+        {
+            var root = _focusedInputFrame?.RootBox ?? _rootBox;
+            var box = root == null ? null : FindBoxForElement(root, el);
+            var font = ResolveFieldFont(el);
+            if (box == null || font == null) return;
+            bool password = IsPasswordField(el);
+            string text = GetFieldText(el);
+            if (password) text = new string('*', text.Length);
+            EnsureSingleLineCaretVisible(MeasureGraphics, text, font,
+                IntersectRect(box.ContentRect, box.BorderRect), _fieldCaret, password);
+            return;
+        }
         var geo = GetTextareaGeometry(el, frameView: _focusedInputFrame);
         if (geo == null) return;
         EnsureTextareaScrollLine(geo.Lines, geo.Font.GetHeight(MeasureGraphics),
