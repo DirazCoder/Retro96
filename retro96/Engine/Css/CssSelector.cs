@@ -382,7 +382,23 @@ public record CssSelector(IReadOnlyList<SelectorPart> Parts)
     {
         if (element == null || Parts == null || Parts.Count == 0)
             return false;
-        return MatchRight(element, Parts.Count - 1, new Dictionary<(DomElement, int), bool>());
+
+        // Most selectors fail on the subject itself, so test it before
+        // allocating the backtracking memo.
+        int index = Parts.Count - 1;
+        for (; index >= 0; index--)
+        {
+            var part = Parts[index];
+            if (part.Kind is PartType.Descendant or PartType.Child or
+                PartType.AdjacentSibling or PartType.GeneralSibling)
+                break;
+            if (!PartMatches(element, part))
+                return false;
+        }
+
+        // No combinators: the subject was the whole selector.
+        return index < 0 ||
+            MatchRight(element, index, new Dictionary<(DomElement, int), bool>());
     }
 
     private bool MatchRight(

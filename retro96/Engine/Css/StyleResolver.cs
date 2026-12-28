@@ -981,8 +981,16 @@ public static class StyleResolver
             int order = 0;
             foreach (var rule in authorRules.ForTag(elem.TagName))
             {
-                var matchingSelectors = rule.Selectors
-                    .Where(selector => selector.Matches(elem))
+                List<CssSelector>? matched = null;
+                foreach (var selector in rule.Selectors)
+                {
+                    if (selector.Matches(elem))
+                        (matched ??= new()).Add(selector);
+                }
+                if (matched == null)
+                    continue;
+
+                var matchingSelectors = matched
                     .GroupBy(selector => selector.PseudoElementName ?? "",
                         StringComparer.OrdinalIgnoreCase);
                 foreach (var selectorGroup in matchingSelectors)
