@@ -998,8 +998,44 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return base.ProcessDialogKey(keyData);
     }
 
+    // A touchpad pinch reports Ctrl as held, so letters typed during one reached
+    // the shortcuts instead of the field (d bookmarked the page, x cut text).
+    private const long PinchCtrlHoldMs = 1500;
+    private long? _lastPinchTicks;
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetKeyboardState(byte[] keyState);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll",
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int ToUnicode(uint virtualKey, uint scanCode, byte[] keyState,
+        [System.Runtime.InteropServices.Out] char[] buffer, int bufferLength, uint flags);
+
+    private bool TryTypeThroughPinch(Message msg)
+    {
+        var keyState = new byte[256];
+        if (!GetKeyboardState(keyState)) return false;
+        keyState[(int)Keys.ControlKey] = 0;
+        keyState[(int)Keys.LControlKey] = 0;
+        keyState[(int)Keys.RControlKey] = 0;
+        var typed = new char[4];
+        uint scanCode = (uint)((msg.LParam.ToInt64() >> 16) & 0xFF);
+        if (ToUnicode((uint)msg.WParam.ToInt64(), scanCode, keyState, typed, typed.Length, 0) != 1 ||
+            typed[0] != '\b' && (typed[0] < ' ' || typed[0] == '\x7f'))
+            return false;
+        _lastPinchTicks = Environment.TickCount64;
+        OnCanvasKeyPress(this, new KeyPressEventArgs(typed[0]));
+        return true;
+    }
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (_focusedInput != null && IsEditableField(_focusedInput) &&
+            (keyData & Keys.Control) != 0 && (keyData & Keys.Alt) == 0 &&
+            Environment.TickCount64 - _lastPinchTicks < PinchCtrlHoldMs &&
+            TryTypeThroughPinch(msg))
+            return true;
+
         // WinForms can route Up/Down through command-key preprocessing before
         // the normal KeyDown event, even when IsInputKey claims them. Keep
         // textarea caret navigation ahead of the parent form's scroll/focus
@@ -8746,6 +8782,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // therefore a no-op; it cannot freely zoom the page below the control zoom.
         if ((ModifierKeys & Keys.Control) == Keys.Control)
         {
+            // A mouse wheel moves in whole notches; anything else is a pinch.
+            if (e.Delta % 120 != 0)
+                _lastPinchTicks = Environment.TickCount64;
+
             // Touchpad pinches arrive as many small deltas, so only a full
             // notch moves one step on the zoom ladder.
             if (Math.Sign(e.Delta) != Math.Sign(_zoomWheelDelta))
@@ -11562,9 +11602,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         var textHit = HitTestTextPosition(_rootBox, x, y);
         var anchor = textHit?.Box;
         int anchorOffset = textHit?.Offset ?? 0;
+        // A triple click beside the text in a cell still selects its line.
+        var clickedLine = anchor ?? NearestTextInCell(deepest, y);
         long now = Environment.TickCount64;
-        var textClickIdentity = GetTextClickIdentity(anchor);
-        bool continuingTextClick = anchor != null &&
+        var textClickIdentity = GetTextClickIdentity(clickedLine);
+        bool continuingTextClick = clickedLine != null &&
             _lastTextClickFrame == null &&
             ReferenceEquals(textClickIdentity, _lastTextClickElement) &&
             now - _lastTextClickTicks <= SystemInformation.DoubleClickTime &&
@@ -11574,17 +11616,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _textClickCount = continuingTextClick
             ? Math.Min(3, Math.Max(_textClickCount + 1, eventClicks))
             : eventClicks;
-        _lastTextClickBox = anchor;
+        _lastTextClickBox = clickedLine;
         _lastTextClickElement = textClickIdentity;
         _lastTextClickFrame = null;
         _lastTextClickPoint = e.Location;
         _lastTextClickTicks = now;
 
-        if (anchor != null && _textClickCount >= 2)
+        if (clickedLine != null && _textClickCount >= 2)
             _selectionFrame = null;
-        if (anchor != null && _textClickCount >= 3)
+        if (clickedLine != null && _textClickCount >= 3)
         {
-            SelectTextBlock(anchor);
+            SelectTextBlock(clickedLine);
             _selecting = false;
             _suppressNextMouseUp = true;
             Invalidate();
@@ -14007,6 +14049,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private static LayoutBox? HitTestDeepestBox(LayoutBox box, float x, float y) =>
         Engine.Layout.HitTester.DeepestBoxAt(box, x, y);
+
+    private static LayoutBox? NearestTextInCell(LayoutBox? hit, float y)
+    {
+        var cell = hit;
+        while (cell != null && cell.Element?.TagName is not ("td" or "th"))
+            cell = cell.Parent;
+        return cell == null ? null : EnumerateSelectionTree(cell)
+            .Where(IsSelectionEligibleBox)
+            .MinBy(box => Math.Abs(box.BorderRect.Top + box.BorderRect.Height / 2f - y));
+    }
 
     private static LayoutBox? HitTestTextBox(LayoutBox box, float x, float y) =>
         Engine.Layout.HitTester.TextBoxAt(box, x, y);
