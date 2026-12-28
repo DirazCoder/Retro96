@@ -4415,7 +4415,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     public void ReRenderPage(FontCache fontCache, ImageCache imageCache,
-                             ResourceLoader resourceLoader)
+                             ResourceLoader resourceLoader, bool keepCleanLists = false)
     {
         if (_rootBox == null || _document == null) return;
 
@@ -4438,7 +4438,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             _rootAnimatedImagesCached = false;
             _rootFixedBoxesCached = false;
         }
-        else
+        else if (!keepCleanLists || _displayListsDirty)
         {
             InvalidateDisplayLists();
         }
@@ -17616,7 +17616,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         RunOnEngine(() =>
                         {
                             _rerenderQueued = false;
-                            ReRenderPage(_fontCache, _imageCache, _resourceLoader);
+                            // The request already invalidated, so a clean
+                            // list here was recorded after it.
+                            ReRenderPage(_fontCache, _imageCache, _resourceLoader,
+                                keepCleanLists: true);
                             _framePublishedForCurrentLists = false;
                             BeginInvoke(Invalidate);
                         });
