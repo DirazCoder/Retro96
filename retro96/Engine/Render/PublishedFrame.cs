@@ -113,6 +113,11 @@ public sealed class PublishedFrame : IDisposable
     /// on when it hands LayoutBox references back to the engine.</summary>
     public LayoutBox RootBox { get; }
 
+    /// <summary>Box scroll offsets the pictures were recorded at. The live
+    /// boxes can already be ahead of what is on screen.</summary>
+    public IReadOnlyDictionary<LayoutBox, (float X, float Y)> ScrollOffsets { get; init; } =
+        new Dictionary<LayoutBox, (float X, float Y)>();
+
     /// <summary>Hover/active/blink state baked into the pictures.</summary>
     public DomElement? HoveredElement { get; }
     public bool BlinkVisible { get; }
@@ -278,6 +283,10 @@ public sealed class PublishedFrameBuilder
 
     public void SetRecordedZoom(float zoom) => _recordedZoom = zoom;
 
+    private readonly Dictionary<LayoutBox, (float X, float Y)> _scrollOffsets = new();
+
+    public void AddScrollOffset(LayoutBox box, float x, float y) => _scrollOffsets[box] = (x, y);
+
     /// <summary>Builds the immutable frame. Ownership of every Skia
     /// object passes to the frame. Returns null when there is no
     /// renderable engine state yet (no document).</summary>
@@ -296,5 +305,5 @@ public sealed class PublishedFrameBuilder
                 _document, _rootBox,
                 _hovered, _blinkVisible,
                 _focused, _showFocusOutline,
-                _recordedZoom);
+                _recordedZoom) { ScrollOffsets = _scrollOffsets };
 }

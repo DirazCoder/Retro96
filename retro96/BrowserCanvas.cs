@@ -4907,6 +4907,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 continue;
             var metrics = box.GetOverflowScrollMetrics();
             var viewport = box.PaddingRect;
+            builder.AddScrollOffset(box, box.ScrollOffsetX, box.ScrollOffsetY);
             builder.AddScrollContainer(new PublishedFrame.ScrollContainerInfo(
                 SKRect.Create(viewport.X, viewport.Y, viewport.Width, viewport.Height),
                 metrics.MaxScrollX, metrics.MaxScrollY,
@@ -5727,6 +5728,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 try
                 {
                     g.SetClip(new RectangleF(0, 0, logicalVw, logicalVh), CombineMode.Intersect);
+                    _paintedScroll = frame.ScrollOffsets;
                     if (_selectAllPage && _selectionFrame == null)
                         PaintPageSelectAllOverlay(g, scrollX, scrollY);
                     else if (_selAnchor != null && _selFocus != null && _selectionFrame == null)
@@ -5753,6 +5755,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
         finally
         {
+            _paintedScroll = null;
             frame.Dispose();   // release the paint's reference
         }
 
@@ -6735,6 +6738,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         Dictionary<(RectangleF Span, float ScrollX, float ScrollY), IReadOnlyList<RectangleF>>>
         OverlayRectCache = new();
 
+    // Set while overlays paint over a published frame.
+    private static IReadOnlyDictionary<LayoutBox, (float X, float Y)>? _paintedScroll;
+
+    private static (float X, float Y) OverlayScroll(LayoutBox box) =>
+        _paintedScroll is { } painted && painted.TryGetValue(box, out var offset)
+            ? offset
+            : (box.ScrollOffsetX, box.ScrollOffsetY);   // e.g. boxes inside frames
+
     private static IReadOnlyList<RectangleF> VisibleOverlayRects(
         LayoutBox box, RectangleF span, float offsetX, float offsetY,
         RectangleF? additionalClip = null)
@@ -6742,8 +6753,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float scrollX = 0f, scrollY = 0f;
         for (var current = box; current != null; current = current.Parent)
         {
-            scrollX += current.ScrollOffsetX;
-            scrollY += current.ScrollOffsetY;
+            var (x, y) = OverlayScroll(current);
+            scrollX += x;
+            scrollY += y;
         }
 
         var entries = OverlayRectCache.GetOrCreateValue(box);
@@ -6895,8 +6907,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             if (ancestor.Element?.Style?.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
             {
-                totalScrollX += ancestor.ScrollOffsetX;
-                totalScrollY += ancestor.ScrollOffsetY;
+                var (x, y) = OverlayScroll(ancestor);
+                totalScrollX += x;
+                totalScrollY += y;
             }
         }
 
@@ -6941,8 +6954,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             if (style.Overflow is OverflowValue.Scroll or OverflowValue.Auto)
             {
-                outerScrollX += ancestor.ScrollOffsetX;
-                outerScrollY += ancestor.ScrollOffsetY;
+                var (x, y) = OverlayScroll(ancestor);
+                outerScrollX += x;
+                outerScrollY += y;
             }
         }
         return rect;
