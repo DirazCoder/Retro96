@@ -1046,11 +1046,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         uint read = GetRawInputData(input, RidInput, data, ref size, (uint)header);
         if (read == uint.MaxValue || read < header + 8 ||
             BitConverter.ToInt32(data, 0) != KeyboardType ||
-            BitConverter.ToInt64(data, 8) == 0 && IntPtr.Size == 8 ||
-            BitConverter.ToInt32(data, 8) == 0 && IntPtr.Size == 4 ||
             BitConverter.ToUInt16(data, header + 6) != (ushort)Keys.ControlKey)
             return;
+        bool fromDevice = IntPtr.Size == 8
+            ? BitConverter.ToInt64(data, 8) != 0
+            : BitConverter.ToInt32(data, 8) != 0;
         int flags = BitConverter.ToUInt16(data, header + 2);
+        Retro96.DebugLog.Write($"raw-ctrl device={fromDevice} " +
+            $"make={BitConverter.ToUInt16(data, header)} flags={flags}");
+        if (!fromDevice) return;
         bool down = (flags & KeyBreak) == 0;
         if ((flags & KeyE0) != 0) _rightCtrlDown = down;
         else _leftCtrlDown = down;
@@ -1089,6 +1093,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if ((keyData & Keys.Control) != 0 && (keyData & Keys.KeyCode) != Keys.ControlKey)
+            Retro96.DebugLog.Write($"ctrl-key {keyData} phantom={_phantomCtrl} raw={_rawKeyboard} " +
+                $"left={_leftCtrlDown} right={_rightCtrlDown} field={_focusedInput?.TagName}");
         if ((keyData & Keys.Control) == 0)
             _phantomCtrl = false;
         else if (_phantomCtrl && !_leftCtrlDown && !_rightCtrlDown &&
@@ -12854,6 +12861,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _selFocus = textBoxes[^1];
         _selAnchorOffset = 0;
         _selFocusOffset = GetSelectionBoxTextLength(_selFocus);
+        Retro96.DebugLog.Write($"triple-select boxes={textBoxes.Count} " +
+            $"semantic={_selectionSemanticScope?.TagName} clicked='{word.TextRun}' " +
+            $"first='{_selAnchor.TextRun}' last='{_selFocus.TextRun}' rect={word.ContentRect}");
     }
 
     private void SelectWordAt(LayoutBox box, int offset)
