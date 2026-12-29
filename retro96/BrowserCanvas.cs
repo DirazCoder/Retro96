@@ -9498,6 +9498,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (document == null || _fontCache == null || _imageCache == null || _resourceLoader == null)
             return false;
 
+        // Shared by all windows, so claim it for this one's zoom before layout.
+        Retro96.Engine.Layout.BorderSnap.Scale = _layoutZoom;
+
         if (preserveGestureViewport && IsGestureZoomActive &&
             _lastLayoutWidth > 0 && _lastLayoutHeight > 0)
         {
@@ -16846,6 +16849,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Control/menu zoom owns only the committed layout scale. Gesture zoom
         // was cleared above and is never folded into this value.
         _layoutZoom = next;
+        // Set here too: with no page loaded yet, no reflow runs below.
+        Retro96.Engine.Layout.BorderSnap.Scale = next;
         // Layers are rasterized at a specific zoom; a committed zoom change
         // re-rasters everything (chunks too: crisp text rules differ).
         _rootCompositor?.Reset();

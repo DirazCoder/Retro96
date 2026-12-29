@@ -10,6 +10,23 @@ using Retro96.Engine.Dom;
 namespace Retro96.Engine.Layout;
 
 /// <summary>
+/// Rounds solid border widths down to whole device pixels, as current browsers
+/// do, so opposite sides paint equally wide at fractional zoom.
+/// </summary>
+internal static class BorderSnap
+{
+    public static float Scale = 1f;
+
+    public static float Width(float cssWidth, BorderStyleValue style)
+    {
+        if (cssWidth <= 0f) return 0f;
+        if (style != BorderStyleValue.Solid) return cssWidth;
+        // The epsilon keeps an already snapped width from dropping a pixel.
+        return MathF.Max(1f, MathF.Floor(cssWidth * Scale + 0.001f)) / Scale;
+    }
+}
+
+/// <summary>
 /// Orchestrates the complete layout pipeline for the Retro96 1996-era browser engine.
 ///
 /// Coordinate model (consistent throughout the engine):
@@ -157,10 +174,10 @@ public static class LayoutEngine
         float padT = ResolveStyleLength(style?.PaddingTop, style?.PaddingTopPercent, 0f, viewportWidth);
         float padB = ResolveStyleLength(style?.PaddingBottom, style?.PaddingBottomPercent, 0f, viewportWidth);
 
-        float borL = Math.Max(0f, style?.BorderLeftWidth ?? 0f);
-        float borR = Math.Max(0f, style?.BorderRightWidth ?? 0f);
-        float borT = Math.Max(0f, style?.BorderTopWidth ?? 0f);
-        float borB = Math.Max(0f, style?.BorderBottomWidth ?? 0f);
+        float borL = BorderSnap.Width(style?.BorderLeftWidth ?? 0f, style?.BorderLeftStyle ?? BorderStyleValue.None);
+        float borR = BorderSnap.Width(style?.BorderRightWidth ?? 0f, style?.BorderRightStyle ?? BorderStyleValue.None);
+        float borT = BorderSnap.Width(style?.BorderTopWidth ?? 0f, style?.BorderTopStyle ?? BorderStyleValue.None);
+        float borB = BorderSnap.Width(style?.BorderBottomWidth ?? 0f, style?.BorderBottomStyle ?? BorderStyleValue.None);
 
         float contentW = Math.Max(0f,
             viewportWidth - marginL - marginR - borL - borR - padL - padR);
@@ -921,10 +938,10 @@ public static class LayoutEngine
                                style.ListStylePosition == ListStylePosition.Inside &&
                                style.ListStyleType != ListStyleType.None;
 
-        box.BorderTop = Math.Max(0f, style.BorderTopWidth);
-        box.BorderRight = Math.Max(0f, style.BorderRightWidth);
-        box.BorderBottom = Math.Max(0f, style.BorderBottomWidth);
-        box.BorderLeft = Math.Max(0f, style.BorderLeftWidth);
+        box.BorderTop = BorderSnap.Width(style.BorderTopWidth, style.BorderTopStyle);
+        box.BorderRight = BorderSnap.Width(style.BorderRightWidth, style.BorderRightStyle);
+        box.BorderBottom = BorderSnap.Width(style.BorderBottomWidth, style.BorderBottomStyle);
+        box.BorderLeft = BorderSnap.Width(style.BorderLeftWidth, style.BorderLeftStyle);
 
         box.IsFloated = style.Float != FloatValue.None;
         box.FloatSide = style.Float;

@@ -930,10 +930,10 @@ public static class InlineLayout
             float paddingRight = lastFragment
                 ? ResolveInlinePadding(style.PaddingRight, style.PaddingRightPercent, containerWidth)
                 : 0f;
-            float borderTop = Math.Max(0f, style.BorderTopWidth);
-            float borderBottom = Math.Max(0f, style.BorderBottomWidth);
-            float borderLeft = firstFragment ? Math.Max(0f, style.BorderLeftWidth) : 0f;
-            float borderRight = lastFragment ? Math.Max(0f, style.BorderRightWidth) : 0f;
+            float borderTop = BorderSnap.Width(style.BorderTopWidth, style.BorderTopStyle);
+            float borderBottom = BorderSnap.Width(style.BorderBottomWidth, style.BorderBottomStyle);
+            float borderLeft = firstFragment ? BorderSnap.Width(style.BorderLeftWidth, style.BorderLeftStyle) : 0f;
+            float borderRight = lastFragment ? BorderSnap.Width(style.BorderRightWidth, style.BorderRightStyle) : 0f;
             item.Box.PaddingTop = paddingTop;
             item.Box.PaddingBottom = paddingBottom;
             item.Box.PaddingLeft = paddingLeft;
@@ -2017,10 +2017,10 @@ public static class InlineLayout
             : 0f;
         box.PaddingLeft = ResolveInlinePadding(
             style.PaddingLeft, style.PaddingLeftPercent, containingWidth);
-        box.BorderTop = Math.Max(0f, style.BorderTopWidth);
-        box.BorderRight = Math.Max(0f, style.BorderRightWidth);
-        box.BorderBottom = Math.Max(0f, style.BorderBottomWidth);
-        box.BorderLeft = Math.Max(0f, style.BorderLeftWidth);
+        box.BorderTop = BorderSnap.Width(style.BorderTopWidth, style.BorderTopStyle);
+        box.BorderRight = BorderSnap.Width(style.BorderRightWidth, style.BorderRightStyle);
+        box.BorderBottom = BorderSnap.Width(style.BorderBottomWidth, style.BorderBottomStyle);
+        box.BorderLeft = BorderSnap.Width(style.BorderLeftWidth, style.BorderLeftStyle);
     }
 
     private static float ResolveInlineMargin(float value, float? percent, float containingWidth) =>

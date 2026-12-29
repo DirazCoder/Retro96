@@ -1969,9 +1969,10 @@ public class Renderer : IDisposable
             }
             for (int i = 0; i < rects.Count; i++)
             {
-                float left = i == 0 ? s.BorderLeftWidth : 0f;
-                float right = i == rects.Count - 1 ? s.BorderRightWidth : 0f;
-                float top = s.BorderTopWidth, bottom = s.BorderBottomWidth;
+                float left = i == 0 ? BorderSnap.Width(s.BorderLeftWidth, s.BorderLeftStyle) : 0f;
+                float right = i == rects.Count - 1 ? BorderSnap.Width(s.BorderRightWidth, s.BorderRightStyle) : 0f;
+                float top = BorderSnap.Width(s.BorderTopWidth, s.BorderTopStyle);
+                float bottom = BorderSnap.Width(s.BorderBottomWidth, s.BorderBottomStyle);
                 var c = rects[i];
                 var rect = RectangleF.FromLTRB(
                     c.Left - left - (i == 0 ? s.PaddingLeft : 0f),
