@@ -1674,6 +1674,25 @@ public static class TableLayout
         return Math.Min(Math.Max(minimum, Math.Max(0f, availableWidth)), preferred);
     }
 
+    // A ruby pair is as wide as its wider half, not the two added together.
+    private struct RubyRun
+    {
+        private DomElement? _ruby;
+        private float _base, _annotation;
+
+        // Returns how much the line grows by adding this piece.
+        public float Add(DomElement ruby, bool isAnnotation, float width)
+        {
+            if (ruby != _ruby || (!isAnnotation && _annotation > 0f))
+                this = new RubyRun { _ruby = ruby };
+
+            float before = Math.Max(_base, _annotation);
+            if (isAnnotation) _annotation += width;
+            else _base += width;
+            return Math.Max(_base, _annotation) - before;
+        }
+    }
+
     private static float MeasureMin(LayoutBox box, bool includePercentageWidth = false,
         bool includeOwnWidth = true)
     {
@@ -1736,6 +1755,7 @@ public static class TableLayout
             return Math.Max(m, EstimateTableWidth(box, min: true));
 
         float run = 0f;
+        var rubyRun = new RubyRun();
         string? previousText = null;
         foreach (var child in box.Children)
         {
@@ -1747,6 +1767,7 @@ public static class TableLayout
             {
                 m = Math.Max(m, run);
                 run = 0f;
+                rubyRun = default;
             }
             previousText = EdgeText(child, leading: false);
 
@@ -1754,24 +1775,30 @@ public static class TableLayout
             {
                 m = Math.Max(m, run);
                 run = 0f;
+                rubyRun = default;
                 m = Math.Max(m, MeasureBlockChild(child, MeasureMin));
             }
             else if (child.Element?.TagName is "br" or "wbr")
             {
                 m = Math.Max(m, run);
                 run = 0f;
+                rubyRun = default;
             }
             else if (!string.IsNullOrEmpty(child.TextRun) &&
                      LayoutEngine.IsAsciiWhitespaceOnly(child.TextRun))
             {
                 m = Math.Max(m, run);
                 run = 0f;
+                rubyRun = default;
             }
             else
             {
-                if (StartsEdgeWhitespace(child)) { m = Math.Max(m, run); run = 0f; }
-                run += MeasureMin(child);
-                if (EndsEdgeWhitespace(child)) { m = Math.Max(m, run); run = 0f; }
+                if (StartsEdgeWhitespace(child)) { m = Math.Max(m, run); run = 0f; rubyRun = default; }
+                float childMin = MeasureMin(child);
+                run += InlineLayout.FindRuby(child, out bool isAnnotation) is { } ruby
+                    ? rubyRun.Add(ruby, isAnnotation, childMin)
+                    : childMin;
+                if (EndsEdgeWhitespace(child)) { m = Math.Max(m, run); run = 0f; rubyRun = default; }
             }
         }
 
@@ -1860,6 +1887,7 @@ public static class TableLayout
         float run = 0f;
         bool runHasContent = false;
         float pendingSpace = 0f;
+        var rubyRun = new RubyRun();
 
         foreach (var child in box.Children)
         {
@@ -1867,6 +1895,7 @@ public static class TableLayout
             {
                 p = Math.Max(p, run);
                 run = 0f;
+                rubyRun = default;
                 runHasContent = false;
                 pendingSpace = 0f;
                 p = Math.Max(p, MeasureBlockChild(child, MeasurePref));
@@ -1877,6 +1906,7 @@ public static class TableLayout
             {
                 p = Math.Max(p, run);
                 run = 0f;
+                rubyRun = default;
                 runHasContent = false;
                 pendingSpace = 0f;
                 continue;
@@ -1884,6 +1914,15 @@ public static class TableLayout
 
             if (child.TextRun != null && LayoutEngine.IsAsciiWhitespaceOnly(child.TextRun))
             {
+                // Spaces inside a pair count towards their own half.
+                if (InlineLayout.FindRuby(child, out bool spaceInRt) is { } spacedRuby)
+                {
+                    if (child.Element?.Style is { } spaceStyle)
+                        run += rubyRun.Add(spacedRuby, spaceInRt,
+                            InlineLayout.MeasureTextWidth(" ", spaceStyle));
+                    continue;
+                }
+
                 if (runHasContent)
                 {
                     var style = child.Element?.Style;
@@ -1923,7 +1962,9 @@ public static class TableLayout
                 }
             }
 
-            run += childWidth;
+            run += InlineLayout.FindRuby(child, out bool inRt) is { } owner
+                ? rubyRun.Add(owner, inRt, childWidth)
+                : childWidth;
             runHasContent = childWidth > 0.01f || child.Height > 0.01f;
             if (runHasContent && EndsEdgeWhitespace(child))
                 pendingSpace = edgeSpace;

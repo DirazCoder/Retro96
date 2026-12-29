@@ -644,10 +644,9 @@ public static class InlineLayout
         bool Atomic, float MarginL, float MarginR, bool IsHardLineBreak = false, bool IsBreakOpportunity = false,
         bool BreakBefore = false, RubyPair? Ruby = null);
 
+    // Rows stay in logical order; Mirrored flips each row when it's painted.
     private sealed record RubyPair(
-        List<MeasuredItem> Base, List<MeasuredItem> Annotation,
-        float BaseWidth, float AnnotationWidth, float BaseAscent, float AnnotationHeight,
-        float AnnotationAscent);
+        List<List<MeasuredItem>> AnnotationRows, List<List<MeasuredItem>> BaseRows, bool Mirrored);
 
     private static (float Top, float Bottom) VerticalControlMargins(MeasuredItem item) =>
         item.Atomic && item.Box.Element is
@@ -964,10 +963,10 @@ public static class InlineLayout
             };
         }
 
-        // Reversed runs put the annotation ahead of its base, so bidi-override
-        // text keeps ruby inline.
-        if (!bidiOverride)
-            items = GroupRuby(items);
+        // Pairs are matched in logical order, so undo the bidi reversal around it.
+        if (bidiOverride) items.Reverse();
+        items = GroupRuby(items, mirrored: bidiOverride);
+        if (bidiOverride) items.Reverse();
 
         RecomputeAvailableWidth();
         if (LayoutTrace.Enabled)
@@ -1104,6 +1103,9 @@ public static class InlineLayout
                     Asc = newContentH + verticalChrome
                 };
             }
+
+            if (!nowrap && it.Ruby is { } oversized && it.W > availW)
+                it = WrapRuby(it, oversized, availW, IsInsideTableCell(it.Box));
 
             float outerW = it.MarginL + it.W + it.MarginR;
 
@@ -1329,11 +1331,13 @@ public static class InlineLayout
         if (index < 0) return [];
 
         var pieces = new List<LayoutBox>();
-        foreach (char ch in box.TextRun!)
+        var elements = StringInfo.GetTextElementEnumerator(box.TextRun!);
+        while (elements.MoveNext())
             pieces.Add(new LayoutBox(box.Element, BoxType.Inline)
             {
-                TextRun = ch.ToString(),
-                Parent = parent
+                TextRun = elements.GetTextElement(),
+                Parent = parent,
+                StyleOverride = box.StyleOverride
             });
 
         parent.Children.RemoveAt(index);
@@ -1627,12 +1631,7 @@ public static class InlineLayout
 
             if (it.Ruby is { } ruby)
             {
-                float baseline = MathF.Round(y + maxAscent - GetBaselineShift(it, lineH));
-                PlaceRubyRun(ruby.Base, x + (it.W - ruby.BaseWidth) / 2f, baseline);
-                float annotationBaseline = baseline - ruby.BaseAscent
-                    - ruby.AnnotationHeight + ruby.AnnotationAscent;
-                PlaceRubyRun(ruby.Annotation, x + (it.W - ruby.AnnotationWidth) / 2f,
-                    MathF.Round(annotationBaseline));
+                PlaceRuby(ruby, x, y + maxAscent - GetBaselineShift(it, lineH) - it.Asc, it.W);
                 x += it.W;
                 continue;
             }
@@ -1696,13 +1695,13 @@ public static class InlineLayout
 
     // Each base run and the <rt> text after it become one unbreakable item,
     // as wide as the wider of the two and tall enough to stack them.
-    private static List<MeasuredItem> GroupRuby(List<MeasuredItem> items)
+    private static List<MeasuredItem> GroupRuby(List<MeasuredItem> items, bool mirrored)
     {
         var grouped = new List<MeasuredItem>(items.Count);
         int i = 0;
         while (i < items.Count)
         {
-            var ruby = FindRuby(items[i], out bool isAnnotation);
+            var ruby = RubyOf(items[i], out bool isAnnotation);
             if (ruby == null || isAnnotation || items[i].Box.TextRun == " ")
             {
                 grouped.Add(items[i++]);
@@ -1711,10 +1710,10 @@ public static class InlineLayout
 
             int annotationStart = i;
             while (annotationStart < items.Count &&
-                   FindRuby(items[annotationStart], out bool inRt) == ruby && !inRt)
+                   RubyOf(items[annotationStart], out bool inRt) == ruby && !inRt)
                 annotationStart++;
             int end = annotationStart;
-            while (end < items.Count && FindRuby(items[end], out bool inRt) == ruby && inRt)
+            while (end < items.Count && RubyOf(items[end], out bool inRt) == ruby && inRt)
                 end++;
 
             if (end == annotationStart)
@@ -1737,38 +1736,80 @@ public static class InlineLayout
             if (annotation.Count == 0)
                 grouped.AddRange(baseRun);
             else
-                grouped.Add(StackRuby(baseRun, annotation));
+                grouped.Add(StackRuby(
+                    new RubyPair([annotation], [baseRun], mirrored), baseRun[0].BreakBefore));
             grouped.AddRange(trailingSpaces);
             i = end;
         }
         return grouped;
     }
 
-    private static MeasuredItem StackRuby(List<MeasuredItem> baseRun, List<MeasuredItem> annotation)
+    private static MeasuredItem StackRuby(RubyPair pair, bool breakBefore)
     {
-        float baseAscent = baseRun.Max(item => item.Asc);
-        float baseDescent = baseRun.Max(item => item.H - item.Asc);
-        float annotationAscent = annotation.Max(item => item.Asc);
-        float annotationHeight = annotationAscent + annotation.Max(item => item.H - item.Asc);
-        var pair = new RubyPair(baseRun, annotation,
-            RubyRunWidth(baseRun), RubyRunWidth(annotation),
-            baseAscent, annotationHeight, annotationAscent);
-        float height = annotationHeight + baseAscent + baseDescent;
-        return new MeasuredItem(baseRun[0].Box,
-            Math.Max(pair.BaseWidth, pair.AnnotationWidth), height,
-            annotationHeight + baseAscent, height, baseRun.Min(item => item.LeadingTop),
+        var first = pair.BaseRows[0];
+        float annotationHeight = pair.AnnotationRows.Sum(RubyRowHeight);
+        float height = annotationHeight + pair.BaseRows.Sum(RubyRowHeight);
+        float width = pair.AnnotationRows.Concat(pair.BaseRows).Max(RubyRowWidth);
+        return new MeasuredItem(first[0].Box, width, height,
+            annotationHeight + first.Max(item => item.Asc), height,
+            first.Min(item => item.LeadingTop),
             VAlignMode.Baseline, Atomic: false, 0f, 0f,
-            BreakBefore: baseRun[0].BreakBefore, Ruby: pair);
+            BreakBefore: breakBefore, Ruby: pair);
     }
 
-    private static DomElement? FindRuby(MeasuredItem item, out bool isAnnotation)
+    // A pair wider than the line wraps the annotation and the base separately,
+    // each into centred rows, with all annotation rows above the base.
+    private static MeasuredItem WrapRuby(
+        MeasuredItem item, RubyPair pair, float maxWidth, bool inTableCell)
+    {
+        List<List<MeasuredItem>> Wrap(List<List<MeasuredItem>> rows)
+        {
+            var wrapped = new List<List<MeasuredItem>> { new() };
+            float width = 0f;
+            foreach (var part in rows.SelectMany(row => row).ToList())
+            {
+                // CJK may break between any two characters. Latin words only
+                // split inside table cells, like the text around them.
+                var pieces = !pair.Mirrored && !part.Atomic && part.W > maxWidth &&
+                             part.Box.TextRun is { Length: > 1 } text &&
+                             (inTableCell || text.Any(c => c >= '\u2E80'))
+                    ? SplitOversizedText(part.Box)
+                    : [];
+                foreach (var piece in pieces.Count > 0 ? pieces : [part])
+                {
+                    var row = wrapped[^1];
+                    float pieceWidth = piece.MarginL + piece.W + piece.MarginR;
+                    if (row.Count > 0 && piece.Box.TextRun != " " &&
+                        width + pieceWidth > maxWidth + 0.01f && CanBreakBetween(row[^1], piece))
+                    {
+                        wrapped.Add(row = new());
+                        width = 0f;
+                    }
+                    row.Add(piece);
+                    width += pieceWidth;
+                }
+            }
+            return wrapped;
+        }
+
+        return StackRuby(
+            pair with { AnnotationRows = Wrap(pair.AnnotationRows), BaseRows = Wrap(pair.BaseRows) },
+            item.BreakBefore);
+    }
+
+    private static DomElement? RubyOf(MeasuredItem item, out bool isAnnotation)
     {
         isAnnotation = false;
         if (item.Box.IsFloated || item.IsHardLineBreak || item.IsBreakOpportunity ||
             item.Box.Element?.TagName == "br")
             return null;
+        return FindRuby(item.Box, out isAnnotation);
+    }
 
-        for (var element = item.Box.Element; element != null; element = element.Parent as DomElement)
+    internal static DomElement? FindRuby(LayoutBox box, out bool isAnnotation)
+    {
+        isAnnotation = false;
+        for (var element = box.Element; element != null; element = element.Parent as DomElement)
         {
             if (element.TagName == "ruby") return element;
             if (element.TagName == "rt") isAnnotation = true;
@@ -1776,24 +1817,43 @@ public static class InlineLayout
         return null;
     }
 
-    private static float RubyRunWidth(List<MeasuredItem> run)
+    private static float RubyRowHeight(List<MeasuredItem> row) =>
+        row.Max(item => item.Asc) + row.Max(item => item.H - item.Asc);
+
+    // Trailing spaces hang off the row so they don't skew its centring.
+    private static float RubyRowWidth(List<MeasuredItem> row)
     {
+        int count = row.Count;
+        while (count > 0 && row[count - 1].Box.TextRun == " ")
+            count--;
+
         float width = 0f;
-        for (int i = 0; i < run.Count; i++)
+        for (int i = 0; i < count; i++)
         {
-            if (i > 0) width += InterItemLetterSpacing(run[i - 1].Box, run[i].Box);
-            width += run[i].MarginL + run[i].W + run[i].MarginR;
+            if (i > 0) width += InterItemLetterSpacing(row[i - 1].Box, row[i].Box);
+            width += row[i].MarginL + row[i].W + row[i].MarginR;
         }
         return width;
     }
 
-    private static void PlaceRubyRun(List<MeasuredItem> run, float x, float baseline)
+    private static void PlaceRuby(RubyPair pair, float x, float top, float width)
     {
-        for (int i = 0; i < run.Count; i++)
+        foreach (var row in pair.AnnotationRows.Concat(pair.BaseRows))
         {
-            var item = run[i];
+            var visual = pair.Mirrored ? Enumerable.Reverse(row).ToList() : row;
+            PlaceRubyRow(visual, x + (width - RubyRowWidth(row)) / 2f,
+                MathF.Round(top + row.Max(item => item.Asc)));
+            top += RubyRowHeight(row);
+        }
+    }
+
+    private static void PlaceRubyRow(List<MeasuredItem> row, float x, float baseline)
+    {
+        for (int i = 0; i < row.Count; i++)
+        {
+            var item = row[i];
             var box = item.Box;
-            if (i > 0) x += InterItemLetterSpacing(run[i - 1].Box, box);
+            if (i > 0) x += InterItemLetterSpacing(row[i - 1].Box, box);
 
             box.X = x + item.MarginL;
             if (item.Atomic)
