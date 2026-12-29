@@ -1995,11 +1995,6 @@ public class Renderer : IDisposable
         var viewport = box.PaddingRect;
         if (viewport.Width <= size || viewport.Height <= size) return;
 
-        using var track = CreateFillPaint(Color.FromArgb(0xD4, 0xD0, 0xC8));
-        using var edge = CreateStrokePaint(Color.Gray, 1);
-        using var thumb = CreateFillPaint(Color.FromArgb(0xC0, 0xC0, 0xC0));
-        using var thumbEdge = CreateStrokePaint(Color.DarkGray, 1);
-
         if (metrics.HasVerticalScrollbar)
         {
             var vertical = new RectangleF(viewport.Right - size, viewport.Top,
@@ -2012,10 +2007,8 @@ public class Renderer : IDisposable
                 (metrics.MaxScrollY <= 0f ? 0f : box.ScrollOffsetY / metrics.MaxScrollY);
             var verticalThumb = new RectangleF(vertical.Left + 2, thumbY + 2,
                 Math.Max(1f, size - 4), Math.Max(1f, thumbHeight - 4));
-            g.FillRectangle(track, vertical);
-            g.DrawRectangle(edge, vertical);
-            g.FillRectangle(thumb, verticalThumb);
-            g.DrawRectangle(thumbEdge, verticalThumb);
+            ScrollbarPainter.Track(g.Canvas, vertical);
+            ScrollbarPainter.Thumb(g.Canvas, verticalThumb);
         }
 
         if (metrics.HasHorizontalScrollbar)
@@ -2030,10 +2023,8 @@ public class Renderer : IDisposable
                 (metrics.MaxScrollX <= 0f ? 0f : box.ScrollOffsetX / metrics.MaxScrollX);
             var horizontalThumb = new RectangleF(thumbX + 2, horizontal.Top + 2,
                 Math.Max(1f, thumbWidth - 4), Math.Max(1f, size - 4));
-            g.FillRectangle(track, horizontal);
-            g.DrawRectangle(edge, horizontal);
-            g.FillRectangle(thumb, horizontalThumb);
-            g.DrawRectangle(thumbEdge, horizontalThumb);
+            ScrollbarPainter.Track(g.Canvas, horizontal);
+            ScrollbarPainter.Thumb(g.Canvas, horizontalThumb);
         }
     }
 
@@ -5452,9 +5443,7 @@ public class Renderer : IDisposable
         float trackX = face.Right - barWidth + 1f;
         float trackY = face.Top + 1f;
         float trackHeight = Math.Max(1f, face.Height - 2f);
-        using var track = CreateFillPaint(Color.FromArgb(0xE0, 0xE0, 0xE0));
-        using var thumb = CreateFillPaint(Color.FromArgb(0x80, 0x80, 0x80));
-        g.FillRectangle(track, trackX, trackY, barWidth - 1f, trackHeight);
+        ScrollbarPainter.Track(g.Canvas, new RectangleF(trackX, trackY, barWidth - 1f, trackHeight));
         float maxThumbHeight = Math.Max(1f, trackHeight - 2f);
         float thumbHeight = Math.Min(maxThumbHeight, Math.Max(10f,
             trackHeight * visibleRows / Math.Max(1f, optionCount)));
@@ -5462,8 +5451,7 @@ public class Renderer : IDisposable
         int maxScroll = Math.Max(0, optionCount - visibleRows);
         float thumbY = trackY + 1f +
             travel * Math.Clamp(scrollOffset / (float)Math.Max(1, maxScroll), 0f, 1f);
-        g.FillRectangle(thumb, trackX + 1f, thumbY,
-            Math.Max(1f, barWidth - 3f), thumbHeight);
+        ScrollbarPainter.Thumb(g.Canvas, new RectangleF(trackX, thumbY, barWidth - 1f, thumbHeight));
     }
 
     private static void PaintAuthoredControlBorder(SkiaRenderContext g, LayoutBox box,
@@ -5569,9 +5557,7 @@ public class Renderer : IDisposable
         float trackX = face.Right - barWidth + 1f;
         float trackY = face.Top + 1f;
         float trackHeight = Math.Max(1f, face.Height - 2f);
-        using var track = CreateFillPaint(trackColor);
-        using var thumb = CreateFillPaint(Color.FromArgb(0x80, 0x80, 0x80));
-        g.FillRectangle(track, trackX, trackY, barWidth - 1f, trackHeight);
+        ScrollbarPainter.Track(g.Canvas, new RectangleF(trackX, trackY, barWidth - 1f, trackHeight), trackColor);
 
         float thumbHeight = Math.Clamp(
             trackHeight * visibleLines / Math.Max(1f, lineCount), 10f, trackHeight - 2f);
@@ -5579,8 +5565,7 @@ public class Renderer : IDisposable
         int maxLine = Math.Max(0, lineCount - visibleLines);
         float thumbY = trackY + 1f +
             travel * Math.Clamp(scrollLine / (float)Math.Max(1, maxLine), 0f, 1f);
-        g.FillRectangle(thumb, trackX + 1f, thumbY,
-            Math.Max(1f, barWidth - 3f), thumbHeight);
+        ScrollbarPainter.Thumb(g.Canvas, new RectangleF(trackX, thumbY, barWidth - 1f, thumbHeight));
     }
 
     private static void PaintTextareaHorizontalScrollbar(
@@ -5600,10 +5585,8 @@ public class Renderer : IDisposable
         float maxScroll = Math.Max(0f, textWidth - viewportWidth);
         float thumbX = face.Left + 1f +
             travel * Math.Clamp(scrollX / Math.Max(1f, maxScroll), 0f, 1f);
-        using var track = CreateFillPaint(trackColor);
-        using var thumb = CreateFillPaint(Color.FromArgb(0x80, 0x80, 0x80));
-        g.FillRectangle(track, face.Left + 1f, trackY, trackWidth, barHeight - 1f);
-        g.FillRectangle(thumb, thumbX, trackY + 1f, thumbWidth, barHeight - 3f);
+        ScrollbarPainter.Track(g.Canvas, new RectangleF(face.Left + 1f, trackY, trackWidth, barHeight - 1f), trackColor);
+        ScrollbarPainter.Thumb(g.Canvas, new RectangleF(thumbX, trackY, thumbWidth, barHeight - 1f));
     }
 
     private void PaintButton(SkiaRenderContext g, LayoutBox box, FontCache fonts,
@@ -6288,5 +6271,60 @@ public class Renderer : IDisposable
     internal static Color ParseHtmlColor(string value)
     {
         return StyleResolver.ParseHtmlColor(value) ?? Color.Empty;
+    }
+}
+
+internal enum ScrollArrow { Up, Down, Left, Right }
+
+/// <summary>The one Win95 look shared by page, frame and control scrollbars.
+/// Everything is an un-antialiased fill, so edges stay sharp when zoomed.</summary>
+internal static class ScrollbarPainter
+{
+    private static readonly SKColor Face = new(212, 208, 200);
+    private static readonly SKColor Light = new(255, 255, 255);
+    private static readonly SKColor Shadow = new(128, 128, 128);
+    private static readonly SKColor DarkShadow = new(64, 64, 64);
+    private static readonly SKColor Groove = new(232, 230, 226);
+
+    public static void Track(SKCanvas canvas, RectangleF rect, Color? color = null)
+    {
+        var fill = color is { } c ? new SKColor(c.R, c.G, c.B, c.A) : Groove;
+        Fill(canvas, rect.X, rect.Y, rect.Width, rect.Height, fill);
+    }
+
+    /// <summary>A raised bevel, used for thumbs, buttons and the corner.</summary>
+    public static void Thumb(SKCanvas canvas, RectangleF rect)
+    {
+        float x = rect.X, y = rect.Y, w = rect.Width, h = rect.Height;
+        Fill(canvas, x, y, w, h, Face);
+        if (w < 4f || h < 4f) return;
+        Fill(canvas, x + 1, y + 1, w - 3, 1, Light);
+        Fill(canvas, x + 1, y + 1, 1, h - 3, Light);
+        Fill(canvas, x + 1, y + h - 2, w - 2, 1, Shadow);
+        Fill(canvas, x + w - 2, y + 1, 1, h - 2, Shadow);
+        Fill(canvas, x, y + h - 1, w, 1, DarkShadow);
+        Fill(canvas, x + w - 1, y, 1, h, DarkShadow);
+    }
+
+    public static void Button(SKCanvas canvas, RectangleF rect, ScrollArrow arrow)
+    {
+        Thumb(canvas, rect);
+        float cx = MathF.Floor(rect.X + rect.Width / 2f);
+        float cy = MathF.Floor(rect.Y + rect.Height / 2f);
+        // Stacked 1px strips, so the arrow has stair-step edges instead of blur.
+        for (int i = 0; i < 4; i++)
+        {
+            int span = arrow is ScrollArrow.Up or ScrollArrow.Left ? i : 3 - i;
+            if (arrow is ScrollArrow.Up or ScrollArrow.Down)
+                Fill(canvas, cx - span - 1, cy - 2 + i, span * 2 + 1, 1, SKColors.Black);
+            else
+                Fill(canvas, cx - 2 + i, cy - span - 1, 1, span * 2 + 1, SKColors.Black);
+        }
+    }
+
+    private static void Fill(SKCanvas canvas, float x, float y, float width, float height, SKColor color)
+    {
+        using var paint = new SKPaint { Color = color, IsAntialias = false };
+        canvas.DrawRect(x, y, width, height, paint);
     }
 }

@@ -8158,11 +8158,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (!TryGetTextareaHorizontalScrollbarMetrics(face, geo, scrollX, out var metrics))
             return;
         float top = face.Bottom - 14f + 1f;
-        using var track = new SolidBrush(trackColor);
-        using var thumb = new SolidBrush(Color.FromArgb(0x80, 0x80, 0x80));
-        g.FillRectangle(track, metrics.TrackLeft, top, metrics.TrackWidth, 13f);
-        g.FillRectangle(thumb, metrics.ThumbLeft, top + 1f,
-            metrics.ThumbWidth, 11f);
+        Retro96.Engine.Render.ScrollbarPainter.Track(g.Canvas,
+            new RectangleF(metrics.TrackLeft, top, metrics.TrackWidth, 13f), trackColor);
+        Retro96.Engine.Render.ScrollbarPainter.Thumb(g.Canvas,
+            new RectangleF(metrics.ThumbLeft, top, metrics.ThumbWidth, 13f));
     }
 
     private static void PaintTextareaScrollbar(Graphics g, RectangleF face,
@@ -8174,11 +8173,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
         const float barWidth = 14f;
         float trackX = face.Right - barWidth + 1f;
-        using var track = new SolidBrush(trackColor);
-        using var thumb = new SolidBrush(Color.FromArgb(0x80, 0x80, 0x80));
-        g.FillRectangle(track, trackX, metrics.TrackY, barWidth - 1f, metrics.TrackHeight);
-        g.FillRectangle(thumb, trackX + 1f, metrics.ThumbTop,
-            Math.Max(1f, barWidth - 3f), metrics.ThumbHeight);
+        Retro96.Engine.Render.ScrollbarPainter.Track(g.Canvas,
+            new RectangleF(trackX, metrics.TrackY, barWidth - 1f, metrics.TrackHeight), trackColor);
+        Retro96.Engine.Render.ScrollbarPainter.Thumb(g.Canvas,
+            new RectangleF(trackX, metrics.ThumbTop, barWidth - 1f, metrics.ThumbHeight));
     }
 
     private void PaintTextareaFieldOverlay(Graphics g)
@@ -8727,34 +8725,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             thumb, Math.Max(4f, track.Height - 4f));
     }
 
-    private static void PaintTopScrollbarButton(SKCanvas canvas, RectangleF rect, bool upOrLeft, bool pressed, bool vertical)
-    {
-        using var face = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
-        using var light = new SKPaint { Color = new SKColor(255, 255, 255), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-        using var dark = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-        canvas.DrawRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height), face);
-        canvas.DrawRect(SKRect.Create(rect.X + 0.5f, rect.Y + 0.5f, rect.Width - 1, rect.Height - 1), pressed ? dark : light);
-        if (!pressed)
-            canvas.DrawLine(rect.Left, rect.Bottom - 0.5f, rect.Right - 0.5f, rect.Bottom - 0.5f, dark);
-
-        float cx = rect.Left + rect.Width * 0.5f, cy = rect.Top + rect.Height * 0.5f;
-        using var arrow = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Fill, IsAntialias = false };
-        using var path = new SKPathBuilder();
-        if (vertical)
-        {
-            if (upOrLeft) { path.MoveTo(cx, cy - 4); path.LineTo(cx - 4, cy + 3); path.LineTo(cx + 4, cy + 3); }
-            else { path.MoveTo(cx - 4, cy - 3); path.LineTo(cx + 4, cy - 3); path.LineTo(cx, cy + 4); }
-        }
-        else
-        {
-            if (upOrLeft) { path.MoveTo(cx - 4, cy); path.LineTo(cx + 3, cy - 4); path.LineTo(cx + 3, cy + 4); }
-            else { path.MoveTo(cx + 4, cy); path.LineTo(cx - 3, cy - 4); path.LineTo(cx - 3, cy + 4); }
-        }
-        path.Close();
-        using var p = path.Detach();
-        canvas.DrawPath(p, arrow);
-    }
-
     private void PaintTopLevelScrollbars(SKCanvas canvas, int clientW, int clientH, int viewportW, int viewportH)
     {
         var frame = _publisher.Current;
@@ -8771,43 +8741,31 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (showVertical)
         {
             var track = GetTopVerticalScrollbarRect(clientW, clientH, viewportW, viewportH);
-            using var bg = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
-            using var border = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-            canvas.DrawRect(SKRect.Create(track.X, track.Y, track.Width, track.Height), bg);
-            canvas.DrawRect(SKRect.Create(track.X + .5f, track.Y + .5f, track.Width - 1, track.Height - 1), border);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Y, track.Width, TopScrollbarExtent), true, false, true);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Bottom - TopScrollbarExtent, track.Width, TopScrollbarExtent), false, false, true);
-            var thumb = GetTopVerticalThumb(track, maxY, _scrollOffset.Y);
-            using var tf = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Fill, IsAntialias = false };
-            using var te = new SKPaint { Color = new SKColor(64, 64, 64), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-            canvas.DrawRect(SKRect.Create(thumb.X, thumb.Y, thumb.Width, thumb.Height), tf);
-            canvas.DrawRect(SKRect.Create(thumb.X + .5f, thumb.Y + .5f, thumb.Width - 1, thumb.Height - 1), te);
+            Retro96.Engine.Render.ScrollbarPainter.Track(canvas, track);
+            Retro96.Engine.Render.ScrollbarPainter.Button(canvas,
+                new RectangleF(track.X, track.Y, track.Width, TopScrollbarExtent), Retro96.Engine.Render.ScrollArrow.Up);
+            Retro96.Engine.Render.ScrollbarPainter.Button(canvas,
+                new RectangleF(track.X, track.Bottom - TopScrollbarExtent, track.Width, TopScrollbarExtent), Retro96.Engine.Render.ScrollArrow.Down);
+            Retro96.Engine.Render.ScrollbarPainter.Thumb(canvas,
+                GetTopVerticalThumb(track, maxY, _scrollOffset.Y) with { X = track.X, Width = track.Width });
         }
 
         if (showHorizontal)
         {
             var track = GetTopHorizontalScrollbarRect(clientW, clientH, viewportW, viewportH);
-            using var bg = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
-            using var border = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-            canvas.DrawRect(SKRect.Create(track.X, track.Y, track.Width, track.Height), bg);
-            canvas.DrawRect(SKRect.Create(track.X + .5f, track.Y + .5f, track.Width - 1, track.Height - 1), border);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.X, track.Y, TopScrollbarExtent, track.Height), true, false, false);
-            PaintTopScrollbarButton(canvas, new RectangleF(track.Right - TopScrollbarExtent, track.Y, TopScrollbarExtent, track.Height), false, false, false);
-            var thumb = GetTopHorizontalThumb(track, maxX, _scrollOffset.X);
-            using var tf = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Fill, IsAntialias = false };
-            using var te = new SKPaint { Color = new SKColor(64, 64, 64), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-            canvas.DrawRect(SKRect.Create(thumb.X, thumb.Y, thumb.Width, thumb.Height), tf);
-            canvas.DrawRect(SKRect.Create(thumb.X + .5f, thumb.Y + .5f, thumb.Width - 1, thumb.Height - 1), te);
+            Retro96.Engine.Render.ScrollbarPainter.Track(canvas, track);
+            Retro96.Engine.Render.ScrollbarPainter.Button(canvas,
+                new RectangleF(track.X, track.Y, TopScrollbarExtent, track.Height), Retro96.Engine.Render.ScrollArrow.Left);
+            Retro96.Engine.Render.ScrollbarPainter.Button(canvas,
+                new RectangleF(track.Right - TopScrollbarExtent, track.Y, TopScrollbarExtent, track.Height), Retro96.Engine.Render.ScrollArrow.Right);
+            Retro96.Engine.Render.ScrollbarPainter.Thumb(canvas,
+                GetTopHorizontalThumb(track, maxX, _scrollOffset.X) with { Y = track.Y, Height = track.Height });
         }
 
         if (showVertical && showHorizontal)
-        {
-            using var corner = new SKPaint { Color = new SKColor(212, 208, 200), Style = SKPaintStyle.Fill, IsAntialias = false };
-            using var edge = new SKPaint { Color = new SKColor(128, 128, 128), Style = SKPaintStyle.Stroke, StrokeWidth = 1, IsAntialias = false };
-            var rect = SKRect.Create(viewportW, viewportH, TopScrollbarExtent, TopScrollbarExtent);
-            canvas.DrawRect(rect, corner);
-            canvas.DrawRect(SKRect.Create(rect.Left + .5f, rect.Top + .5f, rect.Width - 1, rect.Height - 1), edge);
-        }
+            Retro96.Engine.Render.ScrollbarPainter.Track(canvas,
+                new RectangleF(viewportW, viewportH, TopScrollbarExtent, TopScrollbarExtent),
+                Color.FromArgb(212, 208, 200));
     }
 
     private bool TryBeginTopLevelScrollbarInteraction(int px, int py)
@@ -12352,13 +12310,21 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 ? e.Y / EffectiveZoom + PaintScrollY
                 : e.X / EffectiveZoom + PaintScrollX;
             var metrics = GetFrameScrollMetrics(_frameScrollbarDragBox, _frameScrollbarDragView);
-            float trackLength = _frameScrollbarDragAxis == FrameScrollbarAxis.Vertical
-                ? metrics.VerticalTrackLength
-                : metrics.HorizontalTrackLength;
-            float thumbLength = _frameScrollbarDragAxis == FrameScrollbarAxis.Vertical
-                ? metrics.VerticalThumbLength
-                : metrics.HorizontalThumbLength;
-            float travel = Math.Max(1f, trackLength - thumbLength);
+            var frameRect = InsideFrameBorder(
+                new RectangleF(0, 0, _frameScrollbarDragBox.Width, _frameScrollbarDragBox.Height),
+                _frameScrollbarDragView.FrameBorder);
+            float travel;
+            if (_frameScrollbarDragAxis == FrameScrollbarAxis.Vertical)
+            {
+                var track = GetFrameVerticalScrollbarRect(frameRect, metrics);
+                travel = track.Height - 32f - GetFrameVerticalThumb(track, metrics, 0f).Height;
+            }
+            else
+            {
+                var track = GetFrameHorizontalScrollbarRect(frameRect, metrics);
+                travel = track.Width - 32f - GetFrameHorizontalThumb(track, metrics, 0f).Width;
+            }
+            travel = Math.Max(1f, travel);
             float delta = pointer - _frameScrollbarDragStartPointer;
             float maxScroll = _frameScrollbarDragAxis == FrameScrollbarAxis.Vertical
                 ? metrics.MaxScrollY : metrics.MaxScrollX;
@@ -14570,89 +14536,48 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             rect.Width - (metrics.Vertical ? bar : 0f), bar);
     }
 
+    // Sized from the bar as drawn: it sits inside the frame border, so it is
+    // shorter than the track lengths in the metrics.
     private static RectangleF GetFrameVerticalThumb(RectangleF track, FrameScrollMetrics metrics, float scroll)
     {
         const float arrow = 16f;
-        float travel = Math.Max(1f, metrics.VerticalTrackLength - metrics.VerticalThumbLength);
-        float offset = metrics.MaxScrollY <= 0 ? 0f :
-            travel * Math.Clamp(scroll / metrics.MaxScrollY, 0f, 1f);
-        return new RectangleF(track.X + 2f, track.Top + arrow + offset,
-            Math.Max(4f, track.Width - 4f), metrics.VerticalThumbLength);
+        float usable = Math.Max(1f, track.Height - 2f * arrow);
+        float length = Math.Min(metrics.VerticalThumbLength, usable);
+        float ratio = metrics.MaxScrollY <= 0 ? 0f : Math.Clamp(scroll / metrics.MaxScrollY, 0f, 1f);
+        return new RectangleF(track.X, track.Top + arrow + (usable - length) * ratio,
+            track.Width, length);
     }
 
     private static RectangleF GetFrameHorizontalThumb(RectangleF track, FrameScrollMetrics metrics, float scroll)
     {
         const float arrow = 16f;
-        float travel = Math.Max(1f, metrics.HorizontalTrackLength - metrics.HorizontalThumbLength);
-        float offset = metrics.MaxScrollX <= 0 ? 0f :
-            travel * Math.Clamp(scroll / metrics.MaxScrollX, 0f, 1f);
-        return new RectangleF(track.Left + arrow + offset, track.Y + 2f,
-            metrics.HorizontalThumbLength, Math.Max(4f, track.Height - 4f));
-    }
-
-    private static void PaintFrameScrollButton(Graphics g, RectangleF rect, bool pressed, bool upOrLeft, bool vertical)
-    {
-        using var face = new SolidBrush(Color.FromArgb(212, 208, 200));
-        using var edgeLight = new Pen(Color.FromArgb(255, 255, 255));
-        using var edgeDark = new Pen(Color.FromArgb(128, 128, 128));
-        g.FillRectangle(face, rect);
-        g.DrawRectangle(pressed ? edgeDark : edgeLight, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
-        if (!pressed)
-            g.DrawLine(edgeDark, rect.Left, rect.Bottom - 1, rect.Right - 1, rect.Bottom - 1);
-
-        float cx = rect.X + rect.Width / 2f;
-        float cy = rect.Y + rect.Height / 2f;
-        PointF[] tri = upOrLeft
-            ? (vertical
-                ? new[] { new PointF(cx, cy - 4), new PointF(cx - 4, cy + 3), new PointF(cx + 4, cy + 3) }
-                : new[] { new PointF(cx - 4, cy), new PointF(cx + 3, cy - 4), new PointF(cx + 3, cy + 4) })
-            : (vertical
-                ? new[] { new PointF(cx - 4, cy - 3), new PointF(cx + 4, cy - 3), new PointF(cx, cy + 4) }
-                : new[] { new PointF(cx - 3, cy - 4), new PointF(cx + 4, cy), new PointF(cx - 3, cy + 4) });
-        using var arrow = new SolidBrush(Color.FromArgb(0, 0, 0));
-        g.FillPolygon(arrow, tri);
+        float usable = Math.Max(1f, track.Width - 2f * arrow);
+        float length = Math.Min(metrics.HorizontalThumbLength, usable);
+        float ratio = metrics.MaxScrollX <= 0 ? 0f : Math.Clamp(scroll / metrics.MaxScrollX, 0f, 1f);
+        return new RectangleF(track.Left + arrow + (usable - length) * ratio, track.Y,
+            length, track.Height);
     }
 
     private static void PaintFrameScrollbar(Graphics g, RectangleF track, bool vertical,
-                                            float scroll, float maxScroll, float trackLength,
-                                            float thumbLength)
+                                            RectangleF thumb)
     {
-        using var bg = new SolidBrush(Color.FromArgb(212, 208, 200));
-        using var border = new Pen(Color.FromArgb(128, 128, 128));
-        g.FillRectangle(bg, track);
-        g.DrawRectangle(border, track.X, track.Y, track.Width - 1, track.Height - 1);
-
         const float arrow = 16f;
+        Retro96.Engine.Render.ScrollbarPainter.Track(g.Canvas, track);
         if (vertical)
         {
-            var top = new RectangleF(track.Left, track.Top, track.Width, arrow);
-            var bottom = new RectangleF(track.Left, track.Bottom - arrow, track.Width, arrow);
-            PaintFrameScrollButton(g, top, false, true, true);
-            PaintFrameScrollButton(g, bottom, false, false, true);
-            float travel = Math.Max(1f, trackLength - thumbLength);
-            float offset = maxScroll <= 0 ? 0f : travel * Math.Clamp(scroll / maxScroll, 0f, 1f);
-            var thumb = new RectangleF(track.Left + 2f, track.Top + arrow + offset,
-                Math.Max(4f, track.Width - 4f), thumbLength);
-            using var thumbFill = new SolidBrush(Color.FromArgb(128, 128, 128));
-            using var thumbEdge = new Pen(Color.FromArgb(64, 64, 64));
-            g.FillRectangle(thumbFill, thumb);
-            g.DrawRectangle(thumbEdge, thumb.X, thumb.Y, thumb.Width - 1, thumb.Height - 1);
+            Retro96.Engine.Render.ScrollbarPainter.Button(g.Canvas,
+                new RectangleF(track.Left, track.Top, track.Width, arrow), Retro96.Engine.Render.ScrollArrow.Up);
+            Retro96.Engine.Render.ScrollbarPainter.Button(g.Canvas,
+                new RectangleF(track.Left, track.Bottom - arrow, track.Width, arrow), Retro96.Engine.Render.ScrollArrow.Down);
         }
         else
         {
-            var left = new RectangleF(track.Left, track.Top, arrow, track.Height);
-            var right = new RectangleF(track.Right - arrow, track.Top, arrow, track.Height);
-            PaintFrameScrollButton(g, left, false, true, false);
-            PaintFrameScrollButton(g, right, false, false, false);
-            float travel = Math.Max(1f, trackLength - thumbLength);
-            float offset = maxScroll <= 0 ? 0f : travel * Math.Clamp(scroll / maxScroll, 0f, 1f);
-            var thumb = new RectangleF(track.Left + arrow + offset, track.Top + 2f,
-                thumbLength, Math.Max(4f, track.Height - 4f));
-            using var thumbFill = new SolidBrush(Color.FromArgb(128, 128, 128));
-            using var thumbEdge = new Pen(Color.FromArgb(64, 64, 64));
-            g.FillRectangle(thumbFill, thumb);
-            g.DrawRectangle(thumbEdge, thumb.X, thumb.Y, thumb.Width - 1, thumb.Height - 1);
+            Retro96.Engine.Render.ScrollbarPainter.Button(g.Canvas,
+                new RectangleF(track.Left, track.Top, arrow, track.Height), Retro96.Engine.Render.ScrollArrow.Left);
+            Retro96.Engine.Render.ScrollbarPainter.Button(g.Canvas,
+                new RectangleF(track.Right - arrow, track.Top, arrow, track.Height), Retro96.Engine.Render.ScrollArrow.Right);
         }
+        Retro96.Engine.Render.ScrollbarPainter.Thumb(g.Canvas, thumb);
     }
 
     private void PaintFrameScrollbars(Graphics g, RectangleF destRect, PointF scroll, FrameScrollMetrics metrics)
@@ -14664,21 +14589,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (metrics.Vertical)
         {
             var rect = GetFrameVerticalScrollbarRect(destRect, metrics);
-            PaintFrameScrollbar(g, rect, true, scroll.Y, metrics.MaxScrollY,
-                metrics.VerticalTrackLength, metrics.VerticalThumbLength);
+            PaintFrameScrollbar(g, rect, true, GetFrameVerticalThumb(rect, metrics, scroll.Y));
         }
         if (metrics.Horizontal)
         {
             var rect = GetFrameHorizontalScrollbarRect(destRect, metrics);
-            PaintFrameScrollbar(g, rect, false, scroll.X, metrics.MaxScrollX,
-                metrics.HorizontalTrackLength, metrics.HorizontalThumbLength);
+            PaintFrameScrollbar(g, rect, false, GetFrameHorizontalThumb(rect, metrics, scroll.X));
         }
         if (metrics.Vertical && metrics.Horizontal)
         {
-            using var fill = new SolidBrush(Color.FromArgb(212, 208, 200));
-            g.FillRectangle(fill, destRect.Right - 16f, destRect.Bottom - 16f, 16f, 16f);
-            using var edge = new Pen(Color.FromArgb(128, 128, 128));
-            g.DrawRectangle(edge, destRect.Right - 16f, destRect.Bottom - 16f, 15f, 15f);
+            Retro96.Engine.Render.ScrollbarPainter.Track(g.Canvas,
+                new RectangleF(destRect.Right - 16f, destRect.Bottom - 16f, 16f, 16f),
+                Color.FromArgb(212, 208, 200));
         }
         g.Restore(state);
     }
@@ -14689,7 +14611,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             return false;
 
         var metrics = GetFrameScrollMetrics(hit.Box, hit.View);
-        var frameRect = new RectangleF(0, 0, hit.Box.Width, hit.Box.Height);
+        var frameRect = InsideFrameBorder(
+            new RectangleF(0, 0, hit.Box.Width, hit.Box.Height), hit.View.FrameBorder);
         float localX = hit.ViewX;
         float localY = hit.ViewY;
         if (metrics.Vertical)
