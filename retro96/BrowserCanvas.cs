@@ -1450,7 +1450,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         string? baseUrl = _document?.BaseUrl?.ToAbsolute();
         foreach (var img in _document?.ElementDescendants() ?? [])
         {
-            if (img.TagName != "img" || (img.HasAttr("width") && img.HasAttr("height")))
+            if (!img.IsImage() || (img.HasAttr("width") && img.HasAttr("height")))
                 continue;
             string? src = img.GetAttr("src") ?? img.GetAttr("lowsrc");
             if (string.IsNullOrEmpty(src) ||
