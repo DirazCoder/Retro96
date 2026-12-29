@@ -487,7 +487,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     private int _fieldCaret;
     private int _fieldSelAnchor;
     private bool _fieldDragging;
-    private float _fieldScrollX;
+    private float _fieldScrollXValue;
+    private float _fieldScrollX
+    {
+        get => _fieldScrollXValue;
+        set
+        {
+            if (_fieldScrollXValue == value) return;
+            _fieldScrollXValue = value;
+            RefreshFocusedTextareaPicture();
+        }
+    }
     // Last pointer position for an active field drag, kept in the field's
     // logical coordinate space.  This lets a drag keep selecting when the
     // pointer reaches the edge of a horizontally scrollable input instead of
@@ -505,7 +515,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     // internal viewport, that manual/focus action owns the viewport.  Background
     // Find refreshes must not immediately force the old match back into view.
     private readonly HashSet<DomElement> _findFieldViewportUserOverrides = new();
-    private int _textareaScrollLine;
+    private int _textareaScrollLineValue;
+    private int _textareaScrollLine
+    {
+        get => _textareaScrollLineValue;
+        set
+        {
+            if (_textareaScrollLineValue == value) return;
+            _textareaScrollLineValue = value;
+            RefreshFocusedTextareaPicture();
+        }
+    }
     // Textarea scrolling belongs to the DOM control, not to focus. Keep it
     // here so blur/unfocus can repaint the field at the same viewport without
     // showing the editing scrollbar.
@@ -10954,6 +10974,21 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _fieldCaret = length;
         _fieldClickCount = 0;
         Invalidate();
+    }
+
+    // The live overlay hides the cached page picture while a textarea has focus.
+    // Keep that picture at the same scroll position, or blur shows the old one
+    // until the next frame is published.
+    private void RefreshFocusedTextareaPicture()
+    {
+        var el = _focusedInput;
+        if (el?.TagName != "textarea") return;
+        var doc = _focusedInputFrame?.Document ?? _document;
+        if (doc == null ||
+            !TryRepaintChangedAreas(doc, new Dictionary<DomElement, int>(), [el]))
+            InvalidateDisplayLists();
+        _framePublishedForCurrentLists = false;
+        InvalidateFromBatch();
     }
 
     private void PersistFocusedTextareaScrollState()
