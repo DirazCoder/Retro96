@@ -5156,7 +5156,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             canvas.RestoreToCount(state);
 
             using var g = Graphics.FromCanvas(canvas);
-            PaintFrameScrollbars(g, rect, child.Scroll, GetFrameScrollMetrics(box, child));
+            PaintFrameScrollbars(g, InsideFrameBorder(rect, child.FrameBorder), child.Scroll,
+                GetFrameScrollMetrics(box, child));
             if (child.FrameBorder)
                 PaintFrameBorder(g, rect);
         }
@@ -5846,7 +5847,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
             var frameRect = new RectangleF(0, 0, frameBox.Width, frameBox.Height);
             using var g = Graphics.FromCanvas(canvas);
-            PaintFrameScrollbars(g, frameRect, new PointF(layer.ScrollX, layer.ScrollY), layer.Scrollbars);
+            PaintFrameScrollbars(g, InsideFrameBorder(frameRect, layer.HasBorder),
+                new PointF(layer.ScrollX, layer.ScrollY), layer.Scrollbars);
             if (layer.HasBorder)
                 PaintFrameBorder(g, frameRect);
         }
@@ -7730,13 +7732,26 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
 
     private static void PaintFrameBorder(Graphics g, RectangleF rect)
     {
-        if (rect.Width < 2 || rect.Height < 2) return;
-        using var light = new Pen(Color.FromArgb(0xF0, 0xF0, 0xF0), 1);
-        using var dark = new Pen(Color.FromArgb(0x40, 0x40, 0x40), 1);
-        g.DrawRectangle(light, rect.X, rect.Y, rect.Width - 1, rect.Height - 1);
-        g.DrawLine(dark, rect.Left, rect.Bottom - 2, rect.Right - 1, rect.Bottom - 2);
-        g.DrawLine(dark, rect.Right - 2, rect.Top, rect.Right - 2, rect.Bottom - 2);
+        if (rect.Width < 4 || rect.Height < 4) return;
+        // Two-pixel sunken bevel: shadow on the top and left, light on the rest.
+        Edge(rect, Color.FromArgb(0x80, 0x80, 0x80), Color.White);
+        Edge(RectangleF.Inflate(rect, -1f, -1f),
+            Color.FromArgb(0x40, 0x40, 0x40), Color.FromArgb(0xD4, 0xD0, 0xC8));
+
+        void Edge(RectangleF r, Color topLeft, Color bottomRight)
+        {
+            using var near = new SolidBrush(topLeft);
+            using var far = new SolidBrush(bottomRight);
+            g.FillRectangle(near, r.X, r.Y, r.Width, 1f);
+            g.FillRectangle(near, r.X, r.Y, 1f, r.Height);
+            g.FillRectangle(far, r.X, r.Bottom - 1f, r.Width, 1f);
+            g.FillRectangle(far, r.Right - 1f, r.Y, 1f, r.Height);
+        }
     }
+
+    // Keeps the scrollbars from running underneath the bevel.
+    private static RectangleF InsideFrameBorder(RectangleF rect, bool border) =>
+        border ? RectangleF.Inflate(rect, -2f, -2f) : rect;
 
     private void PaintFocusedFrameFieldOverlayRecursive(Graphics g, RectangleF frameDestRect, FrameView view)
     {
