@@ -6251,7 +6251,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             var font = ResolveFieldFontFromStyle(style);
             if (font == null) continue;
 
-            string text = TransformSelectionText(box.TextRun ?? string.Empty, style.TextTransform);
+            string text = TransformSelectionText(box.TextRun ?? string.Empty, style.TextTransform, box.ContinuesWord);
             if (string.IsNullOrEmpty(text)) continue;
 
             Color color = GetActiveLinkPaintColor(link, document);
@@ -13407,21 +13407,22 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return false;
     }
 
-    private static string TransformSelectionText(string text, TextTransform transform)
+    private static string TransformSelectionText(string text, TextTransform transform,
+        bool continuesWord = false)
     {
         return transform switch
         {
             TextTransform.Uppercase => text.ToUpperInvariant(),
             TextTransform.Lowercase => text.ToLowerInvariant(),
-            TextTransform.Capitalize => CapitalizeSelectionWords(text),
+            TextTransform.Capitalize => CapitalizeSelectionWords(text, continuesWord),
             _ => text
         };
     }
 
-    private static string CapitalizeSelectionWords(string text)
+    private static string CapitalizeSelectionWords(string text, bool continuesWord)
     {
         var chars = text.ToCharArray();
-        bool start = true;
+        bool start = !continuesWord;
         for (int i = 0; i < chars.Length; i++)
         {
             if (char.IsLetterOrDigit(chars[i]))
@@ -13429,7 +13430,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 if (start) chars[i] = char.ToUpperInvariant(chars[i]);
                 start = false;
             }
-            else start = true;
+            else if (chars[i] != '\u00AD') start = true;
         }
         return new string(chars);
     }
@@ -13454,7 +13455,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             return Math.Clamp((int)Math.Round(x - box.ContentRect.X), 0, text.Length);
 
         var font = ResolveSelectionFont(style, text);
-        string visualText = TransformSelectionText(text, style.TextTransform);
+        string visualText = TransformSelectionText(text, style.TextTransform, box.ContinuesWord);
         float target = Math.Max(0f, x - box.ContentRect.X);
         Graphics measureGraphics = _measureGfx ?? MeasureGraphics;
 
@@ -13607,7 +13608,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float y = box.ContentRect.Y;
         if (style.LineHeightMode != LineHeightMode.Normal)
             y += Math.Max(0f, (content.Height - font.GetHeight(g)) / 2f);
-        string visualText = TransformSelectionText(text, style.TextTransform);
+        string visualText = TransformSelectionText(text, style.TextTransform, box.ContinuesWord);
 
         // Whitespace at the *edges* of a selected text run is often layout-only
         // HTML indentation/newline content. It has no visible glyphs, but its
@@ -13715,7 +13716,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (_focusedInput != null && IsPasswordField(_focusedInput))
                 return;
 
-            string text = GetSelectedText();
+            string text = Retro96.Drawing.Graphics.StripSoftHyphens(GetSelectedText());
             if (text.Length == 0 && _focusedInput != null)
             {
                 // FIX: a field WITH a selection copied the WHOLE field text.

@@ -4253,7 +4253,7 @@ public class Renderer : IDisposable
         {
             TextTransform.Uppercase => box.TextRun.ToUpperInvariant(),
             TextTransform.Lowercase => box.TextRun.ToLowerInvariant(),
-            TextTransform.Capitalize => CapitalizeWords(box.TextRun),
+            TextTransform.Capitalize => CapitalizeWords(box.TextRun, box.ContinuesWord),
             _ => box.TextRun
         };
         if (box.SoftHyphenTaken) text += "-";
@@ -4562,10 +4562,10 @@ public class Renderer : IDisposable
         }
     }
 
-    private static string CapitalizeWords(string text)
+    private static string CapitalizeWords(string text, bool continuesWord = false)
     {
         var chars = text.ToCharArray();
-        bool start = true;
+        bool start = !continuesWord;
         for (int i = 0; i < chars.Length; i++)
         {
             if (char.IsLetterOrDigit(chars[i]))
@@ -4573,7 +4573,7 @@ public class Renderer : IDisposable
                 if (start) chars[i] = char.ToUpperInvariant(chars[i]);
                 start = false;
             }
-            else
+            else if (chars[i] != '\u00AD')
             {
                 start = true;
             }

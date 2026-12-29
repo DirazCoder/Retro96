@@ -1450,6 +1450,9 @@ public static class InlineLayout
         if (frags.Count == 0)
             return new List<LayoutBox> { box };
 
+        for (int k = 1; k < frags.Count; k++)
+            frags[k].ContinuesWord = frags[k - 1].TextRun is [.., SoftHyphen];
+
         frags[0].InlineWrapperMarginLeft = box.InlineWrapperMarginLeft;
         frags[^1].InlineWrapperMarginRight = box.InlineWrapperMarginRight;
         parent!.Children.RemoveAt(idx);
@@ -1765,7 +1768,7 @@ public static class InlineLayout
             var style = styleOverride ?? box.StyleOverride ?? box.Element?.Style;
             if (_fontCache != null && style != null)
             {
-                var measuredText = TransformText(box.TextRun, style.TextTransform);
+                var measuredText = TransformText(box.TextRun, style.TextTransform, box.ContinuesWord);
                 var font = ResolveRunFont(style, measuredText);
                 width = MeasureTextWidth(measuredText, style);
                 contentHeight = font.GetHeight(_measureG);
@@ -1838,19 +1841,20 @@ public static class InlineLayout
         return null;
     }
 
-    internal static string TransformText(string text, TextTransform transform) =>
+    internal static string TransformText(string text, TextTransform transform,
+        bool continuesWord = false) =>
         transform switch
         {
             TextTransform.Uppercase => text.ToUpperInvariant(),
             TextTransform.Lowercase => text.ToLowerInvariant(),
-            TextTransform.Capitalize => CapitalizeWords(text),
+            TextTransform.Capitalize => CapitalizeWords(text, continuesWord),
             _ => text
         };
 
-    private static string CapitalizeWords(string text)
+    private static string CapitalizeWords(string text, bool continuesWord = false)
     {
         var chars = text.ToCharArray();
-        bool start = true;
+        bool start = !continuesWord;
         for (int i = 0; i < chars.Length; i++)
         {
             if (char.IsLetterOrDigit(chars[i]))
@@ -1858,7 +1862,7 @@ public static class InlineLayout
                 if (start) chars[i] = char.ToUpperInvariant(chars[i]);
                 start = false;
             }
-            else
+            else if (chars[i] != '\u00AD')
             {
                 start = true;
             }
