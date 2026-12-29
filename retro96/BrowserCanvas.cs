@@ -5188,6 +5188,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         }
     }
 
+    // Without a pixel geometry Skia draws LCD text as grayscale. Only for
+    // surfaces cleared to an opaque colour.
+    private static readonly SKSurfaceProperties LcdSurfaceProperties =
+        new(SKPixelGeometry.RgbHorizontal);
+
     private static bool DrawRasterizedDisplayList(
         SKCanvas canvas,
         SKPicture picture,
@@ -5241,7 +5246,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 var info = new SKImageInfo(
                     Math.Min(TileSize, pixelWidth - left), Math.Min(TileSize, pixelHeight - top),
                     SKColorType.Bgra8888, SKAlphaType.Premul);
-                using var surface = SKSurface.Create(gpuContext, true, info, 0);
+                using var surface = SKSurface.Create(gpuContext, true, info, 0, LcdSurfaceProperties);
                 if (surface == null)
                     return false;
 
