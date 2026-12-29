@@ -235,6 +235,7 @@ internal sealed class SourcePanel : UserControl
         if (needle.Length == 0)
         {
             _findResult.Text = "";
+            view.SetEmptySelection(view.SelectionStart);
             return;
         }
 
@@ -244,7 +245,11 @@ internal sealed class SourcePanel : UserControl
             found = forward ? Search(view, needle, 0, view.TextLength) : Search(view, needle, view.TextLength, 0);
 
         _findResult.Text = found < 0 ? "No matches" : "";
-        if (found < 0) return;
+        if (found < 0)
+        {
+            view.SetEmptySelection(view.SelectionStart);
+            return;
+        }
 
         view.Lines[view.LineFromPosition(found)].EnsureVisible();
         view.SetSelection(view.TargetEnd, view.TargetStart);
