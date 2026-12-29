@@ -6,9 +6,6 @@ using System.Collections.Generic;
 using System.Windows.Forms;
 using System.Globalization;
 using WinFormsTimer = System.Windows.Forms.Timer;
-using EngColor = Retro96.Drawing.Color;
-using EngColorTranslator = Retro96.Drawing.ColorTranslator;
-using EngRectangleF = Retro96.Drawing.RectangleF;
 using Retro96.Engine.Css;
 using Retro96.Engine.Dom;
 using Retro96.Engine.Layout;
@@ -76,10 +73,7 @@ public class PageInspector : Form
 
     private readonly BrowserCanvas _canvas;
     private readonly TreeView _tree = new();
-    private readonly ListView _attrs = new();
-    private readonly TextBox _computed = new();
-    private readonly TextBox _boxInfo = new();
-    private readonly TextBox _source = new();
+    private readonly ElementDetailsPane _details;
     private readonly ListView _console = new();
     private readonly TextBox _consoleFilter = new();
     private readonly SourceEditor _sources = new();
@@ -89,7 +83,7 @@ public class PageInspector : Form
     private ToolStripButton? _applySourceButton;
     private Button? _applySourcePanelButton;
     private readonly Label _summary = new();
-    private readonly Label _crumbs = new();
+    private readonly ToolStrip _crumbs = new();
     private readonly CheckBox _showBoxes = new();
     private sealed record FrameChoice(string Label, BrowserCanvas.FrameView? View)
     {
@@ -217,10 +211,14 @@ public class PageInspector : Form
 
         _tree.Dock = DockStyle.Fill;
         _tree.HideSelection = false;
-        _tree.ShowLines = true;
         _tree.ShowNodeToolTips = true;
         _tree.BackColor = Color.White;
-        _tree.AfterSelect += (s, e) => ShowElement(e.Node?.Tag as DomElement);
+        ElementTreePainter.Attach(_tree, _monoFont);
+        _tree.AfterSelect += (s, e) =>
+        {
+            _summary.Text = "";
+            ShowElement(e.Node?.Tag as DomElement);
+        };
         _tree.NodeMouseDoubleClick += (s, e) => e.Node?.Toggle();
         // FIX: tooltips are computed lazily on hover.  The old eager
         // MakeNode tooltip called Describe(element) — which serializes ALL
@@ -237,17 +235,7 @@ public class PageInspector : Form
         };
         _tree.ContextMenuStrip = BuildTreeMenu();
 
-        _attrs.View = View.Details;
-        _attrs.Dock = DockStyle.Fill;
-        _attrs.FullRowSelect = true;
-        _attrs.GridLines = true;
-        _attrs.HeaderStyle = ColumnHeaderStyle.Nonclickable;
-        _attrs.Columns.Add("Name", 170);
-        _attrs.Columns.Add("Value", 520);
-
-        ConfigureTextBox(_computed);
-        ConfigureTextBox(_boxInfo);
-        ConfigureTextBox(_source);
+        _details = new ElementDetailsPane(_monoFont, SafeSetClipboard);
         ConfigureConsoleList();
         ConfigureSourceEditor();
         _sources.Insert += (s, e) =>
@@ -269,23 +257,22 @@ public class PageInspector : Form
         _sources.ContextMenuStrip = BuildTextMenu(_sources);
         _network.ContextMenuStrip = BuildNetworkMenu();
 
+        // Status line for source and frame messages; hidden while there is nothing to say.
         _summary.AutoSize = false;
-        _summary.Dock = DockStyle.Top;
-        _summary.Height = 60;
-        _summary.Padding = new Padding(12, 4, 12, 4);
+        _summary.Dock = DockStyle.Bottom;
+        _summary.Height = 26;
+        _summary.Padding = new Padding(12, 0, 12, 0);
         _summary.TextAlign = ContentAlignment.MiddleLeft;
         _summary.AutoEllipsis = true;
-        _summary.Font = _uiFont;
+        _summary.UseMnemonic = false;
         _summary.BackColor = Color.FromArgb(245, 247, 250);
+        _summary.Visible = false;
+        _summary.TextChanged += (s, e) => _summary.Visible = _summary.Text.Length > 0;
 
         _crumbs.Dock = DockStyle.Bottom;
-        _crumbs.AutoSize = false;
-        _crumbs.Height = 28;
-        _crumbs.TextAlign = ContentAlignment.MiddleLeft;
-        _crumbs.Padding = new Padding(12, 0, 12, 0);
-        _crumbs.AutoEllipsis = true;
-        _crumbs.ForeColor = Color.FromArgb(80, 90, 105);
-        _crumbs.BackColor = Color.FromArgb(235, 238, 243);
+        _crumbs.GripStyle = ToolStripGripStyle.Hidden;
+        _crumbs.BackColor = Color.FromArgb(245, 247, 250);
+        _crumbs.Padding = new Padding(6, 0, 6, 0);
 
         var split = new SplitContainer
         {
@@ -293,10 +280,12 @@ public class PageInspector : Form
             FixedPanel = FixedPanel.Panel1
         };
         split.Panel1.Controls.Add(_tree);
-        split.Panel2.Controls.Add(BuildElementDetails());
+        split.Panel2.Controls.Add(_details);
 
         var tabs = new TabControl { Dock = DockStyle.Fill };
-        tabs.TabPages.Add(MakeTab("Elements", split));
+        var elements = MakeTab("Elements", split);
+        elements.Controls.Add(_crumbs);
+        tabs.TabPages.Add(elements);
         tabs.TabPages.Add(MakeTab("Console", BuildConsoleView()));
         tabs.TabPages.Add(MakeTab("Sources", BuildSourceView()));
         tabs.TabPages.Add(MakeTab("Network", _network));
@@ -334,7 +323,6 @@ public class PageInspector : Form
         toolbar.Controls.Add(findCommands, 0, 1);
 
         Controls.Add(tabs);
-        Controls.Add(_crumbs);
         Controls.Add(_summary);
         Controls.Add(toolbar);
 
@@ -424,16 +412,6 @@ public class PageInspector : Form
         return menu;
     }
 
-    private Control BuildElementDetails()
-    {
-        var details = new TabControl { Dock = DockStyle.Fill };
-        details.TabPages.Add(MakeTab("Attributes", _attrs));
-        details.TabPages.Add(MakeTab("Computed style", _computed));
-        details.TabPages.Add(MakeTab("Box model", _boxInfo));
-        details.TabPages.Add(MakeTab("DOM text", _source));
-        return details;
-    }
-
     private Control BuildSourceView()
     {
         var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0) };
@@ -485,17 +463,6 @@ public class PageInspector : Form
         panel.Controls.Add(_sources);
         panel.Controls.Add(bar);
         return panel;
-    }
-
-    private void ConfigureTextBox(TextBox box)
-    {
-        box.Dock = DockStyle.Fill;
-        box.Multiline = true;
-        box.ReadOnly = true;
-        box.ScrollBars = ScrollBars.Both;
-        box.WordWrap = false;
-        box.BackColor = Color.White;
-        box.Font = _monoFont;
     }
 
     private void ConfigureSourceEditor()
@@ -1001,14 +968,9 @@ public class PageInspector : Form
 
     private void ClearDetails()
     {
-        _summary.Text = "No element selected.";
-        _crumbs.Text = "";
-        _attrs.BeginUpdate();
-        _attrs.Items.Clear();
-        _attrs.EndUpdate();
-        _computed.Clear();
-        _boxInfo.Clear();
-        _source.Clear();
+        _summary.Text = "";
+        _crumbs.Items.Clear();
+        _details.ShowNothing();
     }
 
     private TreeNode MakeNode(DomElement element)
@@ -1016,7 +978,7 @@ public class PageInspector : Form
         _elementCount++;
         // FIX: no eager ToolTipText — see the NodeMouseHover handler in the
         // ctor (the eager Describe() made BuildTree O(n²)).
-        return new TreeNode(LabelFor(element)) { Tag = element };
+        return new TreeNode(ElementTreePainter.NodeText(element)) { Tag = element };
     }
 
     /// <summary>FIX: iterative — deep tag soup overflowed the recursive version.</summary>
@@ -1036,7 +998,7 @@ public class PageInspector : Form
         }
     }
 
-    private static string LabelFor(DomElement element)
+    internal static string LabelFor(DomElement element)
     {
         var label = "<" + element.TagName;
         var id = element.GetAttr("id");
@@ -1122,99 +1084,47 @@ public class PageInspector : Form
     {
         if (element == null) return;
         _current = element;
-        var box = FindBox(element);
-        var style = element.Style;
-        // FIX: null-safe InnerText (was element.InnerText.Trim()).
-        var text = (element.InnerText ?? "").Trim();
-        var childCount = element.ElementChildren().Count();
-        _summary.Text = $"{LabelFor(element)}\r\n{childCount} child elements   |   {element.Attrs.Count} attributes   |   " +
-                        $"{(box == null ? "not laid out" : $"{box.BoxType} box {box.BorderRect.Width:0.#} x {box.BorderRect.Height:0.#}")}";
-        _crumbs.Text = BuildBreadcrumbs(element);
-
-        _attrs.BeginUpdate();
-        _attrs.Items.Clear();
-        foreach (var attr in element.Attrs.OrderBy(a => a.Key))
-            _attrs.Items.Add(new ListViewItem(new[] { attr.Key, attr.Value }));
-        _attrs.EndUpdate();
-
-        _computed.Text = style == null ? "No computed style is available." : BuildStyleInfo(style);
-        _boxInfo.Text = box == null ? "This element has no layout box (it may be display:none or not laid out yet)." : BuildBoxInfo(box);
-        _source.Text = BuildDomInfo(element, text);
+        ShowBreadcrumbs(element);
+        _details.ShowElement(element, FindBox(element));
     }
 
-    private static string BuildBreadcrumbs(DomElement element)
+    private void ShowBreadcrumbs(DomElement element)
     {
-        var parts = new List<string>();
+        const int maxCrumbs = 6, maxLabel = 28;
+        var path = new List<DomElement>();
         for (DomNode? node = element; node is DomElement current; node = current.Parent)
-            parts.Add(LabelFor(current));
-        parts.Reverse();
-        return string.Join("  >  ", parts);
-    }
+            path.Add(current);
 
-    private static string BuildStyleInfo(ComputedStyle style)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("TYPOGRAPHY");
-        sb.AppendLine($"  font-family       {string.Join(", ", style.FontFamily)}");
-        sb.AppendLine($"  font-size         {style.FontSize:0.##} px");
-        sb.AppendLine($"  font-weight       {style.FontWeight}    style: {style.FontStyle}");
-        sb.AppendLine($"  color             {ColorName(style.Color)}");
-        sb.AppendLine($"  text-align        {style.TextAlign}    white-space: {style.WhiteSpace}");
-        sb.AppendLine($"  line-height       {style.LineHeight:0.##}");
-        sb.AppendLine();
-        sb.AppendLine("LAYOUT");
-        sb.AppendLine($"  display           {style.Display}    visibility: {style.Visibility}");
-        sb.AppendLine($"  position          {style.Position}    float: {style.Float}    z-index: " +
-            $"{(style.ZIndexAuto ? "auto" : style.ZIndex.ToString(CultureInfo.InvariantCulture))}");
-        sb.AppendLine($"  width / height    {Length(style.Width)} / {Length(style.Height)}");
-        sb.AppendLine();
-        sb.AppendLine("PAINT");
-        sb.AppendLine($"  background        {ColorName(style.BackgroundColor)}");
-        sb.AppendLine($"  background image  {style.BackgroundImage ?? "none"}");
-        return sb.ToString();
-    }
+        // Keep the nearest ancestors; "…" steps up to the first one that was cut off.
+        var shown = path.Take(maxCrumbs).Reverse().ToList();
+        _crumbs.SuspendLayout();
+        while (_crumbs.Items.Count > 0) _crumbs.Items[0].Dispose();
+        if (path.Count > maxCrumbs) AddCrumb("…", path[maxCrumbs]);
+        foreach (var crumb in shown)
+        {
+            if (_crumbs.Items.Count > 0) _crumbs.Items.Add(new ToolStripLabel("›"));
+            string label = LabelFor(crumb);
+            AddCrumb(label.Length > maxLabel ? label[..maxLabel] + "…" : label, crumb);
+        }
+        _crumbs.ResumeLayout();
 
-    private static string BuildBoxInfo(LayoutBox box)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("RECTANGLES (document coordinates)");
-        AppendRect(sb, "margin", box.MarginRect);
-        AppendRect(sb, "border", box.BorderRect);
-        AppendRect(sb, "padding", box.PaddingRect);
-        AppendRect(sb, "content", box.ContentRect);
-        sb.AppendLine();
-        sb.AppendLine("SPACING");
-        sb.AppendLine($"  margin    {Edges(box.MarginTop, box.MarginRight, box.MarginBottom, box.MarginLeft)}");
-        sb.AppendLine($"  border    {Edges(box.BorderTop, box.BorderRight, box.BorderBottom, box.BorderLeft)}");
-        sb.AppendLine($"  padding   {Edges(box.PaddingTop, box.PaddingRight, box.PaddingBottom, box.PaddingLeft)}");
-        sb.AppendLine();
-        sb.AppendLine($"type      {box.BoxType}");
-        sb.AppendLine($"float     {(box.IsFloated ? box.FloatSide.ToString() : "none")}");
-        sb.AppendLine($"position  {(box.IsAbsolutelyPositioned ? "absolute" : "normal")}");
-        return sb.ToString();
-    }
-
-    private static void AppendRect(StringBuilder sb, string name, EngRectangleF rect) =>
-        sb.AppendLine($"  {name,-9} X={rect.X:0.##}, Y={rect.Y:0.##}, W={rect.Width:0.##}, H={rect.Height:0.##}");
-
-    private static string BuildDomInfo(DomElement element, string text)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine("ELEMENT");
-        sb.AppendLine($"  tag          {element.TagName}");
-        sb.AppendLine($"  parent       {(element.Parent as DomElement)?.TagName ?? "(document)"}");
-        sb.AppendLine($"  child nodes  {element.Children.Count}");
-        sb.AppendLine($"  event hooks  {(element.EventHandlers.Count == 0 ? "none" : string.Join(", ", element.EventHandlers.Keys))}");
-        sb.AppendLine();
-        sb.AppendLine("INNER TEXT");
-        sb.AppendLine(text.Length == 0 ? "(empty)" : text);
-        return sb.ToString();
+        void AddCrumb(string label, DomElement target)
+        {
+            var button = new ToolStripButton(label.Replace("&", "&&"))
+            {
+                Checked = ReferenceEquals(target, element),
+                ToolTipText = LabelFor(target)
+            };
+            // Selecting rebuilds the strip, so let this click finish before its button is disposed.
+            button.Click += (s, e) => BeginInvoke(new Action(() => SelectElement(target)));
+            _crumbs.Items.Add(button);
+        }
     }
 
     private void CopyDetails()
     {
         if (_current == null) return;
-        SafeSetClipboard(_source.Text + "\r\n" + _computed.Text + "\r\n" + _boxInfo.Text);
+        SafeSetClipboard(_details.ToPlainText());
     }
 
     private LayoutBox? FindBox(DomElement element)
@@ -1238,12 +1148,4 @@ public class PageInspector : Form
         try { Clipboard.SetText(text); }
         catch { /* clipboard busy — drop silently */ }
     }
-
-    private static string ColorName(EngColor color) =>
-        color == EngColor.Transparent ? "transparent" : EngColorTranslator.ToHtml(color);
-
-    private static string Length(float? value) => value.HasValue ? value.Value.ToString("0.##") + " px" : "auto";
-
-    private static string Edges(float top, float right, float bottom, float left) =>
-        $"top {top:0.##}, right {right:0.##}, bottom {bottom:0.##}, left {left:0.##}";
 }
