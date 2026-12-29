@@ -10651,7 +10651,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             {
                 view.Scroll.X = nextX;
                 view.Scroll.Y = nextY;
-                Invalidate();
+                RecomposeFrameTree(view);
                 return true;
             }
         }
@@ -15202,7 +15202,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         _focusedFrame = frameBox;
         if (frameBox != null)
             UpdateFrameMetrics(frameBox, frame);
-        Invalidate();
+        RecomposeFrameTree(frame);
     }
 
     private static bool TryFindChildFrameBox(FrameView parent, FrameView target,
