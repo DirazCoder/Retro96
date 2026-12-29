@@ -1320,9 +1320,12 @@ public static class TableLayout
     private static ComputedStyle? InheritRowAlign(LayoutBox cell, DomElement? rowElem)
     {
         if (rowElem == null || cell.Element == null) return null;
-        if (cell.Element.HasAttr("align")) return null;
+        if (cell.Element.HasAttr("align") || cell.Element.Style?.OwnTextAlign == true) return null;
 
-        string? rowAlign = rowElem.GetAttr("align")?.Trim().ToLowerInvariant();
+        var section = rowElem.Parent as DomElement;
+        string? rowAlign = (rowElem.GetAttr("align") ??
+            (section?.TagName is "tbody" or "thead" or "tfoot" ? section.GetAttr("align") : null))
+            ?.Trim().ToLowerInvariant();
         if (rowAlign is not ("center" or "right" or "justify" or "left"))
             return null;
 
@@ -1519,7 +1522,12 @@ public static class TableLayout
 
     private static float MeasureCellMin(LayoutBox cell, float cellPadding, float horizontalBorderWidth)
     {
-        float v = Math.Max(1f, MeasureMin(cell, includeOwnWidth: IsCaption(cell)))
+        // A nowrap cell can't go narrower than its unwrapped line, whatever width it asks for.
+        bool nowrap = cell.Element?.Style?.WhiteSpace == WhiteSpaceValue.Nowrap;
+        float content = nowrap
+            ? MeasurePref(cell, includeOwnWidth: IsCaption(cell))
+            : MeasureMin(cell, includeOwnWidth: IsCaption(cell));
+        float v = Math.Max(1f, content)
             + cellPadding + horizontalBorderWidth;
         if (TableDbg == "1" && v > 200f)
         {
