@@ -1736,7 +1736,7 @@ internal static class JsCompiler
         {
             if (member.Computed) return false;
             if (member.Object is not Identifier objId) return false;
-            if (objId.Name is not ("window" or "document" or "self" or "top" or "parent")) return false;
+            if (objId.Name is not ("window" or "document" or "self")) return false;
             return true;   // name is static; the op checks == "location"
         }
 
@@ -1763,7 +1763,7 @@ internal static class JsCompiler
 
         private static bool IsWindowishObject(MemberExpr member) =>
             !member.Computed && member.Object is Identifier objId &&
-            objId.Name is "window" or "document" or "self" or "top" or "parent";
+            objId.Name is "window" or "document" or "self";
 
         private void CompileUnary(UnaryExpr u)
         {

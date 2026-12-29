@@ -14,7 +14,8 @@ namespace Retro96.Engine.Js;
 
 internal sealed record FrameNavigation(
     Action<string> Navigate, Action<int> Go, Func<int> HistoryLength,
-    Func<string> Url, Func<FrameNavigation?> Parent);
+    Func<string> Url, Func<FrameNavigation?> Parent,
+    Func<DomDocument?> Document);
 
 /// <summary>
 /// Per-page scripting state shared between the bindings, the HTML parser's
@@ -882,8 +883,10 @@ public static class DomBindings
 
     /// <summary>Scheme, host and port of where each document was loaded from
     /// (DocumentUrl, so &lt;base&gt; cannot fake it). Unknown means no.</summary>
-    private static bool SameOrigin(DomDocument? a, DomDocument? b)
+    internal static bool SameOrigin(DomDocument? a, DomDocument? b)
     {
+        if (a != null && ReferenceEquals(a, b))
+            return true;
         var x = a?.DocumentUrl;
         var y = b?.DocumentUrl;
         if (x == null || y == null ||
@@ -936,6 +939,23 @@ public static class DomBindings
         window.Properties["focus"] = Fn(scope, "focus", (self, args) => JsValue.Undefined);
         window.Properties["blur"] = Fn(scope, "blur", (self, args) => JsValue.Undefined);
         return window;
+    }
+
+    /// <summary>A page's window: assigning a URL to location navigates it,
+    /// whichever window the script reached it from.</summary>
+    private sealed class ScriptWindow : JsObject
+    {
+        private readonly Action<string> _navigate;
+
+        public ScriptWindow(Action<string> navigate) => _navigate = navigate;
+
+        public override void Set(string name, JsValue value)
+        {
+            if (name == "location" && value.Type == JsType.String)
+                _navigate(value.GetString());
+            else
+                base.Set(name, value);
+        }
     }
 
     /// <summary>Another origin's window: no document, variables or functions.</summary>
@@ -1006,7 +1026,7 @@ public static class DomBindings
             w = existing.GetObject();
         if (w == null)
         {
-            w = new JsObject();
+            w = new ScriptWindow(url => state?.Interpreter?.Navigate(url));
             if (state != null) state.WindowObject = w;
         }
         if (w.Prototype == null &&

@@ -2499,7 +2499,8 @@ public partial class Form1 : Form
             () => view.Url,
             // Null when the parent is the top-level page.
             () => _canvas.TryFindFrameHost(view, out var host, out _)
-                ? host?.Interpreter?.Frame : null);
+                ? host?.Interpreter?.Frame : null,
+            () => view.Document);
         interpreter.ElementWrapperHook = e => DomBindings.WrapElement(e, state);
         interpreter.RegisterRuntimeBuiltins();
 

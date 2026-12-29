@@ -2327,7 +2327,7 @@ public class JsInterpreter
             // with a string and nothing navigated.
             if (name == "location" && newValue.Type == JsType.String &&
                 member.Object is Identifier objId &&
-                objId.Name is "window" or "document" or "self" or "top" or "parent")
+                objId.Name is "window" or "document" or "self")
             {
                 _onNavigate(newValue.GetString());
                 return newValue;

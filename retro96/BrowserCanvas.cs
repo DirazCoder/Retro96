@@ -2758,9 +2758,12 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         private IVbsDispatchObject? _location;
         public IVbsDispatchObject Location =>
             _location ??= new VbsLocationObject(_canvas, _frame, () =>
-                _frame == null ? _canvas.PageDocument?.BaseUrl?.ToAbsolute()
                 // This window's own document knows its URL while still parsing.
-                : ReferenceEquals(_frame, _page.Frame) ? _page.Document.BaseUrl?.ToAbsolute()
+                ReferenceEquals(_frame, _page.Frame) ? _page.Document.BaseUrl?.ToAbsolute()
+                // Another window's URL is only for scripts of the same origin.
+                : !Engine.Js.DomBindings.SameOrigin(_page.Document,
+                    _frame == null ? _canvas.PageDocument : _frame.Document()) ? null
+                : _frame == null ? _canvas.PageDocument?.BaseUrl?.ToAbsolute()
                 : _frame.Url());
 
         public bool TryGetMember(string name, out VbsVariant value)
@@ -2819,6 +2822,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             switch (name.ToLowerInvariant())
             {
+                // top.location = "url" is short for top.location.href.
+                case "location":
+                    return Location.TrySetMember("href", value);
                 case "status":
                     _status = value.ToStringVariant();
                     _canvas.UpdateStatusText(_status);
