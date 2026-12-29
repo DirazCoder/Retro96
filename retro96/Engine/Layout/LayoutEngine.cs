@@ -1955,6 +1955,13 @@ public static class LayoutEngine
             {
                 box.MarginBottom = CollapseMargins(box.MarginBottom, prevMarginBottom);
             }
+            else if (box.BoxType != BoxType.TableCell &&
+                     box.Element?.TagName is not ("html" or "body" or "td" or "th"))
+            {
+                // The margin can't escape this box, so it takes up room inside.
+                // Cells and body drop it, as quirks-mode browsers do.
+                box.Height = Math.Max(box.Height, currentY + prevMarginBottom - contentY);
+            }
         }
 
         LayoutPositionedChildren(box, contentX, currentY + prevMarginBottom);
