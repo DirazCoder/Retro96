@@ -12466,6 +12466,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 }
             }
 
+            if (f != null)
+                (f, focusOffset) = SnapOffWhitespace(f, focusOffset);
+
             bool moved = Math.Abs(e.X - _selStart.X) + Math.Abs(e.Y - _selStart.Y) > 4;
             if (moved && !_dragMoved)
             {
@@ -12473,10 +12476,14 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 lock (_selectionLock)
                 {
                     _selectionFrame = _pendingSelectionFrame;
-                    _selAnchor = _pendingSelectionAnchor;
-                    _selAnchorOffset = _pendingSelectionAnchorOffset;
-                    _selFocus = f ?? _pendingSelectionAnchor;
-                    _selFocusOffset = f == null ? _pendingSelectionAnchorOffset : focusOffset;
+                    var anchor = _pendingSelectionAnchor;
+                    int anchorOffset = _pendingSelectionAnchorOffset;
+                    if (anchor != null)
+                        (anchor, anchorOffset) = SnapOffWhitespace(anchor, anchorOffset);
+                    _selAnchor = anchor;
+                    _selAnchorOffset = anchorOffset;
+                    _selFocus = f ?? anchor;
+                    _selFocusOffset = f == null ? anchorOffset : focusOffset;
                 }
                 InvalidateFromBatch();
             }
@@ -13877,6 +13884,27 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             return HasSelectionVisibleCharacters(box.TextRun!, 0, box.TextRun!.Length);
         return box.BoxType == BoxType.Replaced && IsPageSelectableControl(box.Element) &&
                GetSelectionBoxTextLength(box) > 0;
+    }
+
+    // A drag can start or end on a bare space, which is not a range box, so
+    // painting would not find it. Move that endpoint to the neighboring text.
+    private (LayoutBox Box, int Offset) SnapOffWhitespace(LayoutBox box, int offset)
+    {
+        var root = (_selectionFrame ?? _pendingSelectionFrame)?.RootBox ?? _rootBox;
+        if (root == null || IsSelectionRangeBox(box)) return (box, offset);
+
+        LayoutBox? previous = null;
+        bool passed = false;
+        foreach (var other in EnumerateSelectionTree(root))
+        {
+            if (ReferenceEquals(other, box)) passed = true;
+            else if (!IsSelectionRangeBox(other)) continue;
+            else if (passed) return (other, 0);
+            else previous = other;
+        }
+        return passed && previous != null
+            ? (previous, GetSelectionBoxTextLength(previous))
+            : (box, offset);
     }
 
     private List<LayoutBox> OrderedSelectionRangeBoxes(LayoutBox? root = null)
