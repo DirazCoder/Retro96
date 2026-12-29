@@ -5351,6 +5351,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float maxY = Math.Max(0f, content.Height - viewport.Height / zoom);
         _scrollOffset.X = Math.Clamp(float.IsFinite(x) ? x : _scrollOffset.X, 0f, maxX);
         _scrollOffset.Y = Math.Clamp(float.IsFinite(y) ? y : _scrollOffset.Y, 0f, maxY);
+        DropPendingWheelOffset();
         Invalidate();
     }
 
@@ -8850,6 +8851,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             float top = Math.Clamp(py - _topScrollbarGrabOffset, track.Top + arrow, track.Bottom - arrow - thumb.Height);
             float t = (top - (track.Top + arrow)) / travel;
             _scrollOffset.Y = Math.Clamp(t * maxScroll, 0f, maxScroll);
+            DropPendingWheelOffset();
         }
         else
         {
@@ -8862,6 +8864,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             float left = Math.Clamp(px - _topScrollbarGrabOffset, track.Left + arrow, track.Right - arrow - thumb.Width);
             float t = (left - (track.Left + arrow)) / travel;
             _scrollOffset.X = Math.Clamp(t * maxScroll, 0f, maxScroll);
+            DropPendingWheelOffset();
         }
         Invalidate();
         return true;
@@ -8920,6 +8923,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float maxY = Math.Max(0f, content.Height - vp.Height / zoom);
         _scrollOffset.X = Math.Max(0, Math.Min(x, maxX));
         _scrollOffset.Y = Math.Max(0, Math.Min(y, maxY));
+        DropPendingWheelOffset();
         Invalidate();
     }
 
@@ -8935,6 +8939,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float y = alignTop ? target.Top : target.Bottom - viewportHeight;
         ScrollTo((int)_scrollOffset.X, (int)y);
     }
+
+    // A queued wheel offset that no publish has taken yet would otherwise
+    // overwrite this newer position at the next publish.
+    private void DropPendingWheelOffset() => _scrollSync.Reset();
 
     public void ScrollBy(float dx, float dy)
     {
@@ -8952,6 +8960,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float maxY = Math.Max(0f, content.Height - viewport.Height / zoom);
         _scrollOffset.X = Math.Clamp(x, 0f, maxX);
         _scrollOffset.Y = Math.Clamp(y, 0f, maxY);
+        DropPendingWheelOffset();
         CloseMenusOnScroll();
         Invalidate();
     }
@@ -16853,6 +16862,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Control/menu zoom owns only the committed layout scale. Gesture zoom
         // was cleared above and is never folded into this value.
         _layoutZoom = next;
+        DropPendingWheelOffset();
         // Set here too: with no page loaded yet, no reflow runs below.
         Retro96.Engine.Layout.BorderSnap.Scale = next;
         // Layers are rasterized at a specific zoom; a committed zoom change
@@ -16960,6 +16970,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float nextScrollY = docY - clientPoint.Y / effectiveAfter;
         if (float.IsFinite(nextScrollX)) _scrollOffset.X = Math.Max(0f, nextScrollX);
         if (float.IsFinite(nextScrollY)) _scrollOffset.Y = Math.Max(0f, nextScrollY);
+        DropPendingWheelOffset();
 
         ClampScrollOffsetToDocument();
         _resizeReflowTimer.Stop();
