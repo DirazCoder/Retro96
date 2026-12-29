@@ -258,6 +258,7 @@ public static class TableLayout
         }
 
         ApplyAutoColumnWidthHints(tableElem, minW, prefW, hasAuthoredWidth, percentBase);
+        var columnAligns = ColumnAligns(tableElem);
 
         static void DistributeColspanDeficit(
             float[] widths, bool[] hasAuthoredWidth, int start, int end, float deficit)
@@ -519,7 +520,8 @@ public static class TableLayout
                 box.BorderTop = cellBorderTop;
                 box.BorderBottom = cellBorderBottom;
 
-                var styleOverride = InheritRowAlign(box, row.RowBox?.Element);
+                var styleOverride = InheritCellAlign(box, row.RowBox?.Element,
+                    columnAligns.ElementAtOrDefault(cell.Col));
 
                 LayoutCellContent(box, cellW, styleOverride, floats);
 
@@ -1317,23 +1319,52 @@ public static class TableLayout
             OffsetTree(child, dx, dy);
     }
 
-    private static ComputedStyle? InheritRowAlign(LayoutBox cell, DomElement? rowElem)
+    // One entry per column declared by <col>/<colgroup>; null where neither sets align.
+    private static List<string?> ColumnAligns(DomElement tableElem)
+    {
+        var aligns = new List<string?>();
+
+        void Add(DomElement column, string? groupAlign)
+        {
+            string? align = column.GetAttr("align") ?? groupAlign;
+            // The cap matches no real table; it stops a hostile span from eating memory.
+            int span = Math.Clamp(column.GetAttrInt("span", 1), 1, 1000);
+            for (int i = 0; i < span; i++) aligns.Add(align);
+        }
+
+        foreach (var element in tableElem.Children.OfType<DomElement>())
+        {
+            if (element.TagName == "col")
+                Add(element, null);
+            else if (element.TagName == "colgroup")
+            {
+                var columns = element.Children.OfType<DomElement>()
+                    .Where(child => child.TagName == "col").ToList();
+                if (columns.Count == 0) Add(element, null);
+                else foreach (var column in columns) Add(column, element.GetAttr("align"));
+            }
+        }
+        return aligns;
+    }
+
+    // HTML 4.01 order: the cell, then its column, then its row, then its row group.
+    private static ComputedStyle? InheritCellAlign(LayoutBox cell, DomElement? rowElem, string? columnAlign)
     {
         if (rowElem == null || cell.Element == null) return null;
         if (cell.Element.HasAttr("align") || cell.Element.Style?.OwnTextAlign == true) return null;
 
         var section = rowElem.Parent as DomElement;
-        string? rowAlign = (rowElem.GetAttr("align") ??
+        string? inherited = (columnAlign ?? rowElem.GetAttr("align") ??
             (section?.TagName is "tbody" or "thead" or "tfoot" ? section.GetAttr("align") : null))
             ?.Trim().ToLowerInvariant();
-        if (rowAlign is not ("center" or "right" or "justify" or "left"))
+        if (inherited is not ("center" or "right" or "justify" or "left"))
             return null;
 
         var style = cell.Element.Style;
         if (style == null) return null;
 
         var clone = style.Clone();
-        clone.TextAlign = rowAlign switch
+        clone.TextAlign = inherited switch
         {
             "center" => TextAlign.Center,
             "right" => TextAlign.Right,
@@ -1522,12 +1553,7 @@ public static class TableLayout
 
     private static float MeasureCellMin(LayoutBox cell, float cellPadding, float horizontalBorderWidth)
     {
-        // A nowrap cell can't go narrower than its unwrapped line, whatever width it asks for.
-        bool nowrap = cell.Element?.Style?.WhiteSpace == WhiteSpaceValue.Nowrap;
-        float content = nowrap
-            ? MeasurePref(cell, includeOwnWidth: IsCaption(cell))
-            : MeasureMin(cell, includeOwnWidth: IsCaption(cell));
-        float v = Math.Max(1f, content)
+        float v = Math.Max(1f, MeasureMin(cell, includeOwnWidth: IsCaption(cell)))
             + cellPadding + horizontalBorderWidth;
         if (TableDbg == "1" && v > 200f)
         {
@@ -1650,6 +1676,10 @@ public static class TableLayout
     private static float MeasureMin(LayoutBox box, bool includePercentageWidth = false,
         bool includeOwnWidth = true)
     {
+        // Nowrap content has no break points, so its narrowest is its unwrapped width.
+        if (box.BoxType != BoxType.Table && box.Element?.Style?.WhiteSpace == WhiteSpaceValue.Nowrap)
+            return MeasurePref(box, includePercentageWidth, includeOwnWidth);
+
         float m = 0f;
         if (includeOwnWidth)
             m = Math.Max(m, MeasureSpecifiedOuterWidth(box, includePercentageWidth));
