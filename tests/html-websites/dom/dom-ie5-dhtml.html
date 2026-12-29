@@ -23,7 +23,7 @@ function ie5Report() {
   t.insertAdjacentText("AfterBegin", "head+ ");
   out.push("innerText=" + t.innerText);
   out.push("outerHTML-has-tag=" + (t.outerHTML.indexOf("<DIV") >= 0 ||
-                                    t.outerHTML.indexOf("<div") >= 0));
+                                    t.outerHTML.indexOf("<DIV") >= 0));
 
   // style pixel/pos properties
   var s = t.style;
