@@ -66,14 +66,17 @@ public static class DebugLog
         }
     }
 
-    // TODO: temporary, remove once the slow table scroll is found. Always on so
-    // the log can't be missed; the header line shows this build is running.
+    // TODO: temporary, remove once the slow table scroll is found. Set
+    // RETRO96_PERF_DEBUG=1 to write it; the header line shows this build is running.
     private static readonly string TimingPath = System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
         "retro96-timing.log");
     private static bool _timingHeaderWritten;
 
-    public static void TimingNote(string note) => AppendTiming($"| {note}");
+    public static void TimingNote(string note)
+    {
+        if (PerformanceDiagnosticsEnabled) AppendTiming($"| {note}");
+    }
 
     private static void AppendTiming(string line)
     {
@@ -98,6 +101,7 @@ public static class DebugLog
     /// <summary>Attaches a cause to the next reflow line in the timing log.</summary>
     public static void Note(string note)
     {
+        if (!PerformanceDiagnosticsEnabled) return;
         var notes = _notes ??= new(StringComparer.Ordinal);
         if (notes.TryGetValue(note, out int count)) notes[note] = count + 1;
         else if (notes.Count < 32) notes[note] = 1;
@@ -105,8 +109,9 @@ public static class DebugLog
 
     /// <summary>Times the enclosing scope. A slow outermost scope is logged on
     /// one line together with every scope nested inside it.</summary>
-    public static IDisposable Time(string label)
+    public static IDisposable? Time(string label)
     {
+        if (!PerformanceDiagnosticsEnabled) return null;
         if (!_timingHeaderWritten)
         {
             _timingHeaderWritten = true;
