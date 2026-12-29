@@ -43,9 +43,13 @@ internal sealed class BoxModelView : Control
 
         int line = Font.Height;
         var footer = new Rectangle(0, Height - line - 6, Width, line);
-        var area = new Rectangle(8, 6, Width - 16, footer.Top - 10);
+        // Capped and centred: stretched across a wide window the bands are mostly empty space.
+        int areaWidth = Math.Min(Width - 16, line * 22);
+        int areaHeight = Math.Min(footer.Top - 10, line * 12);
+        var area = new Rectangle((Width - areaWidth) / 2, 6, areaWidth, areaHeight);
+        footer.Y = area.Bottom + 4;
         int bandY = Math.Clamp((area.Height - line * 2) / 6, line, line * 2);
-        int bandX = Math.Clamp(area.Width / 10, 36, 64);
+        int bandX = Math.Clamp(area.Width / 10, line * 2, line * 3);
         if (area.Width <= bandX * 6 || area.Height <= bandY * 6) return;
 
         DrawBand(g, area, InspectorColors.Margin, "margin", bandX, bandY,

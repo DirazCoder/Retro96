@@ -87,7 +87,13 @@ internal sealed class ElementDetailsPane : UserControl
         tabs.TabPages.Add(MakePage("Attributes", _attributes));
         tabs.TabPages.Add(MakePage("Text", _text));
 
-        var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
+        var split = new SplitContainer
+        {
+            Dock = DockStyle.Fill,
+            Orientation = Orientation.Horizontal,
+            // Extra height from a maximised window goes to the property lists, not the diagram.
+            FixedPanel = FixedPanel.Panel1
+        };
         split.Panel1.Controls.Add(_boxModel);
         split.Panel2.Controls.Add(tabs);
 
@@ -97,12 +103,12 @@ internal sealed class ElementDetailsPane : UserControl
 
         Load += (s, e) =>
         {
-            const int minBox = 150, minTabs = 120;
+            int minBox = Font.Height * 9, minTabs = Font.Height * 7;
             // SplitContainer throws if the minimums don't fit its current size.
             if (split.Height < minBox + minTabs + split.SplitterWidth) return;
             split.Panel1MinSize = minBox;
             split.Panel2MinSize = minTabs;
-            split.SplitterDistance = Math.Min(210, split.Height - minTabs - split.SplitterWidth);
+            split.SplitterDistance = Math.Min(Font.Height * 13, split.Height - minTabs - split.SplitterWidth);
         };
 
         ShowNothing();
@@ -130,7 +136,7 @@ internal sealed class ElementDetailsPane : UserControl
         int children = element.ElementChildren().Count();
         string size = box == null ? "not laid out" : $"{box.BorderRect.Width:0.#} × {box.BorderRect.Height:0.#}";
         string events = element.EventHandlers.Count == 0 ? "" : "  ·  events: " + string.Join(", ", element.EventHandlers.Keys);
-        _facts.Text = $"{size}  ·  {children} children  ·  {element.Attrs.Count} attributes{events}";
+        _facts.Text = $"{size}  ·  {children} {(children == 1 ? "child" : "children")}  ·  {element.Attrs.Count} {(element.Attrs.Count == 1 ? "attribute" : "attributes")}{events}";
 
         _styleRows = element.Style is { } style ? RowsFor(style) : Array.Empty<StyleRow>();
         ShowStyleRows();
@@ -195,12 +201,17 @@ internal sealed class ElementDetailsPane : UserControl
         {
             new("Typography", "font-family", string.Join(", ", style.FontFamily)),
             new("Typography", "font-size", $"{style.FontSize:0.##}px"),
-            new("Typography", "font-weight", style.FontWeight.ToString()),
+            new("Typography", "font-weight", ((int)style.FontWeight).ToString(CultureInfo.InvariantCulture)),
             new("Typography", "font-style", style.FontStyle.ToString()),
             new("Typography", "color", Css(style.Color), style.Color),
             new("Typography", "text-align", style.TextAlign.ToString()),
             new("Typography", "white-space", style.WhiteSpace.ToString()),
-            new("Typography", "line-height", style.LineHeight.ToString("0.##", CultureInfo.CurrentCulture)),
+            new("Typography", "line-height", style.LineHeightMode switch
+            {
+                LineHeightMode.Number => style.LineHeight.ToString("0.##", CultureInfo.InvariantCulture),
+                LineHeightMode.Absolute => Px(style.LineHeightPixels),
+                _ => "normal"
+            }),
             new("Layout", "display", style.Display.ToString()),
             new("Layout", "visibility", style.Visibility.ToString()),
             new("Layout", "position", style.Position.ToString()),
@@ -263,6 +274,8 @@ internal sealed class ElementDetailsPane : UserControl
         list.ContextMenuStrip = _copyMenu;
         list.Columns.Add(first, 160);
         list.Columns.Add(second, 360);
+        // -2 stretches the last column across whatever width is left.
+        list.ClientSizeChanged += (s, e) => list.Columns[1].Width = -2;
     }
 
     private static TabPage MakePage(string title, Control content, Control? header = null)
