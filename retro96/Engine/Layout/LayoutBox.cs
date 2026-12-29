@@ -95,6 +95,8 @@ public class LayoutBox
 
     // Inline content: text run or image
     public string? TextRun { get; set; }
+    // Set by line breaking when the line ends at this run's soft hyphen.
+    public bool SoftHyphenTaken { get; set; }
     public Image? ReplacedImage { get; set; }
 
     public ComputedStyle? EffectiveStyle => StyleOverride ?? Element?.Style;

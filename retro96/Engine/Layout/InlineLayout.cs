@@ -987,6 +987,7 @@ public static class InlineLayout
         for (int i = 0; i < items.Count; i++)
         {
             var it = items[i];
+            it.Box.SoftHyphenTaken = false;
 
             if (it.Box.IsFloated)
             {
@@ -1126,7 +1127,8 @@ public static class InlineLayout
             {
                 breakAt = lineItems.Count;
                 MeasuredItem next = it;
-                while (breakAt > 0 && !CanBreakBetween(lineItems[breakAt - 1], next))
+                while (breakAt > 0 && (!CanBreakBetween(lineItems[breakAt - 1], next) ||
+                    !SoftHyphenFits(lineItems, breakAt, availW)))
                     next = lineItems[--breakAt];
             }
 
@@ -1142,6 +1144,14 @@ public static class InlineLayout
                     lineItems.Clear();
                     lineW = 0f;
                     head.ForEach(AppendToLine);
+                }
+                if (lineItems[^1].Box.TextRun is [.., SoftHyphen])
+                {
+                    var tail = lineItems[^1];
+                    float hyphenW = HyphenWidth(tail.Box);
+                    tail.Box.SoftHyphenTaken = true;
+                    lineItems[^1] = tail with { W = tail.W + hyphenW };
+                    lineW += hyphenW;
                 }
                 currentY += FlushLine(lineItems, containerX, currentY, lineW,
                                       containerWidth, containerStyle, floats,
@@ -1205,15 +1215,32 @@ public static class InlineLayout
     private static bool CanBreakBetween(in MeasuredItem previous, in MeasuredItem next) =>
         next.BreakBefore || previous.Atomic || next.Atomic ||
         previous.Box.TextRun is [.., ' '] || next.Box.TextRun is [' ', ..] ||
+        previous.Box.TextRun is [.., SoftHyphen] ||
         previous.Box.TextRun is [.., var letter, '-'] && char.IsLetter(letter) &&
         next.Box.TextRun is [var first, ..] && char.IsLetter(first);
 
-    // Index just past the next hyphen that sits between two letters, or -1.
+    internal const char SoftHyphen = '\u00AD';
+
+    private static float HyphenWidth(LayoutBox box) =>
+        box.EffectiveStyle is { } style ? MeasureTextWidth("-", style) : 0f;
+
+    // Breaking at a soft hyphen adds a visible "-", which has to fit too.
+    private static bool SoftHyphenFits(List<MeasuredItem> line, int count, float availW)
+    {
+        if (line[count - 1].Box.TextRun is not [.., SoftHyphen]) return true;
+        float width = HyphenWidth(line[count - 1].Box);
+        for (int i = 0; i < count; i++)
+            width += line[i].MarginL + line[i].W + line[i].MarginR;
+        return width <= availW;
+    }
+
+    // Index just past the next soft hyphen, or hyphen between two letters, or -1.
     // "-5", "--" and a leading or trailing hyphen are not break points.
     internal static int HyphenBreak(string text, int start)
     {
         for (int i = Math.Max(start, 1); i < text.Length - 1; i++)
-            if (text[i] == '-' && char.IsLetter(text[i - 1]) && char.IsLetter(text[i + 1]))
+            if (text[i] == SoftHyphen ||
+                text[i] == '-' && char.IsLetter(text[i - 1]) && char.IsLetter(text[i + 1]))
                 return i + 1;
         return -1;
     }

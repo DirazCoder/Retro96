@@ -338,6 +338,7 @@ public class Renderer : IDisposable
         private void DrawSingleLine(string text, Font font, SKPaint paint,
                                     float x, float baseline, SKTextAlign align)
         {
+            text = Drawing.Graphics.StripSoftHyphens(text);
             if (text.IndexOf(LegacyBulletMarker) >= 0)
             {
                 DrawTextWithSpecialGlyphs(text, font, paint, x, baseline);
@@ -1621,6 +1622,7 @@ public class Renderer : IDisposable
             hash.Add(style);
             hash.Add(box.StyleOverride);
             hash.Add(box.TextRun);
+            hash.Add(box.SoftHyphenTaken);
             hash.Add(box.X - block.X);
             hash.Add(box.Y - block.Y);
             hash.Add(box.Width);
@@ -4254,6 +4256,7 @@ public class Renderer : IDisposable
             TextTransform.Capitalize => CapitalizeWords(box.TextRun),
             _ => box.TextRun
         };
+        if (box.SoftHyphenTaken) text += "-";
         var font = ResolveFontForText(fonts, style, text);
 
         float textY = contentRect.Y;

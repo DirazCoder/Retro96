@@ -333,9 +333,12 @@ public sealed class Graphics : IDisposable
         return text.Replace(LegacyBulletMarker, '·');
     }
 
+    // A soft hyphen is only a break point. Fonts draw it as a real hyphen.
+    internal static string StripSoftHyphens(string text) => text.Replace("\u00AD", "");
+
     private static float MeasureAdvance(Font font, string text)
     {
-        text = NormalizeSpecialGlyphsForMeasurement(text);
+        text = NormalizeSpecialGlyphsForMeasurement(StripSoftHyphens(text));
         float width = font.MeasureText(text);
 
         // InlineLayout intentionally fragments text at collapsed spaces. Some
@@ -406,6 +409,7 @@ public sealed class Graphics : IDisposable
         try
         {
             float baseline = y + font.AscentPx;
+            text = StripSoftHyphens(text);
             if (text.IndexOf(LegacyBulletMarker) >= 0)
             {
                 DrawTextWithSpecialGlyphs(text, font, sb, x, baseline);
@@ -483,6 +487,7 @@ public sealed class Graphics : IDisposable
         if (string.IsNullOrEmpty(text) || font == null || brush is not SolidBrush sb) return;
         if (layoutRect.Width <= 0f || layoutRect.Height <= 0f) return;
 
+        text = StripSoftHyphens(text);
         var sf = format ?? new StringFormat();
         bool noWrap = (sf.FormatFlags & StringFormatFlags.NoWrap) != 0;
         var previousTextState = ApplyTextRendering(font, useLegacyStrokeBoost);

@@ -1653,7 +1653,9 @@ public static class TableLayout
                         int from = 0, cut;
                         while (wraps && (cut = InlineLayout.HyphenBreak(word, from)) >= 0)
                         {
-                            m = Math.Max(m, InlineLayout.MeasureTextWidth(word[from..cut], style));
+                            string piece = word[from..cut];
+                            if (piece[^1] == InlineLayout.SoftHyphen) piece += "-";
+                            m = Math.Max(m, InlineLayout.MeasureTextWidth(piece, style));
                             from = cut;
                         }
                         m = Math.Max(m, InlineLayout.MeasureTextWidth(word[from..], style));
