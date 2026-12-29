@@ -8,7 +8,9 @@ namespace Retro96.Engine.Network;
 
 public class ResourceLoader : IDisposable
 {
-    public sealed record FetchRecord(string Url, string Status, int? StatusCode, DateTime StartedUtc, DateTime CompletedUtc);
+    /// <param name="TextBody">Raw bytes, kept only for text responses so the inspector can show them.</param>
+    public sealed record FetchRecord(string Url, string Status, int? StatusCode, DateTime StartedUtc, DateTime CompletedUtc,
+        string Charset = "", byte[]? TextBody = null);
 
     private readonly HttpClient _httpClient;
     private const int ConcurrencyPermits = 32;
@@ -115,9 +117,32 @@ public class ResourceLoader : IDisposable
         };
         lock (_historyLock)
         {
-            _history.Add(new FetchRecord(url, status, code, startedUtc, DateTime.UtcNow));
+            var response = result as HttpSuccess;
+            _history.Add(new FetchRecord(url, status, code, startedUtc, DateTime.UtcNow,
+                response?.Charset ?? "", response != null && IsViewableText(url, response) ? response.Body : null));
             if (_history.Count > 500) _history.RemoveAt(0);
         }
+    }
+
+    // Old servers mislabel scripts and stylesheets, so the extension counts as well as the content type.
+    private static bool IsViewableText(string url, HttpSuccess response)
+    {
+        const int maxBytes = 1024 * 1024;
+        if (response.StatusCode >= 400 || response.Body.Length > maxBytes) return false;
+
+        string type = response.ContentType;
+        if (type.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return false;
+        if (type.StartsWith("text/", StringComparison.OrdinalIgnoreCase) ||
+            type.Contains("javascript", StringComparison.OrdinalIgnoreCase) ||
+            type.Contains("ecmascript", StringComparison.OrdinalIgnoreCase) ||
+            type.Contains("json", StringComparison.OrdinalIgnoreCase) ||
+            type.Contains("xml", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string path = url.Split('?', '#')[0];
+        return path.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".css", StringComparison.OrdinalIgnoreCase) ||
+               path.EndsWith(".vbs", StringComparison.OrdinalIgnoreCase);
     }
 
     private static async Task<HttpResult> AwaitSafeAsync(Task<HttpResult> task)

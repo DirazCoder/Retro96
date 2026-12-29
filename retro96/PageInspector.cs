@@ -383,24 +383,7 @@ public class PageInspector : Form
         _sources.BorderStyle = ScintillaNET.BorderStyle.FixedSingle;
         _sources.BackColor = Color.White;
         _sources.ForeColor = Color.FromArgb(30, 35, 42);
-        _sources.LexerName = "hypertext";
-        _sources.StyleResetDefault();
-        _sources.Styles[Style.Default].Font = _monoFont.Name;
-        _sources.Styles[Style.Default].Size = (int)_monoFont.Size;
-        _sources.Styles[Style.Default].ForeColor = Color.FromArgb(30, 35, 42);
-        _sources.Styles[Style.Default].BackColor = Color.White;
-        _sources.StyleClearAll();
-        _sources.Styles[Style.Html.Tag].ForeColor = Color.FromArgb(0, 92, 175);
-        _sources.Styles[Style.Html.TagEnd].ForeColor = Color.FromArgb(0, 92, 175);
-        _sources.Styles[Style.Html.Attribute].ForeColor = Color.FromArgb(121, 82, 16);
-        _sources.Styles[Style.Html.AttributeUnknown].ForeColor = Color.FromArgb(121, 82, 16);
-        _sources.Styles[Style.Html.Value].ForeColor = Color.FromArgb(163, 21, 21);
-        _sources.Styles[Style.Html.DoubleString].ForeColor = Color.FromArgb(163, 21, 21);
-        _sources.Styles[Style.Html.SingleString].ForeColor = Color.FromArgb(163, 21, 21);
-        _sources.Styles[Style.Html.Comment].ForeColor = Color.FromArgb(0, 128, 0);
-        _sources.Styles[Style.Html.Entity].ForeColor = Color.FromArgb(176, 75, 120);
-        _sources.Styles[Style.LineNumber].ForeColor = Color.FromArgb(120, 128, 140);
-        _sources.Styles[Style.LineNumber].BackColor = Color.FromArgb(245, 247, 250);
+        SourceStyles.Apply(_sources, _monoFont, "hypertext");
         _sources.Margins[0].Type = MarginType.Number;
         _sources.WrapMode = WrapMode.None;
         _sources.TabWidth = 2;
@@ -457,6 +440,7 @@ public class PageInspector : Form
         }
         else if (tabIndex == 2)
         {
+            _sourcePanel.ShowFiles(_canvas.ResourceLoader?.History ?? Array.Empty<Engine.Network.ResourceLoader.FetchRecord>());
             if (!_applyingSource && _sourceDirty) return;
             LoadPageSource();
         }
