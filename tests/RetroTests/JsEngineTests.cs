@@ -1460,7 +1460,7 @@ public class JsEngineTests
                   "u.innerHTML = 'U';" +
                   "window.replaced = p.replaceChild(u, a);");
         string html = page.EvalString("document.getElementById('p').innerHTML");
-        Check.That(html.Contains("<u>U</u>") && !html.Contains("<i"),
+        Check.That(html.Contains("<U>U</U>") && !html.Contains("<I"),
             "replaceChild swaps the old node for the new one", html);
         Check.That(page.EvalString("window.replaced.nodeName") == "I",
             "replaceChild returns the replaced (old) node",

@@ -454,7 +454,7 @@ public class Retro99SuiteTests
         Check.That(report.Contains("all(name)=ie5probe"), "all(name) resolves by id/name");
         Check.That(report.Contains("all.item=ok"), "all.item() works");
         Check.That(report.Contains("tags(H2)="), "all.tags() works");
-        Check.That(report.Contains("innerHTML=<b>replaced</b>"), "innerHTML writes parse back");
+        Check.That(report.Contains("innerHTML=<B>replaced</B>"), "innerHTML writes parse back");
         Check.That(report.Contains("innerText=head+ replaced"), "insertAdjacentText lands");
         Check.That(report.Contains("pixelLeft=40"), "style.pixelLeft works");
         Check.That(report.Contains("offsetWidth>0=true"), "offsetWidth is real geometry");

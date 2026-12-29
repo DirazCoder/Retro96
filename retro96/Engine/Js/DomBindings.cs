@@ -3517,7 +3517,9 @@ public static class DomBindings
             }
             if (node is not DomElement e) return;
 
-            sb.Append('<').Append(e.TagName);
+            // IE5 and NS4 scripts string-match on uppercase tags.
+            string tag = e.TagName.ToUpperInvariant();
+            sb.Append('<').Append(tag);
             foreach (var (attrName, attrValue) in e.Attrs)
                 sb.Append(' ').Append(attrName).Append("=\"")
                   .Append(attrValue.Replace("&", "&amp;")
@@ -3538,7 +3540,7 @@ public static class DomBindings
                     SerializeNode(child, sb);
             }
 
-            sb.Append("</").Append(e.TagName).Append('>');
+            sb.Append("</").Append(tag).Append('>');
         }
 
         private JsValue MakeSetAttributeFunction() => JsValue.FromFunction(
