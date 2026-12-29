@@ -524,13 +524,14 @@ public class HttpClient
                     await stream.WriteAsync(wire, ct);
                 await stream.FlushAsync(ct);
 
-                // Overall read deadline — a server that never closes the
-                // connection must not hang the browser
+                // Idle deadline, re-armed by every read: old-web archives can take
+                // longer than the timeout in total while still sending.
                 using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 readCts.CancelAfter(responseTimeoutMs);
 
                 var (result, connectionReusable) = await ReadResponseAsync(
-                    stream, url, readCts.Token, maxResponseBytes);
+                    new IdleTimeoutStream(stream, readCts, responseTimeoutMs),
+                    url, readCts.Token, maxResponseBytes);
 
                 // Return a deterministic-framed, server-acknowledged
                 // keep-alive connection to the pool instead of closing it.
@@ -820,6 +821,36 @@ public class HttpClient
         }
         return ms.ToArray();
     }
+}
+
+// Read-only view that pushes the deadline back whenever data arrives. It does not own the
+// inner stream, which goes back to the keep-alive pool unwrapped.
+internal sealed class IdleTimeoutStream(Stream inner, CancellationTokenSource deadline, int timeoutMs) : Stream
+{
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
+    {
+        int read = await inner.ReadAsync(buffer, ct);
+        deadline.CancelAfter(timeoutMs);
+        return read;
+    }
+
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+        ReadAsync(buffer.AsMemory(offset, count), ct).AsTask();
+
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override void Flush() { }
 }
 
 /// <summary>Single-byte async read extension used by the header reader.</summary>
