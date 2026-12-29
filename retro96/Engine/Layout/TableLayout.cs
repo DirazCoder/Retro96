@@ -1540,7 +1540,7 @@ public static class TableLayout
     private static string TruncD(this string s, int n) =>
         s.Length <= n ? s : s[..n] + "…";
 
-    private const float PrefWidthSlack = 2f;
+    private const float PrefWidthSlack = 0.5f;
 
     private static float MeasureCellPref(LayoutBox cell, float cellPadding, float horizontalBorderWidth) =>
         Math.Max(1f, MeasurePref(cell, includeOwnWidth: IsCaption(cell)))
