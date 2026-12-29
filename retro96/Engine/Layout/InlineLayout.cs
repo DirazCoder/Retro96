@@ -1122,7 +1122,9 @@ public static class InlineLayout
             // the comma takes "word" down with it. With no opportunity anywhere
             // on the line, the glued run overflows instead.
             int breakAt = 0;
-            if (!nowrap && lineItems.Count > 0 && lineW + outerW > availW &&
+            // The slack absorbs float error: a shrink-to-fit box adds and then
+            // removes fractional borders, and can come out a hair too narrow.
+            if (!nowrap && lineItems.Count > 0 && lineW + outerW > availW + 0.01f &&
                 !keepSearchSubmitTogether)
             {
                 breakAt = lineItems.Count;

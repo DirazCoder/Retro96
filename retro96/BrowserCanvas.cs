@@ -6382,7 +6382,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     /// <summary>Words are separate boxes, so stretch each highlight to the
-    /// next word on the same line of the same block.</summary>
+    /// next word on the same line of the same block, and give the whole line
+    /// one top and height even where fonts differ.</summary>
     private static void BridgeWordGaps(
         List<(LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY)> spans)
     {
@@ -6409,6 +6410,34 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             current.Span = new RectangleF(current.Span.X, current.Span.Y,
                 next.Span.Left - current.Span.Left, current.Span.Height);
             spans[i] = current;
+        }
+
+        static bool SameLine(
+            (LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY) a,
+            (LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY) b)
+        {
+            float overlap = Math.Min(a.Span.Bottom, b.Span.Bottom) -
+                            Math.Max(a.Span.Top, b.Span.Top);
+            return overlap >= Math.Min(a.Span.Height, b.Span.Height) / 2f &&
+                   b.Span.Left >= a.Span.Left &&
+                   b.Span.Left - a.Span.Right <= Math.Min(a.Span.Height, b.Span.Height) &&
+                   ReferenceEquals(BlockOf(a.Box), BlockOf(b.Box));
+        }
+
+        for (int start = 0, end; start < spans.Count; start = end)
+        {
+            float top = spans[start].Span.Top, bottom = spans[start].Span.Bottom;
+            for (end = start + 1; end < spans.Count && SameLine(spans[end - 1], spans[end]); end++)
+            {
+                top = Math.Min(top, spans[end].Span.Top);
+                bottom = Math.Max(bottom, spans[end].Span.Bottom);
+            }
+            for (int i = start; i < end; i++)
+            {
+                var item = spans[i];
+                item.Span = new RectangleF(item.Span.X, top, item.Span.Width, bottom - top);
+                spans[i] = item;
+            }
         }
     }
 
