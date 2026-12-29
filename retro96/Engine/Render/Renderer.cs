@@ -338,6 +338,10 @@ public class Renderer : IDisposable
         private void DrawSingleLine(string text, Font font, SKPaint paint,
                                     float x, float baseline, SKTextAlign align)
         {
+            // Layout can put a line on a half pixel, which smears it over two
+            // rows at 100% zoom.
+            if (CrispRects) baseline = SnapToDevice(baseline);
+
             text = Drawing.Graphics.StripSoftHyphens(text);
             if (text.IndexOf(LegacyBulletMarker) >= 0)
             {
@@ -4358,18 +4362,21 @@ public class Renderer : IDisposable
                 var decoP = FillPaintFor(decorationColor); // strokes vanish under gesture zoom
                 if (deco == TextDecoration.Underline)
                 {
-                    float uy = textY + font.GetHeight() - 1;
-                    g.FillRectangle(decoP, lineLeft, uy - 0.5f, lineRight - lineLeft, 1f);
+                    float uy = textY + font.GetHeight() - 1.5f;
+                    if (CrispRects) uy = SnapToDevice(uy);
+                    g.FillRectangle(decoP, lineLeft, uy, lineRight - lineLeft, 1f);
                 }
                 else if (deco == TextDecoration.LineThrough)
                 {
-                    float sy = textY + font.GetHeight() / 2f;
-                    g.FillRectangle(decoP, lineLeft, sy - 0.5f, lineRight - lineLeft, 1f);
+                    float sy = textY + font.GetHeight() / 2f - 0.5f;
+                    if (CrispRects) sy = SnapToDevice(sy);
+                    g.FillRectangle(decoP, lineLeft, sy, lineRight - lineLeft, 1f);
                 }
                 else if (deco == TextDecoration.Overline)
                 {
-                    g.FillRectangle(decoP, lineLeft, textY - 0.5f,
-                        lineRight - lineLeft, 1f);
+                    float oy = textY - 0.5f;
+                    if (CrispRects) oy = SnapToDevice(oy);
+                    g.FillRectangle(decoP, lineLeft, oy, lineRight - lineLeft, 1f);
                 }
             }
         }
