@@ -70,7 +70,9 @@ public static class TableLayout
         float cellPadding = isCssTable
             ? 0f
             : Math.Max(0f, GetPx(tableElem, "cellpadding", 1f));   // NN default 1
-        float borderWidth = isCssTable ? 0f : ResolveBorderWidth(tableElem);
+        // With RULES the frame comes from the computed style, which may be hidden.
+        bool hasRules = tableElem != null && StyleResolver.HasTableRules(tableElem);
+        float borderWidth = isCssTable || hasRules ? 0f : ResolveBorderWidth(tableElem);
         float tableFrameLeft = tableBox.BorderLeft > 0f ? tableBox.BorderLeft : borderWidth;
         float tableFrameRight = tableBox.BorderRight > 0f ? tableBox.BorderRight : borderWidth;
         float tableFrameTop = tableBox.BorderTop > 0f ? tableBox.BorderTop : borderWidth;
@@ -493,6 +495,15 @@ public static class TableLayout
                     bool atRightGridEdge = cell.ColEnd >= colCount;
                     if (!atRightGridEdge) cellBorderRight = 0f;
                     if (r > 0) cellBorderTop = 0f;
+
+                    // The table's FRAME alone draws the outer edge.
+                    if (hasRules)
+                    {
+                        if (cell.Col == 0) cellBorderLeft = 0f;
+                        if (atRightGridEdge) cellBorderRight = 0f;
+                        if (r == 0) cellBorderTop = 0f;
+                        if (r + cell.RowSpan >= nRows) cellBorderBottom = 0f;
+                    }
                 }
 
                 box.X = tableBox.X + colX[cell.Col];
@@ -1974,7 +1985,8 @@ public static class TableLayout
                 ? elem!.Style!.BorderSpacingX
                 : isCssTable ? 0f : Math.Max(0f, GetPx(elem, "cellspacing", 2f));
         float cellPadding = isCssTable ? 0f : Math.Max(0f, GetPx(elem, "cellpadding", 1f));
-        float borderWidth = elem == null || isCssTable ? 0f : ResolveBorderWidth(elem);
+        float borderWidth = elem == null || isCssTable || StyleResolver.HasTableRules(elem)
+            ? 0f : ResolveBorderWidth(elem);
         float frameW = (tableBox.BorderLeft > 0f ? tableBox.BorderLeft : borderWidth) +
                        (tableBox.BorderRight > 0f ? tableBox.BorderRight : borderWidth);
 

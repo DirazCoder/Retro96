@@ -1116,6 +1116,7 @@ public static class StyleResolver
             // keeps BASEFONT ahead of the <font size=+n> elements that
             // read it.
             ApplyHtmlAttributes(elem, style, doc);
+            ApplyTableRules(elem, style);
             ResolveCurrentColorBorders(style);
 
             if (style.BorderTopStyle is BorderStyleValue.None or BorderStyleValue.Hidden)
@@ -1190,6 +1191,99 @@ public static class StyleResolver
                 return;
             }
             if (e.TagName == "table") return;
+        }
+    }
+
+    internal static bool HasTableRules(DomElement table) =>
+        table.GetAttr("rules")?.Trim().ToLowerInvariant()
+            is "none" or "groups" or "rows" or "cols" or "all";
+
+    // TABLE RULES draws flat 1px lines the way current browsers do, with the
+    // outer edge left to FRAME and BORDER. Author borders take precedence.
+    // rules=groups only gets its row-group lines.
+    private static void ApplyTableRules(DomElement elem, ComputedStyle style)
+    {
+        if (elem.TagName is not ("table" or "td" or "th")) return;
+
+        DomElement? table = elem;
+        while (table != null && table.TagName != "table")
+            table = table.Parent as DomElement;
+        if (table == null || !HasTableRules(table)) return;
+
+        bool top, right, bottom, left;
+        float width = 1f;
+        if (elem.TagName == "table")
+        {
+            string? frame = table.GetAttr("frame")?.Trim().ToLowerInvariant();
+            float border = 0f;
+            if (table.GetAttr("border") is { } raw &&
+                !float.TryParse(raw.Trim(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out border))
+                border = 1f;
+
+            if (frame is "void" or "above" or "below" or "hsides" or "lhs" or "rhs"
+                    or "vsides" or "box" or "border")
+            {
+                top = frame is "above" or "hsides" or "box" or "border";
+                right = frame is "rhs" or "vsides" or "box" or "border";
+                bottom = frame is "below" or "hsides" or "box" or "border";
+                left = frame is "lhs" or "vsides" or "box" or "border";
+            }
+            else
+            {
+                top = right = bottom = left = border > 0f;
+                width = border;
+            }
+        }
+        else
+        {
+            string rules = table.GetAttr("rules")!.Trim().ToLowerInvariant();
+            top = bottom = rules is "all" or "rows";
+            left = right = rules is "all" or "cols";
+
+            // Only the lines between row groups; COLGROUP edges aren't drawn.
+            if (rules == "groups" && elem.Parent is DomElement { TagName: "tr" } row &&
+                row.Parent is DomElement { TagName: "thead" or "tbody" or "tfoot" } group)
+            {
+                bottom = ReferenceEquals(
+                    group.Children.OfType<DomElement>().LastOrDefault(c => c.TagName == "tr"), row);
+            }
+        }
+
+        bool flatColor = true;
+        for (DomElement? e = elem; e != null && flatColor; e = e.Parent as DomElement)
+        {
+            flatColor = ParseHtmlColor(e.GetAttr("bordercolor")) == null;
+            if (e == table) break;
+        }
+
+        if (!style.OwnBorderTopStyle)
+        {
+            style.BorderTopStyle = top ? BorderStyleValue.Solid : BorderStyleValue.None;
+            style.OwnBorderTopStyle = true;
+            if (!style.OwnBorderTopWidth) { style.BorderTopWidth = width; style.OwnBorderTopWidth = true; }
+            if (flatColor) style.BorderTopColor = Color.Black;
+        }
+        if (!style.OwnBorderRightStyle)
+        {
+            style.BorderRightStyle = right ? BorderStyleValue.Solid : BorderStyleValue.None;
+            style.OwnBorderRightStyle = true;
+            if (!style.OwnBorderRightWidth) { style.BorderRightWidth = width; style.OwnBorderRightWidth = true; }
+            if (flatColor) style.BorderRightColor = Color.Black;
+        }
+        if (!style.OwnBorderBottomStyle)
+        {
+            style.BorderBottomStyle = bottom ? BorderStyleValue.Solid : BorderStyleValue.None;
+            style.OwnBorderBottomStyle = true;
+            if (!style.OwnBorderBottomWidth) { style.BorderBottomWidth = width; style.OwnBorderBottomWidth = true; }
+            if (flatColor) style.BorderBottomColor = Color.Black;
+        }
+        if (!style.OwnBorderLeftStyle)
+        {
+            style.BorderLeftStyle = left ? BorderStyleValue.Solid : BorderStyleValue.None;
+            style.OwnBorderLeftStyle = true;
+            if (!style.OwnBorderLeftWidth) { style.BorderLeftWidth = width; style.OwnBorderLeftWidth = true; }
+            if (flatColor) style.BorderLeftColor = Color.Black;
         }
     }
 
@@ -1434,6 +1528,9 @@ public static class StyleResolver
             // Tables
             case "table":
                 style.Display = DisplayValue.Table;
+                // A baseline, so author border-collapse still wins.
+                if (HasTableRules(elem))
+                    style.BorderCollapse = BorderCollapseValue.Collapse;
                 break;
             case "tbody":
             case "thead":
