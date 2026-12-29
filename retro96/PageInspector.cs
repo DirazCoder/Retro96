@@ -402,7 +402,7 @@ public class PageInspector : Form
         _sources.Styles[Style.LineNumber].ForeColor = Color.FromArgb(120, 128, 140);
         _sources.Styles[Style.LineNumber].BackColor = Color.FromArgb(245, 247, 250);
         _sources.Margins[0].Type = MarginType.Number;
-        _sources.WrapMode = WrapMode.Word;
+        _sources.WrapMode = WrapMode.None;
         _sources.TabWidth = 2;
         _sources.IndentWidth = 2;
         _sources.UseTabs = false;

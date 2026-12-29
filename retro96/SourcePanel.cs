@@ -29,6 +29,7 @@ internal sealed class SourcePanel : UserControl
         wrap.CheckedChanged += (s, e) => _editor.WrapMode = wrap.Checked ? WrapMode.Word : WrapMode.None;
 
         _find.Width = monoFont.Height * 14;
+        _find.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
         _find.TextBox.PlaceholderText = "Find (Ctrl+F)";
         _find.TextChanged += (s, e) => Find(forward: true, keepCurrent: true);
         _find.KeyDown += (s, e) =>

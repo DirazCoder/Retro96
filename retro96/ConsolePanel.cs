@@ -30,6 +30,7 @@ internal sealed class ConsolePanel : UserControl
 
         var bar = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, BackColor = Color.White, Padding = new Padding(4, 2, 4, 2) };
         _filter.Width = monoFont.Height * 16;
+        _filter.BorderStyle = BorderStyle.FixedSingle;
         _filter.TextBox.PlaceholderText = "Filter messages";
         _filter.TextChanged += (s, e) => Rebuild();
         foreach (var toggle in new[] { _errors, _warnings, _logs })

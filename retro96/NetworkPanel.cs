@@ -32,6 +32,7 @@ internal sealed class NetworkPanel : UserControl
 
         var bar = new ToolStrip { GripStyle = ToolStripGripStyle.Hidden, BackColor = Color.White, Padding = new Padding(4, 2, 4, 2) };
         _filter.Width = monoFont.Height * 16;
+        _filter.BorderStyle = BorderStyle.FixedSingle;
         _filter.TextBox.PlaceholderText = "Filter by URL";
         _filter.TextChanged += (s, e) => Rebuild();
         _failedOnly.CheckedChanged += (s, e) => Rebuild();
