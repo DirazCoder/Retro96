@@ -1995,6 +1995,8 @@ public static class StyleResolver
             "middle" => TextAlign.Center,
             "right" => TextAlign.Right,
             "justify" => TextAlign.Justify,
+            // On a caption these pick the side of the table, so the text stays centred.
+            "top" or "bottom" when elem.TagName == "caption" => style.TextAlign,
             _ => TextAlign.Left
         };
     }
