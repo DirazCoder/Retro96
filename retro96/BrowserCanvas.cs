@@ -5737,6 +5737,18 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         lock (_selectionLock)
                             PaintPageSelectionOverlay(g, scrollX, scrollY);
                     }
+                    if (_selectionFrame is { } selected &&
+                        TryGetFrameDestinationRect(selected, out var frameDest) &&
+                        TryFindFrameBox(selected, out var frameHost))
+                    {
+                        // That rect follows _scrollOffset; this paint may be elsewhere.
+                        frameDest.Offset(_scrollOffset.X - scrollX, _scrollOffset.Y - scrollY);
+                        int frameState = g.Save();
+                        g.SetClip(frameDest, CombineMode.Intersect);
+                        lock (_selectionLock)
+                            PaintFrameSelectionOverlay(g, frameHost, selected, frameDest);
+                        g.Restore(frameState);
+                    }
                     if (_focusedInput != null && _rootBox != null &&
                         !IsFocusedFieldSuppressedByPageSelection())
                         PaintFieldOverlay(g);
