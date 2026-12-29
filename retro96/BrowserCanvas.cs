@@ -4576,7 +4576,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     /// Reset on navigation by InvalidateDisplayLists.</summary>
     private CompositedPageCache? GetRootCompositor()
     {
-        if (!CompositorEnabled || HasTooManyLayersToComposite()) return null;
+        // Box outlines are only drawn by the whole-page recording.
+        if (!CompositorEnabled || _showBoxOutlines || HasTooManyLayersToComposite()) return null;
         if (_fontCache == null || _imageCache == null || _resourceLoader == null)
             return null;
         if (_rootCompositor == null || _compositorRenderer == null)
