@@ -78,7 +78,6 @@ public class PageInspector : Form
     private readonly NetworkPanel _network;
     private readonly ToolStripTextBox _search = new();
     private readonly ToolStripLabel _selectionLabel = new();
-    private ToolStripButton? _applySourceButton;
     private Button? _applySourcePanelButton;
     private readonly Label _summary = new();
     private readonly ToolStrip _crumbs = new();
@@ -130,14 +129,14 @@ public class PageInspector : Form
 
         var commands = new ToolStrip
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             CanOverflow = true,
             GripStyle = ToolStripGripStyle.Hidden,
             Padding = new Padding(5, 2, 5, 2)
         };
-        var findCommands = new ToolStrip
+        var elementCommands = new ToolStrip
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Top,
             CanOverflow = true,
             GripStyle = ToolStripGripStyle.Hidden,
             Padding = new Padding(5, 2, 5, 2)
@@ -147,10 +146,6 @@ public class PageInspector : Form
         var collapse = new ToolStripButton("Collapse all");
         var parent = new ToolStripButton("Parent");
         var copy = new ToolStripButton("Copy details");
-        var applySource = new ToolStripButton("Apply source");
-        _applySourceButton = applySource;
-        applySource.Enabled = false;
-        applySource.ToolTipText = "Apply edited source to the current page (Ctrl+S)";
         _showBoxes.Text = "Outline boxes";
         _showBoxes.AutoSize = true;
         _showBoxes.Checked = canvas.ShowBoxOutlines;
@@ -162,29 +157,26 @@ public class PageInspector : Form
 
         commands.Items.Add(refresh);
         commands.Items.Add(new ToolStripSeparator());
-        commands.Items.Add(expand);
-        commands.Items.Add(collapse);
-        commands.Items.Add(new ToolStripSeparator());
-        commands.Items.Add(parent);
-        commands.Items.Add(copy);
-        commands.Items.Add(new ToolStripSeparator());
-        commands.Items.Add(applySource);
+        commands.Items.Add(new ToolStripLabel("Frame:"));
+        commands.Items.Add(_framePicker);
 
-        findCommands.Items.Add(new ToolStripLabel("Frame:"));
-        findCommands.Items.Add(_framePicker);
-        findCommands.Items.Add(new ToolStripSeparator());
-        findCommands.Items.Add(new ToolStripLabel("Find:"));
-        findCommands.Items.Add(_search);
-        findCommands.Items.Add(new ToolStripSeparator());
-        findCommands.Items.Add(new ToolStripControlHost(_showBoxes));
-        findCommands.Items.Add(_selectionLabel);
+        elementCommands.Items.Add(expand);
+        elementCommands.Items.Add(collapse);
+        elementCommands.Items.Add(new ToolStripSeparator());
+        elementCommands.Items.Add(parent);
+        elementCommands.Items.Add(copy);
+        elementCommands.Items.Add(new ToolStripSeparator());
+        elementCommands.Items.Add(new ToolStripLabel("Find:"));
+        elementCommands.Items.Add(_search);
+        elementCommands.Items.Add(new ToolStripSeparator());
+        elementCommands.Items.Add(new ToolStripControlHost(_showBoxes));
+        elementCommands.Items.Add(_selectionLabel);
 
         refresh.Click += (s, e) => RefreshInspector();
         expand.Click += (s, e) => _tree.ExpandAll();
         collapse.Click += (s, e) => _tree.CollapseAll();
         parent.Click += (s, e) => SelectElement(_current?.Parent as DomElement);
         copy.Click += (s, e) => CopyDetails();
-        applySource.Click += (s, e) => ApplySource();
         _showBoxes.CheckedChanged += (s, e) => _canvas.SetBoxOutlines(_showBoxes.Checked);
         // FIX: debounced — the search is a full-DOM scan with per-element
         // InnerText aggregation; running it per keystroke stalled typing
@@ -267,6 +259,7 @@ public class PageInspector : Form
         var tabs = new TabControl { Dock = DockStyle.Fill };
         var elements = MakeTab("Elements", split);
         elements.Controls.Add(_crumbs);
+        elements.Controls.Add(elementCommands);
         tabs.TabPages.Add(elements);
         tabs.TabPages.Add(MakeTab("Console", _console));
         tabs.TabPages.Add(MakeTab("Sources", BuildSourceView()));
@@ -288,25 +281,9 @@ public class PageInspector : Form
             RefreshToolTab(_activeTab);
         };
 
-        var toolbar = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 1,
-            RowCount = 2,
-            Margin = Padding.Empty,
-            Padding = Padding.Empty
-        };
-        toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        toolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        toolbar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        toolbar.Controls.Add(commands, 0, 0);
-        toolbar.Controls.Add(findCommands, 0, 1);
-
         Controls.Add(tabs);
         Controls.Add(_summary);
-        Controls.Add(toolbar);
+        Controls.Add(commands);
 
         Load += (s, e) =>
         {
@@ -559,8 +536,12 @@ public class PageInspector : Form
         var choices = new List<FrameChoice> { new("top", null) };
         choices.AddRange(_canvas.ListFrames().Select(f => new FrameChoice(f.Label, f.View)));
         if (choices.All(c => !ReferenceEquals(c.View, _frame))) _frame = null;
-        _framePicker.Items.Clear();
-        _framePicker.Items.AddRange(choices.ToArray<object>());
+        // Refilling an unchanged combo is wasted work and can leave it drawn blank.
+        if (!_framePicker.Items.Cast<FrameChoice>().SequenceEqual(choices))
+        {
+            _framePicker.Items.Clear();
+            _framePicker.Items.AddRange(choices.ToArray<object>());
+        }
         _framePicker.SelectedIndex = choices.FindIndex(c => ReferenceEquals(c.View, _frame));
     }
 
@@ -608,7 +589,6 @@ public class PageInspector : Form
         _loadedSourceText = _sources.Text;
         _sourceLoaded = true;
         _sourceDocument = document;
-        if (_applySourceButton != null) _applySourceButton.Enabled = false;
         if (_applySourcePanelButton != null) _applySourcePanelButton.Enabled = false;
     }
 
@@ -628,13 +608,11 @@ public class PageInspector : Form
     {
         _sourceDirty = !string.Equals(_sources.Text, _loadedSourceText,
             StringComparison.Ordinal);
-        if (_applySourceButton != null)
-            _applySourceButton.Enabled = _sourceDirty;
         if (_applySourcePanelButton != null)
             _applySourcePanelButton.Enabled = _sourceDirty;
         if (_sourceDirty)
         {
-            _summary.Text = "Source has unapplied edits. Press Ctrl+S or Apply source to update the current page.";
+            _summary.Text = "Source has unapplied edits. Press Ctrl+S or Apply to update the current page.";
         }
     }
 
@@ -683,7 +661,6 @@ public class PageInspector : Form
 
         if (applied)
         {
-            if (_applySourceButton != null) _applySourceButton.Enabled = false;
             if (_applySourcePanelButton != null) _applySourcePanelButton.Enabled = false;
             _current = null;
             _sourceLoaded = false;

@@ -17,6 +17,7 @@ internal sealed class NetworkPanel : UserControl
     private readonly ToolStripLabel _totals = new() { Alignment = ToolStripItemAlignment.Right };
     private readonly BufferedListView _list = new();
     private readonly TextBox _detail = new();
+    private readonly Splitter _splitter = new() { Dock = DockStyle.Bottom, BackColor = Color.FromArgb(222, 226, 232) };
     private readonly ContextMenuStrip _menu = new();
     private readonly Action<string> _copy;
     private IReadOnlyList<FetchRecord> _records = Array.Empty<FetchRecord>();
@@ -53,13 +54,14 @@ internal sealed class NetworkPanel : UserControl
         _list.Columns.Add("Name", monoFont.Height * 14);
         _list.Columns.Add("Status", monoFont.Height * 5);
         _list.Columns.Add("Domain", monoFont.Height * 11);
-        _list.Columns.Add("Duration", monoFont.Height * 6);
+        _list.Columns.Add("Duration", monoFont.Height * 6, HorizontalAlignment.Right);
         _list.Columns.Add("Waterfall", monoFont.Height * 20);
         _list.ClientSizeChanged += (s, e) => _list.Columns[WaterfallColumn].Width = -2;
         _list.ColumnWidthChanged += (s, e) => _list.Invalidate();
         _list.DrawColumnHeader += (s, e) => e.DrawDefault = true;
         _list.DrawSubItem += DrawCell;
-        _list.SelectedIndexChanged += (s, e) => ShowDetail();
+        // Deferred: moving the selection deselects first, and hiding the pane in between would shift the rows.
+        _list.SelectedIndexChanged += (s, e) => BeginInvoke(new Action(ShowDetail));
         _list.KeyDown += (s, e) =>
         {
             if (e is { Control: true, KeyCode: Keys.C }) CopySelectedUrl();
@@ -77,10 +79,10 @@ internal sealed class NetworkPanel : UserControl
         _detail.BorderStyle = BorderStyle.None;
         _detail.BackColor = Color.FromArgb(245, 247, 250);
         _detail.Font = monoFont;
-        _detail.PlaceholderText = "Select a request to see its full URL and status.";
+        _detail.Visible = _splitter.Visible = false;
 
         Controls.Add(_list);
-        Controls.Add(new Splitter { Dock = DockStyle.Bottom, BackColor = Color.FromArgb(222, 226, 232) });
+        Controls.Add(_splitter);
         Controls.Add(_detail);
         Controls.Add(bar);
     }
@@ -119,13 +121,20 @@ internal sealed class NetworkPanel : UserControl
 
     private void ShowDetail()
     {
-        _detail.Text = Selected is not { } record
-            ? ""
-            : string.Join(Environment.NewLine,
-                record.Url,
-                $"Status:   {(record.StatusCode is int code ? $"{code} " : "")}{record.Status}",
-                $"Started:  {record.StartedUtc.ToLocalTime():HH:mm:ss.fff}",
-                $"Duration: {DurationMs(record):0} ms");
+        var record = Selected;
+        _detail.Visible = _splitter.Visible = record != null;
+        if (record == null)
+        {
+            _detail.Text = "";
+            return;
+        }
+
+        _detail.Text = string.Join(Environment.NewLine,
+            record.Url,
+            $"Status:   {(record.StatusCode is int code ? $"{code} " : "")}{record.Status}",
+            $"Started:  {record.StartedUtc.ToLocalTime():HH:mm:ss.fff}",
+            $"Duration: {DurationMs(record):0} ms");
+        _list.SelectedItems[0].EnsureVisible();
     }
 
     private void Rebuild()
@@ -180,8 +189,9 @@ internal sealed class NetworkPanel : UserControl
         if (e.ColumnIndex != WaterfallColumn)
         {
             var color = Failed(record) ? Color.FromArgb(160, 30, 30) : _list.ForeColor;
+            var align = e.Header?.TextAlign == HorizontalAlignment.Right ? TextFormatFlags.Right : TextFormatFlags.Left;
             TextRenderer.DrawText(e.Graphics, e.SubItem.Text, _list.Font, Rectangle.Inflate(cell, -4, 0), color,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
+                align | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix |
                 TextFormatFlags.SingleLine);
             return;
         }

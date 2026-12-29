@@ -17,6 +17,7 @@ internal sealed class ConsolePanel : UserControl
     private readonly ToolStripTextBox _filter = new() { AutoSize = false };
     private readonly BufferedListView _list = new();
     private readonly TextBox _detail = new();
+    private readonly Splitter _splitter = new() { Dock = DockStyle.Bottom, BackColor = Color.FromArgb(222, 226, 232) };
     private readonly ContextMenuStrip _menu = new();
     private readonly Action<string> _copy;
     private IReadOnlyList<ConsoleLine> _lines = Array.Empty<ConsoleLine>();
@@ -51,9 +52,8 @@ internal sealed class ConsolePanel : UserControl
         _list.Columns.Add("Level", monoFont.Height * 5);
         _list.Columns.Add("Message", monoFont.Height * 40);
         _list.ClientSizeChanged += (s, e) => _list.Columns[2].Width = -2;
-        _list.SelectedIndexChanged += (s, e) => _detail.Text = Selected is { } line
-            ? line.Message.ReplaceLineEndings(Environment.NewLine)
-            : "";
+        // Deferred: moving the selection deselects first, and hiding the pane in between would shift the rows.
+        _list.SelectedIndexChanged += (s, e) => BeginInvoke(new Action(ShowDetail));
         _list.KeyDown += (s, e) =>
         {
             if (e is { Control: true, KeyCode: Keys.C }) CopySelected();
@@ -71,10 +71,10 @@ internal sealed class ConsolePanel : UserControl
         _detail.BorderStyle = BorderStyle.None;
         _detail.BackColor = Color.FromArgb(245, 247, 250);
         _detail.Font = monoFont;
-        _detail.PlaceholderText = "Select a message to read it in full.";
+        _detail.Visible = _splitter.Visible = false;
 
         Controls.Add(_list);
-        Controls.Add(new Splitter { Dock = DockStyle.Bottom, BackColor = Color.FromArgb(222, 226, 232) });
+        Controls.Add(_splitter);
         Controls.Add(_detail);
         Controls.Add(bar);
     }
@@ -102,6 +102,14 @@ internal sealed class ConsolePanel : UserControl
     {
         if (Selected is { } line)
             _copy($"{line.Timestamp:HH:mm:ss} {line.Level.ToUpperInvariant()} {line.Message}");
+    }
+
+    private void ShowDetail()
+    {
+        var line = Selected;
+        _detail.Text = line?.Message.ReplaceLineEndings(Environment.NewLine) ?? "";
+        _detail.Visible = _splitter.Visible = line != null;
+        if (line != null) _list.SelectedItems[0].EnsureVisible();
     }
 
     private void Rebuild()
@@ -146,9 +154,9 @@ internal sealed class ConsolePanel : UserControl
         }
         _list.EndUpdate();
 
+        ShowDetail();
         if (_list.SelectedItems.Count == 0)
         {
-            _detail.Text = "";
             // Follow new output only while the reader isn't parked on a message.
             if (_list.Items.Count > 0) _list.Items[^1].EnsureVisible();
         }
