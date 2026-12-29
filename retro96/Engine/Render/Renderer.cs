@@ -2774,9 +2774,9 @@ public class Renderer : IDisposable
                 }
             }
 
-            // Borders are snapped to device pixels when zoomed, so the fill
+            // Borders are snapped to device pixels, so the fill
             // has to round the same way or it peeks out beside them.
-            if (CrispRects && DeviceScale != 1f)
+            if (CrispRects)
             {
                 rect = RectangleF.FromLTRB(
                     SnapToDevice(rect.Left), SnapToDevice(rect.Top),
@@ -3743,9 +3743,9 @@ public class Renderer : IDisposable
         BorderStyleValue style, Color color, BorderSide side,
         float nearCornerWidth, float farCornerWidth)
     {
-        // At 150% a 1px line covers 1 or 2 device pixels depending on where it
-        // falls, so plain borders are snapped to a whole number of them.
-        if (CrispRects && DeviceScale != 1f && style == BorderStyleValue.Solid &&
+        // A 1px line on a fractional position smears or covers 1 or 2 device
+        // pixels (100% zoom included), so plain borders are snapped to whole ones.
+        if (CrispRects && style == BorderStyleValue.Solid &&
             nearCornerWidth == 0f && farCornerWidth == 0f)
         {
             FillSnappedSide(g, rect, w, color, side);
