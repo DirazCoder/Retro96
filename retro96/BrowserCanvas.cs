@@ -6961,6 +6961,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         var style = element?.Style;
         if (element == null || style == null)
             return false;
+        // Text fragments share their element's style but don't paint its
+        // background; counting them punched holes where the spaces are.
+        if (box.TextRun != null && !ReferenceEquals(element.LayoutBox, box))
+            return false;
         if (style.BackgroundColor.A == 255)
             return true;
         return !string.IsNullOrWhiteSpace(element.GetAttr("bgcolor"));
