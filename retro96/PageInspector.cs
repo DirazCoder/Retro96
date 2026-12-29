@@ -78,7 +78,7 @@ public class PageInspector : Form
     private readonly NetworkPanel _network;
     private readonly ToolStripTextBox _search = new();
     private readonly ToolStripLabel _selectionLabel = new();
-    private Button? _applySourcePanelButton;
+    private readonly SourcePanel _sourcePanel;
     private readonly Label _summary = new();
     private readonly ToolStrip _crumbs = new();
     private readonly CheckBox _showBoxes = new();
@@ -225,6 +225,7 @@ public class PageInspector : Form
             UpdateSourceDirtyState();
         };
         _sources.ApplyRequested += ApplySource;
+        _sourcePanel = new SourcePanel(_sources, _monoFont, ApplySource, RevertSource, FormatSource);
         _sources.MouseDown += (s, e) =>
         {
             if (!_sources.Focused) _sources.Focus();
@@ -262,7 +263,7 @@ public class PageInspector : Form
         elements.Controls.Add(elementCommands);
         tabs.TabPages.Add(elements);
         tabs.TabPages.Add(MakeTab("Console", _console));
-        tabs.TabPages.Add(MakeTab("Sources", BuildSourceView()));
+        tabs.TabPages.Add(MakeTab("Sources", _sourcePanel));
         tabs.TabPages.Add(MakeTab("Network", _network));
         tabs.SelectedIndexChanged += (s, e) =>
         {
@@ -371,59 +372,6 @@ public class PageInspector : Form
         return menu;
     }
 
-    private Control BuildSourceView()
-    {
-        var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(0) };
-        var bar = new TableLayoutPanel
-        {
-            Dock = DockStyle.Top,
-            Height = 36,
-            BackColor = Color.FromArgb(238, 241, 245),
-            ColumnCount = 3,
-            RowCount = 1,
-            Padding = new Padding(4, 2, 4, 2)
-        };
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88f));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 88f));
-        bar.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
-        var formatSourceButton = new Button
-        {
-            Dock = DockStyle.Fill,
-            Text = "Format",
-            FlatStyle = FlatStyle.System,
-            AutoSize = false,
-            Margin = new Padding(3, 1, 1, 1),
-            UseVisualStyleBackColor = true
-        };
-        formatSourceButton.Click += (s, e) => FormatSource();
-        _applySourcePanelButton = new Button
-        {
-            Dock = DockStyle.Fill,
-            Text = "Apply",
-            Enabled = false,
-            FlatStyle = FlatStyle.System,
-            AutoSize = false,
-            Margin = new Padding(3, 1, 1, 1),
-            UseVisualStyleBackColor = true
-        };
-        _applySourcePanelButton.Click += (s, e) => ApplySource();
-        var hint = new Label
-        {
-            Dock = DockStyle.Fill,
-            Text = "Editable live page source — Format, then Ctrl+S or Apply",
-            TextAlign = ContentAlignment.MiddleLeft,
-            Padding = new Padding(5, 0, 0, 0),
-            ForeColor = Color.FromArgb(75, 84, 96)
-        };
-        bar.Controls.Add(hint, 0, 0);
-        bar.Controls.Add(formatSourceButton, 1, 0);
-        bar.Controls.Add(_applySourcePanelButton, 2, 0);
-        panel.Controls.Add(_sources);
-        panel.Controls.Add(bar);
-        return panel;
-    }
-
     private void ConfigureSourceEditor()
     {
         _sources.Dock = DockStyle.Fill;
@@ -454,7 +402,6 @@ public class PageInspector : Form
         _sources.Styles[Style.LineNumber].ForeColor = Color.FromArgb(120, 128, 140);
         _sources.Styles[Style.LineNumber].BackColor = Color.FromArgb(245, 247, 250);
         _sources.Margins[0].Type = MarginType.Number;
-        _sources.Margins[0].Width = 42;
         _sources.WrapMode = WrapMode.Word;
         _sources.TabWidth = 2;
         _sources.IndentWidth = 2;
@@ -580,6 +527,8 @@ public class PageInspector : Form
         {
             _sources.Text = BuildPageSource();
             _sources.SetSelection(0, 0);
+            // Otherwise Ctrl+Z walks back past the load into the previous page.
+            _sources.EmptyUndoBuffer();
         }
         finally
         {
@@ -589,7 +538,16 @@ public class PageInspector : Form
         _loadedSourceText = _sources.Text;
         _sourceLoaded = true;
         _sourceDocument = document;
-        if (_applySourcePanelButton != null) _applySourcePanelButton.Enabled = false;
+        _sourcePanel.SetDirty(false);
+    }
+
+    // Setting the text is undoable, so an accidental revert can be taken back.
+    private void RevertSource()
+    {
+        _sources.Text = _loadedSourceText;
+        _sources.SetSelection(0, 0);
+        UpdateSourceDirtyState();
+        _summary.Text = "";
     }
 
     private void FormatSource()
@@ -608,12 +566,7 @@ public class PageInspector : Form
     {
         _sourceDirty = !string.Equals(_sources.Text, _loadedSourceText,
             StringComparison.Ordinal);
-        if (_applySourcePanelButton != null)
-            _applySourcePanelButton.Enabled = _sourceDirty;
-        if (_sourceDirty)
-        {
-            _summary.Text = "Source has unapplied edits. Press Ctrl+S or Apply to update the current page.";
-        }
+        _sourcePanel.SetDirty(_sourceDirty);
     }
 
     private void OnConsoleUpdated() => RunOnUi(() =>
@@ -661,7 +614,7 @@ public class PageInspector : Form
 
         if (applied)
         {
-            if (_applySourcePanelButton != null) _applySourcePanelButton.Enabled = false;
+            _sourcePanel.SetDirty(false);
             _current = null;
             _sourceLoaded = false;
             _sourceDocument = null;
