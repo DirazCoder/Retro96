@@ -484,7 +484,7 @@ public static class LayoutEngine
                                 box.PaddingTop + box.PaddingBottom,
                                 box.BorderTop + box.BorderBottom);
 
-                        if (boxType == BoxType.Replaced && elem.TagName == "img")
+                        if (boxType == BoxType.Replaced && elem.IsImage())
                             ResolveImageNaturalSize(box, elem);
 
                         if (box.Width > 0f) ClampWidthToBounds(box, containingWidth);
@@ -1055,6 +1055,8 @@ public static class LayoutEngine
                         box.Height = 0f;
                         break;
                     }
+                    // Sized like <img>, from the picture itself.
+                    if (t == "image") break;
                     if (box.Height <= 0f) box.Height = 22f;
                     if (box.Width <= 0f)
                     {
@@ -1062,7 +1064,6 @@ public static class LayoutEngine
                         {
                             "checkbox" or "radio" => 13f,
                             "submit" or "reset" or "button" => 80f,
-                            "image" => 32f,
                             _ => 150f
                         };
 

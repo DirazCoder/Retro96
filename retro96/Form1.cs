@@ -1610,7 +1610,7 @@ public partial class Form1 : Form
             _canvas.RequestRerender();
 
             bool mayHaveResized = BrowserRuntime.ImagesEnabled &&
-                document.ElementDescendants().Any(e => e.TagName == "img" &&
+                document.ElementDescendants().Any(e => e.IsImage() &&
                     !(e.HasAttr("width") && e.HasAttr("height")));
             ApplyLoadedImageDimensions(document, url);
             if (mayHaveResized)
@@ -2118,6 +2118,7 @@ public partial class Form1 : Form
             string? raw = elem.TagName switch
             {
                 "img" => elem.GetAttr("src") ?? elem.GetAttr("lowsrc"),
+                "input" when elem.IsImage() => elem.GetAttr("src"),
                 "body" => elem.GetAttr("background"),
                 _ => null
             };
@@ -2175,7 +2176,7 @@ public partial class Form1 : Form
 
     private void ApplyLoadedImageDimensions(DomDocument doc, ParsedUrl baseUrl)
     {
-        foreach (var elem in doc.ElementDescendants().Where(e => e.TagName == "img"))
+        foreach (var elem in doc.ElementDescendants().Where(e => e.IsImage()))
         {
             string? src = elem.GetAttr("src");
             if (string.IsNullOrEmpty(src) || elem.HasAttr("width") || elem.HasAttr("height"))
@@ -2642,7 +2643,7 @@ public partial class Form1 : Form
 
         bool changed = false;
         foreach (var elem in content.Document.ElementDescendants()
-                     .Where(e => e.TagName == "img"))
+                     .Where(e => e.IsImage()))
         {
             string? src = elem.GetAttr("src");
             if (string.IsNullOrEmpty(src)) continue;

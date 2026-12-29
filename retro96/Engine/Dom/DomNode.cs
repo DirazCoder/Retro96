@@ -516,6 +516,11 @@ public class DomElement : DomNode
 
     public bool HasAttr(string name) => Attrs.ContainsKey(name);
 
+    /// <summary>&lt;img&gt;, or the &lt;input type=image&gt; that sizes and loads like one.</summary>
+    public bool IsImage() =>
+        TagName == "img" || TagName == "input" &&
+        GetAttrOrDefault("type", "text").Trim().Equals("image", StringComparison.OrdinalIgnoreCase);
+
     public string GetAttrOrDefault(string name, string def)
     {
         var value = GetAttr(name);

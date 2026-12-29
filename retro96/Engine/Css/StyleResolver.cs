@@ -1341,6 +1341,9 @@ public static class StyleResolver
                     style.BorderBottomWidth = style.BorderLeftWidth = 2f;
                 style.BorderTopStyle = style.BorderRightStyle =
                     style.BorderBottomStyle = style.BorderLeftStyle = BorderStyleValue.Groove;
+                style.PaddingTop = parentFontSize * 0.35f;
+                style.PaddingLeft = style.PaddingRight = parentFontSize * 0.75f;
+                style.PaddingBottom = parentFontSize * 0.625f;
                 break;
             case "legend":
                 // Legends sit across the fieldset's top border. Layout

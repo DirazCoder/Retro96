@@ -1745,7 +1745,9 @@ public static class InlineLayout
             bool isToggle = el is { TagName: "input" } &&
                 el.GetAttrOrDefault("type", "text").Trim().ToLowerInvariant()
                     is "checkbox" or "radio";
-            ascent = isFormControl && !isToggle ? height * 0.68f : height;
+            // A textarea has no inner baseline to line up: its bottom edge sits on the line's.
+            ascent = isFormControl && !isToggle && el!.TagName != "textarea"
+                ? height * 0.68f : height;
             return;
         }
 
