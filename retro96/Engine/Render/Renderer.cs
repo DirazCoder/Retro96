@@ -21,7 +21,7 @@ namespace Retro96.Engine.Render;
 ///
 /// Quirks: NN-BLINK toggling (any box whose element descends from a
 /// &lt;blink&gt; — the layout engine flattens the wrapper), HR 3-D rules with
-/// NOSHADE, table cell rules in grey with an outset table frame, list
+/// NOSHADE, sunken grey table cells inside an outset table frame, list
 /// markers honouring UL/OL/LI TYPE + START + VALUE + nesting depth,
 /// VLINK/ALINK link colours from &lt;body&gt;, LOWSRC placeholders, the 2-px
 /// default border on linked images, and a sunken frame placeholder for
@@ -2958,17 +2958,24 @@ public class Renderer : IDisposable
         bool isTableCell = elem.TagName is "td" or "th";
         Color localBackground = ResolveLocalBackground(elem, Color.White);
         var borderRect = GetTableGridBorderRect(box);
+        bool sunken = isTableCell && IsInBevelledTable(box);
+        BorderStyleValue CellStyle(BorderStyleValue side, bool authored) =>
+            sunken && !authored && side == BorderStyleValue.None ? BorderStyleValue.Inset : side;
+        var topStyle = CellStyle(style.BorderTopStyle, style.OwnBorderTopStyle);
+        var rightStyle = CellStyle(style.BorderRightStyle, style.OwnBorderRightStyle);
+        var bottomStyle = CellStyle(style.BorderBottomStyle, style.OwnBorderBottomStyle);
+        var leftStyle = CellStyle(style.BorderLeftStyle, style.OwnBorderLeftStyle);
 
         // Paint from the box's layout-resolved widths — they include HTML
         // border attributes the CSS style may know nothing about.
         Color topColor = BorderColorFor(BorderColorOrBlack(style.BorderTopColor),
-            style.BorderTopStyle, style.OwnBorderTopStyle, isTableCell, localBackground);
+            topStyle, style.OwnBorderTopStyle, isTableCell, localBackground);
         Color rightColor = BorderColorFor(BorderColorOrBlack(style.BorderRightColor),
-            style.BorderRightStyle, style.OwnBorderRightStyle, isTableCell, localBackground);
+            rightStyle, style.OwnBorderRightStyle, isTableCell, localBackground);
         Color bottomColor = BorderColorFor(BorderColorOrBlack(style.BorderBottomColor),
-            style.BorderBottomStyle, style.OwnBorderBottomStyle, isTableCell, localBackground);
+            bottomStyle, style.OwnBorderBottomStyle, isTableCell, localBackground);
         Color leftColor = BorderColorFor(BorderColorOrBlack(style.BorderLeftColor),
-            style.BorderLeftStyle, style.OwnBorderLeftStyle, isTableCell, localBackground);
+            leftStyle, style.OwnBorderLeftStyle, isTableCell, localBackground);
 
         if (box.BorderTop >= 3f &&
             box.BorderTop.Equals(box.BorderRight) &&
@@ -2992,39 +2999,39 @@ public class Renderer : IDisposable
             : null;
         if (legend == null)
         {
-            PaintBorderSide(g, borderRect, box.BorderTop, style.BorderTopStyle,
+            PaintBorderSide(g, borderRect, box.BorderTop, topStyle,
                             topColor, BorderSide.Top, localBackground,
-                            BorderCornerInset(box.BorderTop, style.BorderTopStyle, topColor,
-                                              box.BorderLeft, style.BorderLeftStyle, leftColor),
-                            BorderCornerInset(box.BorderTop, style.BorderTopStyle, topColor,
-                                              box.BorderRight, style.BorderRightStyle, rightColor),
+                            BorderCornerInset(box.BorderTop, topStyle, topColor,
+                                              box.BorderLeft, leftStyle, leftColor),
+                            BorderCornerInset(box.BorderTop, topStyle, topColor,
+                                              box.BorderRight, rightStyle, rightColor),
                             style.OwnBorderTopStyle);
         }
         else
         {
-            PaintFieldsetTopBorder(g, borderRect, box.BorderTop, style.BorderTopStyle,
+            PaintFieldsetTopBorder(g, borderRect, box.BorderTop, topStyle,
                 topColor, localBackground, style.OwnBorderTopStyle, legend.BorderRect);
         }
-        PaintBorderSide(g, borderRect, box.BorderRight, style.BorderRightStyle,
+        PaintBorderSide(g, borderRect, box.BorderRight, rightStyle,
                         rightColor, BorderSide.Right, localBackground,
-                        BorderCornerInset(box.BorderRight, style.BorderRightStyle, rightColor,
-                                          box.BorderTop, style.BorderTopStyle, topColor),
-                        BorderCornerInset(box.BorderRight, style.BorderRightStyle, rightColor,
-                                          box.BorderBottom, style.BorderBottomStyle, bottomColor),
+                        BorderCornerInset(box.BorderRight, rightStyle, rightColor,
+                                          box.BorderTop, topStyle, topColor),
+                        BorderCornerInset(box.BorderRight, rightStyle, rightColor,
+                                          box.BorderBottom, bottomStyle, bottomColor),
                         style.OwnBorderRightStyle);
-        PaintBorderSide(g, borderRect, box.BorderBottom, style.BorderBottomStyle,
+        PaintBorderSide(g, borderRect, box.BorderBottom, bottomStyle,
                         bottomColor, BorderSide.Bottom, localBackground,
-                        BorderCornerInset(box.BorderBottom, style.BorderBottomStyle, bottomColor,
-                                          box.BorderLeft, style.BorderLeftStyle, leftColor),
-                        BorderCornerInset(box.BorderBottom, style.BorderBottomStyle, bottomColor,
-                                          box.BorderRight, style.BorderRightStyle, rightColor),
+                        BorderCornerInset(box.BorderBottom, bottomStyle, bottomColor,
+                                          box.BorderLeft, leftStyle, leftColor),
+                        BorderCornerInset(box.BorderBottom, bottomStyle, bottomColor,
+                                          box.BorderRight, rightStyle, rightColor),
                         style.OwnBorderBottomStyle);
-        PaintBorderSide(g, borderRect, box.BorderLeft, style.BorderLeftStyle,
+        PaintBorderSide(g, borderRect, box.BorderLeft, leftStyle,
                         leftColor, BorderSide.Left, localBackground,
-                        BorderCornerInset(box.BorderLeft, style.BorderLeftStyle, leftColor,
-                                          box.BorderTop, style.BorderTopStyle, topColor),
-                        BorderCornerInset(box.BorderLeft, style.BorderLeftStyle, leftColor,
-                                          box.BorderBottom, style.BorderBottomStyle, bottomColor),
+                        BorderCornerInset(box.BorderLeft, leftStyle, leftColor,
+                                          box.BorderTop, topStyle, topColor),
+                        BorderCornerInset(box.BorderLeft, leftStyle, leftColor,
+                                          box.BorderBottom, bottomStyle, bottomColor),
                         style.OwnBorderLeftStyle);
 
     }
@@ -3253,6 +3260,17 @@ public class Renderer : IDisposable
         }
 
         return hide && !collapsedTable && box.Children.Count == 0;
+    }
+
+    // A cell of a table drawn with the BORDER attribute's raised frame.
+    // BORDERCOLOR keeps the rules flat, as it does the frame.
+    private static bool IsInBevelledTable(LayoutBox cell)
+    {
+        if (cell.Element?.HasAttr("bordercolor") == true) return false;
+        for (var box = cell.Parent; box != null; box = box.Parent)
+            if (box.Element is { TagName: "table" } table)
+                return UsesLegacyTableFrame(box) && !table.HasAttr("bordercolor");
+        return false;
     }
 
     private static bool UsesLegacyTableFrame(LayoutBox box) =>
