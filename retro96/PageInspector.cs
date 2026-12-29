@@ -450,9 +450,15 @@ public class PageInspector : Form
         }
     }
 
-    private void ClearConsole()
+    public static void ResetConsole()
     {
         lock (ConsoleLock) ConsoleLines.Clear();
+        ConsoleUpdated?.Invoke();
+    }
+
+    private void ClearConsole()
+    {
+        ResetConsole();
         RefreshConsole();
     }
 

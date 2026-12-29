@@ -66,6 +66,7 @@ public class ResourceLoader : IDisposable
             return new HttpError("Only host-mediated HTTP(S) resources are allowed here");
 
         DateTime startedUtc = DateTime.UtcNow;
+        CancellationToken page = _pageCts.Token;
 
         // Lazy-based de-duplication: two concurrent FetchAsync calls for
         // the same URL used to both miss the dictionary and BOTH hit the
@@ -81,7 +82,9 @@ public class ResourceLoader : IDisposable
         try
         {
             var result = await AwaitSafeAsync(lazy.Value);
-            AddHistory(absoluteUrl, result, startedUtc);
+            // A fetch cancelled by navigation must not land in the next page's log.
+            if (!page.IsCancellationRequested)
+                AddHistory(absoluteUrl, result, startedUtc);
             return result;
         }
         finally

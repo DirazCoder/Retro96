@@ -1718,6 +1718,11 @@ public partial class Form1 : Form
     private (DomDocument doc, JsInterpreter interp, DocumentBindingsState state)
         PrepareScripting(ParsedUrl url, string html, string? responseLastModified = null)
     {
+        // Only top-level documents come through here, so frame loads keep the page's logs.
+        // Must run before the new page fetches anything, or CancelAll kills those fetches.
+        _resourceLoader?.CancelAll();
+        PageInspector.ResetConsole();
+
         _globalScope = new JsScope();
         JsRuntime.PopulateGlobalScope(_globalScope);
 
