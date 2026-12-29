@@ -2056,8 +2056,8 @@ public class JsEngineTests
                 "layer.visibility 'hide' maps to CSS hidden", style3);
             Check.That(page.EvalString("typeof document.layers['shuttle'].clip.left") == "number",
                 "layer.clip exposes left/top/right/bottom numbers");
-            Check.That(page.EvalString("document.layers['shuttle'].document === document") == "true",
-                "layer.document is the (shared) document view");
+            Check.That(page.EvalString("document.layers['shuttle'].document !== document") == "true",
+                "layer.document is the layer's own view");
             Check.That(page.EvalString("document.layers[0] === document.layers['shuttle']") == "true",
                 "layers are indexable by number AND name with stable identity");
         }

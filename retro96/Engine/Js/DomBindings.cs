@@ -5558,7 +5558,7 @@ public static class DomBindings
         {
             if (_state.LayerWrappers.TryGetValue(element, out var existing))
                 return existing;
-            var layer = new NetscapeLayerObject(element, _state, _scope);
+            var layer = new NetscapeLayerObject(element, _state, _scope, Layers);
             _state.LayerWrappers[element] = layer;
             return layer;
         }
@@ -5577,12 +5577,17 @@ public static class DomBindings
         private readonly DomElement _element;
         private readonly DocumentBindingsState _state;
         private readonly JsScope _scope;
+        private readonly Func<List<DomElement>> _layers;
+        private readonly System.Text.StringBuilder _written = new();
+        private LayerDocumentObject? _document;
 
-        public NetscapeLayerObject(DomElement element, DocumentBindingsState state, JsScope scope)
+        public NetscapeLayerObject(DomElement element, DocumentBindingsState state, JsScope scope,
+            Func<List<DomElement>> layers)
         {
             _element = element;
             _state = state;
             _scope = scope;
+            _layers = layers;
             Class = "Layer";
         }
 
@@ -5605,9 +5610,10 @@ public static class DomBindings
         private void WriteStyle(Action<Dictionary<string, string>> mutate)
         {
             var decls = StyleDecls();
-            // Layer-style writes imply positioned elements (NS4 layers were
-            // always positioned boxes).
-            decls.TryAdd("position", "absolute");
+            // NS4 layers were always positioned boxes, but a stylesheet's
+            // position:relative must survive a script write.
+            if (_element.Style?.Position is null or Css.PositionValue.Static)
+                decls.TryAdd("position", "absolute");
             mutate(decls);
             string css = string.Join("; ", decls.Select(kv => $"{kv.Key}: {kv.Value}"));
             if (css == _element.GetAttr("style")) return;
@@ -5627,6 +5633,121 @@ public static class DomBindings
 
         private double ReadPx(string property) => PxOf(StyleDecls().TryGetValue(property, out var raw) ? raw : null);
 
+        private int StackLevel => StyleDecls().TryGetValue("z-index", out var z)
+            ? (int)PxOf(z)
+            : _element.Style?.ZIndex ?? 0;
+
+        private void SetStackLevel(int level)
+        {
+            if (level != StackLevel)
+                WriteStyle(d => d["z-index"] = level.ToString(
+                    System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        // moveAbove/moveBelow put this layer right next to `other`. Layers on
+        // the same z-index paint in document order, so z only goes up where
+        // document order would get the result wrong.
+        private void Restack(NetscapeLayerObject other, bool above)
+        {
+            if (ReferenceEquals(other, this)) return;
+
+            var layers = _layers();
+            int level = other.StackLevel;
+            var peers = layers
+                .Where(e => e != _element)
+                .Select(e => e == other._element ? other
+                    : new NetscapeLayerObject(e, _state, _scope, _layers))
+                .Where(layer => layer.StackLevel == level)
+                .ToList();
+            int split = peers.IndexOf(other);
+            if (split < 0) return;
+            if (above) split++;
+
+            int self = layers.IndexOf(_element);
+            bool Precedes(NetscapeLayerObject layer) => layers.IndexOf(layer._element) < self;
+
+            int ownLevel = peers.Take(split).All(Precedes) ? level : level + 1;
+            var higher = peers.Skip(split).ToList();
+            int higherLevel = higher.Any(Precedes) ? ownLevel + 1 : ownLevel;
+
+            SetStackLevel(ownLevel);
+            foreach (var layer in higher)
+                layer.SetStackLevel(higherLevel);
+        }
+
+        private void SetClipEdge(string edge, double value)
+        {
+            WriteStyle(d =>
+            {
+                // CSS order: top, right, bottom, left
+                string[] sides = ["auto", "auto", "auto", "auto"];
+                if (d.TryGetValue("clip", out var rect))
+                {
+                    var parts = rect.Replace("rect(", "").Replace(")", "")
+                        .Split(new[] { ' ', ',', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length == 4) sides = parts;
+                }
+                int index = edge switch { "top" => 0, "right" => 1, "bottom" => 2, _ => 3 };
+                sides[index] = value.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "px";
+                d["clip"] = $"rect({string.Join(' ', sides)})";
+            });
+        }
+
+        // NS4 semantics: writes replace the layer's content, and keep appending
+        // to it until the layer's document is closed.
+        private void WriteContent(string markup)
+        {
+            _written.Append(markup);
+            var owner = _element.OwnerDocument();
+            var fragment = HtmlParser.Parse(_written.ToString(),
+                owner?.BaseUrl ?? ParsedUrl.Parse("about:blank"),
+                owner?.Cookies ?? new CookieStore());
+            var body = fragment.ElementDescendants()
+                .FirstOrDefault(e => e.TagName.Equals("body", StringComparison.OrdinalIgnoreCase));
+
+            foreach (var oldChild in _element.Children.ToList())
+                _element.RemoveChild(oldChild);
+            foreach (var child in (body?.Children ?? fragment.Children).ToList())
+                _element.AppendChild(child);
+            _state.RequestReflow();
+        }
+
+        // Only writing is per layer; everything else (nested layer lookups
+        // included) still goes to the one real document.
+        private sealed class LayerDocumentObject(NetscapeLayerObject layer) : JsObject
+        {
+            public override JsValue Get(string name) => name switch
+            {
+                "write" or "writeln" => layer.Fn(name, (self, args) =>
+                {
+                    string markup = string.Concat(args.Select(arg => arg.ToJsString()));
+                    layer.WriteContent(name == "writeln" ? markup + "\n" : markup);
+                    return JsValue.Undefined;
+                }),
+                "open" or "close" => layer.Fn(name, (self, args) =>
+                {
+                    layer._written.Clear();
+                    return JsValue.Undefined;
+                }),
+                _ => layer._state.DocumentObject?.Get(name) ?? JsValue.Undefined
+            };
+
+            public override void Set(string name, JsValue value) =>
+                layer._state.DocumentObject?.Set(name, value);
+        }
+
+        private sealed class LayerClipObject : JsObject
+        {
+            public Action<string, double>? EdgeChanged;
+
+            public override void Set(string name, JsValue value)
+            {
+                base.Set(name, value);
+                if (name is "left" or "top" or "right" or "bottom")
+                    EdgeChanged?.Invoke(name, value.ToNumber());
+            }
+        }
+
         public override JsValue Get(string name)
         {
             switch (name)
@@ -5634,7 +5755,7 @@ public static class DomBindings
                 case "left": return JsValue.From(ReadPx("left"));
                 case "top": return JsValue.From(ReadPx("top"));
                 case "zIndex":
-                    return JsValue.From(PxOf(StyleDecls().TryGetValue("z-index", out var z) ? z : "0"));
+                    return JsValue.From(StackLevel);
                 case "visibility":
                 {
                     // NS4 vocabulary: show/hide/inherit (checklist §10)
@@ -5662,13 +5783,7 @@ public static class DomBindings
                 case "src":
                     return JsValue.From(_element.GetAttr("src") ?? "null");
                 case "document":
-                    // NS4 layers were separate documents; the engine keeps one
-                    // DOM, so the layer's "document" view IS the parent
-                    // document (documented choice: nested layer lookups via
-                    // layer.document.layers work against the same collection).
-                    return _state.DocumentObject != null
-                        ? JsValue.FromObject(_state.DocumentObject)
-                        : JsValue.Null;
+                    return JsValue.FromObject(_document ??= new LayerDocumentObject(this));
                 case "name":
                     return JsValue.From(_element.GetAttr("name") ?? _element.GetAttr("id") ?? "");
                 case "id":
@@ -5681,7 +5796,7 @@ public static class DomBindings
                     if (Properties.TryGetValue("clip", out var cachedClip) &&
                         cachedClip.Type == JsType.Object)
                         return cachedClip;
-                    var clip = new JsObject { Class = "LayerClip" };
+                    var clip = new LayerClipObject { Class = "LayerClip" };
                     double width = _element.Box?.BorderRect.Width ?? _element.Style?.Width ?? 0;
                     double height = _element.Box?.BorderRect.Height ?? _element.Style?.Height ?? 0;
                     string? raw = StyleDecls().TryGetValue("clip", out var c) ? c : null;
@@ -5696,12 +5811,14 @@ public static class DomBindings
                             .Split(new[] { ' ', ',', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                         if (digits.Length == 4)
                         {
-                            clip.Set("left", JsValue.From(PxOf(digits[3])));
-                            clip.Set("top", JsValue.From(PxOf(digits[0])));
-                            clip.Set("right", JsValue.From(PxOf(digits[1])));
-                            clip.Set("bottom", JsValue.From(PxOf(digits[2])));
+                            double Edge(int i, double auto) => digits[i] == "auto" ? auto : PxOf(digits[i]);
+                            clip.Set("left", JsValue.From(Edge(3, 0)));
+                            clip.Set("top", JsValue.From(Edge(0, 0)));
+                            clip.Set("right", JsValue.From(Edge(1, width)));
+                            clip.Set("bottom", JsValue.From(Edge(2, height)));
                         }
                     }
+                    clip.EdgeChanged = SetClipEdge;
                     var clipValue = JsValue.FromObject(clip);
                     Properties["clip"] = clipValue;
                     return clipValue;
@@ -5764,12 +5881,7 @@ public static class DomBindings
                     {
                         if (args.Length == 0 || args[0].GetObject() is not NetscapeLayerObject other)
                             return JsValue.Undefined;
-                        int ownZ = (int)ReadPx("z-index");
-                        int otherZ = (int)other.ReadPx("z-index");
-                        int target = name == "moveAbove" ? otherZ + 1 : otherZ - 1;
-                        if (ownZ == target) target += name == "moveAbove" ? 1 : -1;
-                        WriteStyle(d => d["z-index"] = target.ToString(
-                            System.Globalization.CultureInfo.InvariantCulture));
+                        Restack(other, above: name == "moveAbove");
                         return JsValue.Undefined;
                     });
                 case "load":

@@ -537,8 +537,8 @@ public class Retro99SuiteTests
                 "unpositioned elements stay out of union document.layers", layers);
             Check.That(page.EvalString("document.layers[0].id") == "box1",
                 "union document.layers supports numeric indexing");
-            Check.That(page.EvalString("document.layers['box1'].document === document") == "true",
-                "union Layer.document refers to the owning document");
+            Check.That(page.EvalString("document.layers['box1'].document !== document") == "true",
+                "union Layer.document is the layer's own view");
             Check.That(layers.Contains("after-moveTo left=120"),
                 "union Layer.moveTo works", layers);
             Check.That(layers.Contains("after-moveBy left=130"),
