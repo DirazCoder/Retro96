@@ -5962,7 +5962,7 @@ public class Renderer : IDisposable
                 shape = depth <= 1 ? "disc" : depth == 2 ? "circle" : "square";
             }
 
-            float markerSize = Math.Clamp((style.FontSize > 0f ? style.FontSize : 16f) * 0.45f, 7f, 9f);
+            float markerSize = Math.Max(4f, (style.FontSize > 0f ? style.FontSize : 16f) * 0.33f);
             float cx = inside ? insideX + markerSize * 0.5f + 2f
                 : box.X - 10f - Math.Max(0f, style.MarkerOffset);
             float markerLineHeight = firstContent?.Height > 0f
