@@ -340,7 +340,8 @@ public static class FrameLoader
         HttpClient? http, CookieStore cookies, CancellationToken ct,
         InlineScriptExecutor? runScript = null,
         ExternalScriptLoader? loadExternalScript = null,
-        Func<DomDocument, ParsedUrl, CancellationToken, Task>? loadStylesheets = null)
+        Func<DomDocument, ParsedUrl, CancellationToken, Task>? loadStylesheets = null,
+        bool? parentIsLocal = null)
     {
         if (string.IsNullOrWhiteSpace(src)) return null;
 
@@ -377,7 +378,9 @@ public static class FrameLoader
 
                 case "file":
                     {
-                        bool parentIsHostOpenedLocalPage =
+                        // <base> can move baseUrl, so the shell states where
+                        // the parent really came from.
+                        bool parentIsHostOpenedLocalPage = parentIsLocal ??
                             baseUrl?.StartsWith("file:", StringComparison.OrdinalIgnoreCase) == true;
                         if (!parentIsHostOpenedLocalPage && !BrowserRuntime.AllowPageFileAccess)
                             return ErrorContent(
@@ -439,6 +442,18 @@ public static class FrameLoader
             return ErrorContent(ErrorPage.NetworkError(abs, ex.Message), abs, frameW, frameH);
         }
     }
+
+    /// <summary>Error page for a failed request; null means it timed out.</summary>
+    public static FrameContent FailureContent(HttpResult? result, string url, int frameW, int frameH) =>
+        ErrorContent(result switch
+        {
+            null => ErrorPage.Timeout(url),
+            HttpSuccess s => HttpStatusPage(s.StatusCode, url),
+            HttpError e => ErrorPage.NetworkError(url, e.Message),
+            CertError c => ErrorPage.CertificateError(url, c.Message),
+            TooManyRedirects => ErrorPage.TooManyRedirects(url),
+            _ => ErrorPage.NetworkError(url, "Frame load failed")
+        }, url, frameW, frameH);
 
     private static async Task<FrameContent> BuildLoggedContentAsync(
         HttpSuccess response, ParsedUrl parsed, string abs,

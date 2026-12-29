@@ -15034,7 +15034,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     }
                 }
 
-                NavigateWithTarget(abs, target, isFrame ? frameView : null);
+                NavigateWithTarget(abs, target, isFrame ? frameView : null, document);
             }
             return;
         }
@@ -15374,8 +15374,19 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         return true;
     }
 
-    private void NavigateWithTarget(string absUrl, string? target, FrameView? sourceFrame)
+    public event Action? FileNavigationBlocked;
+
+    private void NavigateWithTarget(string absUrl, string? target, FrameView? sourceFrame,
+                                    DomDocument initiator)
     {
+        if (absUrl.TrimStart().StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
+            !BrowserRuntime.AllowPageFileAccess &&
+            initiator.DocumentUrl?.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase) != true)
+        {
+            FileNavigationBlocked?.Invoke();
+            return;
+        }
+
         target = target?.Trim();
 
         if (string.IsNullOrEmpty(target) || target == "_self")
@@ -16192,7 +16203,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 string withoutFragment = hash >= 0 ? url[..hash] : url;
                 url = withoutFragment + (withoutFragment.Contains('?') ? "&" : "?") + req.QueryString + fragment;
             }
-            NavigateWithTarget(url, req.Target, sourceFrame);
+            NavigateWithTarget(url, req.Target, sourceFrame, document);
         }
     }
 
@@ -16268,7 +16279,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 string abs = document.BaseUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase)
                     ? Engine.Network.FileUrls.Resolve(document.BaseUrl, href)
                     : document.BaseUrl.Resolve(href).ToAbsolute();
-                NavigateWithTarget(abs, hit.GetAttr("target"), null);
+                NavigateWithTarget(abs, hit.GetAttr("target"), null, document);
             }
             catch { }
         }

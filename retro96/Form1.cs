@@ -646,6 +646,7 @@ public partial class Form1 : Form
         _canvas.BackRequested += NavigateBack;
         _canvas.FrameReloadRequested += view => OnUiThread(() => ReloadFrame(view));
         _canvas.FrameSourceApplier = ApplyFrameSourceAsync;
+        _canvas.FileNavigationBlocked += () => OnUiThread(ReportFileBlocked);
         _canvas.ForwardRequested += NavigateForward;
         _canvas.ReloadRequested += Reload;
 
@@ -1729,7 +1730,13 @@ public partial class Form1 : Form
         _jsInterpreter = new JsInterpreter(
             _globalScope,
             null,
-            navUrl => BeginInvoke(() => NavigateTo(navUrl)),
+            navUrl => BeginInvoke(() =>
+            {
+                if (ScriptMayNavigate(navUrl, _canvas.PageDocument?.BaseUrl?.ToAbsolute()))
+                    NavigateTo(navUrl);
+                else
+                    ReportFileBlocked();
+            }),
             msg => BeginInvoke(() => _statusLabel.Text = msg),
             BrowserRuntime.JavaScriptMaxExecutionMilliseconds,
             BrowserRuntime.JavaScriptMemoryLimitBytes,
@@ -2280,6 +2287,27 @@ public partial class Form1 : Form
         return true;
     }
 
+    private static bool IsLocalDocument(DomDocument? document) =>
+        document?.DocumentUrl?.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase) == true;
+
+    /// <summary>A script can reach across frames, so its caller is unknown:
+    /// it may open file: URLs only when no page on screen is non-local.</summary>
+    private bool ScriptMayNavigate(string url, string? baseUrl)
+    {
+        string abs = url.Trim();
+        try { abs = ImageCache.ResolveUrl(abs, baseUrl); }
+        catch { /* judge the URL as written */ }
+        if (!abs.StartsWith("file:", StringComparison.OrdinalIgnoreCase) ||
+            BrowserRuntime.AllowPageFileAccess)
+            return true;
+        return IsLocalDocument(_canvas.PageDocument) && _canvas.ListFrames().All(f =>
+            IsLocalDocument(f.View.Document) ||
+            f.View.Document.DocumentUrl?.Scheme.Equals("about", StringComparison.OrdinalIgnoreCase) == true);
+    }
+
+    private void ReportFileBlocked() =>
+        _statusLabel.Text = "Blocked by the current security mode: page-directed file access.";
+
     private FrameContent ApplyFramePresentation(DomElement frameElem, FrameContent content,
                                                 int frameW, int frameH)
     {
@@ -2371,7 +2399,8 @@ public partial class Form1 : Form
                         : null,
                     BrowserRuntime.ScriptingEnabled && BrowserRuntime.ExternalScriptsEnabled
                         ? LoadExternalScript : null,
-                    FetchStylesheetsAsync);
+                    FetchStylesheetsAsync,
+                    parentIsLocal: IsLocalDocument(document));
                 if (gen != _navGeneration || seq != view.LoadSequence) return;
 
                 if (content != null)
@@ -2427,7 +2456,7 @@ public partial class Form1 : Form
         Action<string> navigateFrame = navUrl => BeginInvoke(() =>
         {
             _lastNavigatedFrame = view;
-            _ = LoadFrameAsync(view, navUrl);
+            _ = LoadFrameAsync(view, navUrl, fromScript: true);
         });
 
         var interpreter = new JsInterpreter(
@@ -2678,7 +2707,7 @@ public partial class Form1 : Form
     }
 
     private async Task LoadFrameAsync(BrowserCanvas.FrameView view, string url,
-                                      string? postData = null)
+                                      string? postData = null, bool fromScript = false)
     {
         long gen = _navGeneration;
         try
@@ -2686,21 +2715,25 @@ public partial class Form1 : Form
             if (!_canvas.TryFindFrameHost(view, out var parentView, out var frameBox) || frameBox == null)
                 return;
 
+            var parentDocument = parentView?.Document ?? _canvas.PageDocument;
+            bool parentIsLocal = IsLocalDocument(parentDocument);
+            string baseUrl = string.IsNullOrWhiteSpace(view.Url) ||
+                             view.Url.StartsWith("about:", StringComparison.OrdinalIgnoreCase)
+                ? parentDocument?.BaseUrl?.ToAbsolute() ?? "about:blank"
+                : view.Url;
+            bool isFile = url.TrimStart().StartsWith("file:", StringComparison.OrdinalIgnoreCase);
+            if ((isFile && !parentIsLocal && !BrowserRuntime.AllowPageFileAccess) ||
+                (fromScript && !ScriptMayNavigate(url, baseUrl)))
+            {
+                ReportFileBlocked();
+                return;
+            }
+
             long seq = ++view.LoadSequence;
             ConfigureFrameWindowHierarchy(view, parentView);
             var (interpreter, state) = CreateFrameContext(view);
             int frameW = Math.Max(1, (int)frameBox.Width);
             int frameH = Math.Max(1, (int)frameBox.Height);
-            // Never use the requested URL as its own base: a blank frame on a
-            // web page would then pass the file: access check.
-            string parentUrl = (parentView?.Document ?? _canvas.PageDocument)?
-                .BaseUrl?.ToAbsolute() ?? "about:blank";
-            string baseUrl = string.IsNullOrWhiteSpace(view.Url) ? parentUrl : view.Url;
-            // A refused file: load leaves the frame showing that file: URL, so
-            // the containing page has to be local too.
-            if (url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
-                !parentUrl.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
-                baseUrl = parentUrl;
 
             FrameContent? content = null;
             if (postData == null)
@@ -2714,14 +2747,31 @@ public partial class Form1 : Form
                         : null,
                     BrowserRuntime.ScriptingEnabled && BrowserRuntime.ExternalScriptsEnabled
                         ? LoadExternalScript : null,
-                    FetchStylesheetsAsync);
+                    FetchStylesheetsAsync,
+                    parentIsLocal: parentIsLocal);
+
+                // LoadAsync returns null for about:blank: clear the old page.
+                if (content == null &&
+                    url.TrimStart().StartsWith("about:", StringComparison.OrdinalIgnoreCase))
+                {
+                    var blank = HtmlParser.Parse("<html><body></body></html>",
+                        ParsedUrl.Parse("about:blank"), _cookieStore);
+                    content = new FrameContent(blank,
+                        LayoutEngineApi.BuildLayoutTree(blank, frameW, frameH), "about:blank");
+                }
             }
             else
             {
                 var parsed = ParsedUrl.Parse(url);
-                var result = await _httpClient.PostAsync(parsed, postData,
-                    _cookieStore, CancellationToken.None);
-                if (gen != _navGeneration) return;
+                using var postCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                HttpResult? result = null;
+                try
+                {
+                    result = await _httpClient.PostAsync(parsed, postData,
+                        _cookieStore, postCts.Token);
+                }
+                catch (OperationCanceledException) { /* shown as a timeout */ }
+                if (gen != _navGeneration || seq != view.LoadSequence) return;
 
                 if (result is HttpSuccess s && s.StatusCode == 200)
                 {
@@ -2738,6 +2788,10 @@ public partial class Form1 : Form
                     ResolveDocumentStyles(doc, Math.Max(1, frameW));
                     var root = LayoutEngineApi.BuildLayoutTree(doc, frameW, frameH);
                     content = new FrameContent(doc, root, s.EffectiveUrl.Length > 0 ? s.EffectiveUrl : url);
+                }
+                else
+                {
+                    content = FrameLoader.FailureContent(result, url, frameW, frameH);
                 }
             }
 
@@ -3599,7 +3653,7 @@ public partial class Form1 : Form
         {
             if (view.Document.BaseUrl is not { } baseUrl)
                 return "This frame has no address to resolve links against.";
-            await InstallFrameHtmlAsync(view, markup, baseUrl, view.Url, null, CancellationToken.None);
+            await InstallFrameHtmlAsync(view, markup, view.Document.DocumentUrl ?? baseUrl, view.Url, null, CancellationToken.None);
             return "";
         }
         catch (Exception ex)
@@ -3613,6 +3667,7 @@ public partial class Form1 : Form
         BrowserCanvas.FrameView view, string html, ParsedUrl responseUrl,
         string effectiveUrl, string? linkHeader, CancellationToken ct)
     {
+        long seq = ++view.LoadSequence;
         _canvas.TryFindFrameHost(view, out var parentView, out var frameBox);
         int frameW = (int)(frameBox?.Width ?? view.RootBox.Width);
         int frameH = (int)(frameBox?.Height ?? view.RootBox.Height);
@@ -3628,6 +3683,7 @@ public partial class Form1 : Form
         ApplyPageStyleSelection(doc);
         HttpLinkHeaderParser.AddStylesheetLinks(doc, linkHeader);
         await FetchStylesheetsAsync(doc, responseUrl, ct);
+        if (seq != view.LoadSequence) return;
 
         var content = new FrameContent(doc,
             LayoutEngineApi.BuildLayoutTree(doc, Math.Max(1, frameW), Math.Max(1, frameH)),
