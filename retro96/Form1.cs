@@ -307,6 +307,8 @@ public partial class Form1 : Form
         AutomaticDecompression = System.Net.DecompressionMethods.GZip | System.Net.DecompressionMethods.Deflate
     });
     private bool _hostOpenedLocalDocument;
+    /// <summary>First page of a window another window opened.</summary>
+    private string? _startUrl;
 
     // Per-page JS
     private JsScope? _globalScope;
@@ -725,7 +727,8 @@ public partial class Form1 : Form
             }
 
             // Land on the configured home page instead of a blank canvas.
-            NavigateTo(_settings.WelcomeDismissed ? _settings.HomePageUrl : "retro96:welcome");
+            NavigateTo(_startUrl ??
+                (_settings.WelcomeDismissed ? _settings.HomePageUrl : "retro96:welcome"));
             SetAppIcon();
         };
 
@@ -3864,8 +3867,17 @@ public partial class Form1 : Form
         var window = new Form1();
         _childWindows.Add(window);
         window.FormClosed += (s, e) => _childWindows.Remove(window);
+        // Set before Show, whose Load handler does the navigation. A local
+        // page's new window may open local files, as the page itself can.
+        window._startUrl = url;
+        if (_hostOpenedLocalDocument &&
+            url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
+            ScriptMayNavigate(url, null))
+        {
+            window._hostOpenedLocalDocument = true;
+            window._imageCache.HostOpenedLocalPage = true;
+        }
         window.Show();
-        window.NavigateTo(url);
     }
 
     private async void OpenHtmlFile()
