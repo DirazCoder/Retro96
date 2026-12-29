@@ -6696,6 +6696,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                                                   DomElement scope, float offsetX, float offsetY)
     {
         using var brush = new SolidBrush(Color.FromArgb(110, 0, 0, 170));
+        var selectedSpans = new List<(LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY)>();
         foreach (var box in EnumerateSelectionTree(root))
         {
             if (!IsSelectionEligibleBox(box) || !IsElementWithin(box.Element, scope))
@@ -6703,12 +6704,17 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             if (!TryGetSelectionAnimationOffset(box, root, out float animatedX))
                 continue;
             foreach (var span in SelectionVisualSpans(g, box, 0, box.TextRun!.Length))
-            {
-                foreach (var visible in VisibleOverlayRects(
-                             box, span, offsetX + animatedX, offsetY))
-                    g.FillRectangle(brush, visible.X, visible.Y,
-                        visible.Width, visible.Height);
-            }
+                selectedSpans.Add((box,
+                    new RectangleF(span.X + animatedX, span.Y, span.Width, span.Height),
+                    offsetX, offsetY));
+        }
+
+        BridgeWordGaps(selectedSpans);
+        foreach (var (box, span, spanOffsetX, spanOffsetY) in selectedSpans)
+        {
+            foreach (var visible in VisibleOverlayRects(box, span, spanOffsetX, spanOffsetY))
+                g.FillRectangle(brush, visible.X, visible.Y,
+                    visible.Width, visible.Height);
         }
     }
 
@@ -7096,6 +7102,35 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 segments = new[] { new FindMatchSegment(match.Frame, match.Box,
                     match.Start, match.Length, match.SourceElement) };
 
+            var textSpans = new List<(LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY)>();
+            FrameView? spanFrame = null;
+            RectangleF? spanClip = null;
+
+            void DrawTextSpans()
+            {
+                if (textSpans.Count == 0) return;
+                BridgeWordGaps(textSpans);
+                int clipState = -1;
+                if (spanClip is { } textClip)
+                {
+                    clipState = g.Save();
+                    g.SetClip(textClip, CombineMode.Intersect);
+                }
+                foreach (var (_, span, spanOffsetX, spanOffsetY) in textSpans)
+                {
+                    var drawRect = new RectangleF(
+                        span.X + spanOffsetX, span.Y + spanOffsetY,
+                        span.Width, span.Height);
+                    g.FillRectangle(matchBrush, drawRect);
+                    g.DrawRectangle(matchPen, drawRect.X, drawRect.Y,
+                        Math.Max(0.5f, drawRect.Width - 0.5f),
+                        Math.Max(0.5f, drawRect.Height - 0.5f));
+                }
+                if (clipState >= 0)
+                    g.Restore(clipState);
+                textSpans.Clear();
+            }
+
             foreach (var segment in segments)
             {
                 if (segment.Length <= 0) continue;
@@ -7186,26 +7221,26 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 else
                 {
                     var advanceCache = GetFindAdvanceCache(segment.Box);
+                    if (!ReferenceEquals(spanFrame, segment.Frame))
+                        DrawTextSpans();
+                    spanFrame = segment.Frame;
+                    spanClip = frameRect;
                     foreach (var span in SelectionVisualSpans(
                                  g, segment.Box, segment.Start,
                                  segment.Start + segment.Length, advanceCache))
                     {
                         if (span.Width <= 0.01f || span.Height <= 0.01f) continue;
-                        var drawRect = new RectangleF(
-                            span.X + segmentOffsetX,
-                            span.Y + offsetY,
-                            span.Width,
-                            span.Height);
-                        g.FillRectangle(matchBrush, drawRect);
-                        g.DrawRectangle(matchPen, drawRect.X, drawRect.Y,
-                            Math.Max(0.5f, drawRect.Width - 0.5f),
-                            Math.Max(0.5f, drawRect.Height - 0.5f));
+                        textSpans.Add((segment.Box,
+                            new RectangleF(span.X + animatedX, span.Y, span.Width, span.Height),
+                            offsetX, offsetY));
                     }
                 }
 
                 if (state >= 0)
                     g.Restore(state);
             }
+
+            DrawTextSpans();
         }
     }
 
