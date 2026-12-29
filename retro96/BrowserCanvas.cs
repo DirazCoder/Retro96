@@ -6445,7 +6445,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         format.LineAlignment = StringAlignment.Center;
 
         using var highlight = new SolidBrush(Color.FromArgb(120, 0, 0, 170));
-        using var selectedText = new SolidBrush(Color.White);
 
         int state = g.Save();
         try
@@ -6471,8 +6470,6 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     float width = g.MeasureString(text[start..end], font, int.MaxValue, lineFormat).Width;
                     float lineY = textY + i * lineHeight;
                     g.FillRectangle(highlight, textX, lineY, Math.Max(1f, width), lineHeight);
-                    g.DrawStringWithoutLegacyStrokeBoost(text[start..end], font, selectedText,
-                        new RectangleF(textX, lineY, Math.Max(1f, width), lineHeight), lineFormat);
                 }
                 return;
             }
@@ -6501,18 +6498,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         float drawRight = Math.Min(visibleRight, textXSingle + alignedTextWidth + 1f);
         if (drawRight <= drawLeft) return;
 
+        // Tint only: the renderer has already drawn the value, the same as for
+        // page text under Ctrl+A.
         g.FillRectangle(highlight, drawLeft, face.Top,
             drawRight - drawLeft, face.Height);
-        if (password)
-        {
-            PasswordMaskLayout.DrawRange(g, visual.Length, font, selectedText,
-                textXSingle, face.Top, face.Height, 0, visual.Length, format);
-        }
-        else
-        {
-            g.DrawString(visual, font, selectedText,
-                new RectangleF(textXSingle, face.Top, Math.Max(1f, alignedTextWidth), face.Height), format);
-        }
         }
         finally
         {
