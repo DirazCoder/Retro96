@@ -6159,6 +6159,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                         boxOffsetX, boxOffsetY));
             }
 
+            BridgeWordGaps(selectedSpans);
+            PaintSelectedIframes(g, selBrush, frameView.RootBox, ordered[firstIndex],
+                ordered[lastIndex], offsetX, offsetY, contentRect);
             foreach (var (box, span, boxOffsetX, boxOffsetY) in selectedSpans)
             {
                 foreach (var visible in VisibleOverlayRects(
@@ -6314,19 +6317,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                                            float offsetX, float offsetY, bool includeFields)
     {
         using var selBrush = new SolidBrush(Color.FromArgb(110, 0, 0, 170));
+        var selectedSpans = new List<(LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY)>();
         foreach (var box in EnumerateSelectionTree(root))
         {
             if (IsSelectionEligibleBox(box) &&
                 TryGetSelectionAnimationOffset(box, root, out float animatedX))
             {
                 foreach (var span in SelectionVisualSpans(g, box, 0, box.TextRun!.Length))
-                {
-                    foreach (var visible in VisibleOverlayRects(
-                                 box, span, offsetX + animatedX, offsetY))
-                        g.FillRectangle(selBrush, visible.X, visible.Y,
-                            visible.Width, visible.Height);
-                }
+                    selectedSpans.Add((box,
+                        new RectangleF(span.X + animatedX, span.Y, span.Width, span.Height),
+                        offsetX, offsetY));
             }
+
+            if (IsIframeBox(box))
+                FillSelectedBox(g, selBrush, box, offsetX, offsetY);
 
             if (!includeFields || box.BoxType != BoxType.Replaced ||
                 !IsPageSelectableControl(box.Element))
@@ -6340,6 +6344,71 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 PaintSelectAllEditableField(g, box, controlOffsetX, offsetY);
             else
                 PaintSelectAllControl(g, box, controlOffsetX, offsetY);
+        }
+
+        BridgeWordGaps(selectedSpans);
+        foreach (var (box, span, spanOffsetX, spanOffsetY) in selectedSpans)
+        {
+            foreach (var visible in VisibleOverlayRects(box, span, spanOffsetX, spanOffsetY))
+                g.FillRectangle(selBrush, visible.X, visible.Y,
+                    visible.Width, visible.Height);
+        }
+    }
+
+    /// <summary>Words are separate boxes, so stretch each highlight to the
+    /// next word on the same line of the same block.</summary>
+    private static void BridgeWordGaps(
+        List<(LayoutBox Box, RectangleF Span, float OffsetX, float OffsetY)> spans)
+    {
+        static LayoutBox? BlockOf(LayoutBox box)
+        {
+            var parent = box.Parent;
+            while (parent is { BoxType: BoxType.Inline or BoxType.Anonymous })
+                parent = parent.Parent;
+            return parent;
+        }
+
+        for (int i = 0; i + 1 < spans.Count; i++)
+        {
+            var current = spans[i];
+            var next = spans[i + 1];
+            float height = Math.Min(current.Span.Height, next.Span.Height);
+            float overlap = Math.Min(current.Span.Bottom, next.Span.Bottom) -
+                            Math.Max(current.Span.Top, next.Span.Top);
+            float gap = next.Span.Left - current.Span.Right;
+            // A wider gap is layout (a float, a tab stop), not a space.
+            if (overlap < height / 2f || gap <= 0f || gap > height ||
+                !ReferenceEquals(BlockOf(current.Box), BlockOf(next.Box)))
+                continue;
+            current.Span = new RectangleF(current.Span.X, current.Span.Y,
+                next.Span.Left - current.Span.Left, current.Span.Height);
+            spans[i] = current;
+        }
+    }
+
+    private static bool IsIframeBox(LayoutBox box) =>
+        box.BoxType == BoxType.Frame && box.Element?.TagName == "iframe";
+
+    private static void FillSelectedBox(Graphics g, SolidBrush brush, LayoutBox box,
+        float offsetX, float offsetY, RectangleF? clip = null)
+    {
+        var rect = new RectangleF(box.X, box.Y, box.Width, box.Height);
+        foreach (var visible in VisibleOverlayRects(box, rect, offsetX, offsetY, clip))
+            g.FillRectangle(brush, visible.X, visible.Y, visible.Width, visible.Height);
+    }
+
+    /// <summary>An iframe between the two ends of a selection is highlighted
+    /// whole, as other browsers do.</summary>
+    private static void PaintSelectedIframes(Graphics g, SolidBrush brush, LayoutBox root,
+        LayoutBox first, LayoutBox last, float offsetX, float offsetY, RectangleF? clip = null)
+    {
+        bool inside = false;
+        foreach (var box in EnumerateSelectionTree(root))
+        {
+            if (ReferenceEquals(box, first)) inside = true;
+            if (inside && IsIframeBox(box))
+                FillSelectedBox(g, brush, box, offsetX, offsetY, clip);
+            if (ReferenceEquals(box, last)) break;
         }
     }
 
@@ -6745,6 +6814,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     new RectangleF(span.X + animatedX, span.Y, span.Width, span.Height),
                     boxOffsetX, boxOffsetY));
         }
+        BridgeWordGaps(selectedSpans);
+        PaintSelectedIframes(g, selBrush, selectionRoot, ordered[firstIndex],
+            ordered[lastIndex], offsetX, offsetY);
         foreach (var (box, span, boxOffsetX, boxOffsetY) in selectedSpans)
         {
             foreach (var visible in VisibleOverlayRects(box, span, boxOffsetX, boxOffsetY))
