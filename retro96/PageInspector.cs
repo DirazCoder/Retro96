@@ -18,7 +18,6 @@ namespace Retro96;
 /// <summary>Interactive DOM, style and layout inspector for the current page.</summary>
 public class PageInspector : Form
 {
-    private sealed record ConsoleLine(string Level, string Message, DateTime Timestamp);
 
     private sealed class SourceEditor : Scintilla
     {
@@ -74,10 +73,9 @@ public class PageInspector : Form
     private readonly BrowserCanvas _canvas;
     private readonly TreeView _tree = new();
     private readonly ElementDetailsPane _details;
-    private readonly ListView _console = new();
-    private readonly TextBox _consoleFilter = new();
+    private readonly ConsolePanel _console;
     private readonly SourceEditor _sources = new();
-    private readonly ListView _network = new();
+    private readonly NetworkPanel _network;
     private readonly ToolStripTextBox _search = new();
     private readonly ToolStripLabel _selectionLabel = new();
     private ToolStripButton? _applySourceButton;
@@ -149,8 +147,6 @@ public class PageInspector : Form
         var collapse = new ToolStripButton("Collapse all");
         var parent = new ToolStripButton("Parent");
         var copy = new ToolStripButton("Copy details");
-        var clearConsole = new ToolStripButton("Clear console");
-        var clearNetwork = new ToolStripButton("Clear network");
         var applySource = new ToolStripButton("Apply source");
         _applySourceButton = applySource;
         applySource.Enabled = false;
@@ -172,9 +168,6 @@ public class PageInspector : Form
         commands.Items.Add(parent);
         commands.Items.Add(copy);
         commands.Items.Add(new ToolStripSeparator());
-        commands.Items.Add(clearConsole);
-        commands.Items.Add(clearNetwork);
-        commands.Items.Add(new ToolStripSeparator());
         commands.Items.Add(applySource);
 
         findCommands.Items.Add(new ToolStripLabel("Frame:"));
@@ -191,16 +184,6 @@ public class PageInspector : Form
         collapse.Click += (s, e) => _tree.CollapseAll();
         parent.Click += (s, e) => SelectElement(_current?.Parent as DomElement);
         copy.Click += (s, e) => CopyDetails();
-        clearConsole.Click += (s, e) =>
-        {
-            lock (ConsoleLock) ConsoleLines.Clear();
-            RefreshToolTab(1);
-        };
-        clearNetwork.Click += (s, e) =>
-        {
-            _canvas.ResourceLoader?.ClearHistory();
-            RefreshToolTab(3);
-        };
         applySource.Click += (s, e) => ApplySource();
         _showBoxes.CheckedChanged += (s, e) => _canvas.SetBoxOutlines(_showBoxes.Checked);
         // FIX: debounced — the search is a full-DOM scan with per-element
@@ -236,7 +219,8 @@ public class PageInspector : Form
         _tree.ContextMenuStrip = BuildTreeMenu();
 
         _details = new ElementDetailsPane(_monoFont, SafeSetClipboard);
-        ConfigureConsoleList();
+        _console = new ConsolePanel(_monoFont, SafeSetClipboard, ClearConsole);
+        _network = new NetworkPanel(_monoFont, SafeSetClipboard, ClearNetwork);
         ConfigureSourceEditor();
         _sources.Insert += (s, e) =>
         {
@@ -253,9 +237,7 @@ public class PageInspector : Form
         {
             if (!_sources.Focused) _sources.Focus();
         };
-        ConfigureNetworkList();
         _sources.ContextMenuStrip = BuildTextMenu(_sources);
-        _network.ContextMenuStrip = BuildNetworkMenu();
 
         // Status line for source and frame messages; hidden while there is nothing to say.
         _summary.AutoSize = false;
@@ -286,7 +268,7 @@ public class PageInspector : Form
         var elements = MakeTab("Elements", split);
         elements.Controls.Add(_crumbs);
         tabs.TabPages.Add(elements);
-        tabs.TabPages.Add(MakeTab("Console", BuildConsoleView()));
+        tabs.TabPages.Add(MakeTab("Console", _console));
         tabs.TabPages.Add(MakeTab("Sources", BuildSourceView()));
         tabs.TabPages.Add(MakeTab("Network", _network));
         tabs.SelectedIndexChanged += (s, e) =>
@@ -504,72 +486,11 @@ public class PageInspector : Form
         _sources.ScrollWidthTracking = true;
     }
 
-    private void ConfigureConsoleList()
-    {
-        _console.Dock = DockStyle.Fill;
-        _console.View = View.Details;
-        _console.FullRowSelect = true;
-        _console.GridLines = false;
-        _console.HideSelection = false;
-        _console.BackColor = Color.White;
-        _console.ForeColor = Color.FromArgb(35, 42, 52);
-        _console.Font = _monoFont;
-        _console.Columns.Add("Time", 78);
-        _console.Columns.Add("Level", 72);
-        _console.Columns.Add("Message", 680);
-    }
-
-    private Control BuildConsoleView()
-    {
-        var panel = new Panel { Dock = DockStyle.Fill, BackColor = Color.White, Padding = new Padding(0) };
-        _consoleFilter.Dock = DockStyle.Top;
-        _consoleFilter.Height = 30;
-        _consoleFilter.BorderStyle = System.Windows.Forms.BorderStyle.FixedSingle;
-        _consoleFilter.BackColor = Color.White;
-        _consoleFilter.ForeColor = Color.FromArgb(35, 42, 52);
-        _consoleFilter.Font = _uiFont;
-        _consoleFilter.PlaceholderText = "Filter console messages...";
-        _consoleFilter.TextChanged += (s, e) => RefreshConsole();
-        panel.Controls.Add(_console);
-        panel.Controls.Add(_consoleFilter);
-        _console.ContextMenuStrip = BuildConsoleMenu();
-        return panel;
-    }
-
     private static TabPage MakeTab(string title, Control content)
     {
         var page = new TabPage(title) { Padding = new Padding(5) };
         page.Controls.Add(content);
         return page;
-    }
-
-    private void ConfigureNetworkList()
-    {
-        _network.View = View.Details;
-        _network.Dock = DockStyle.Fill;
-        _network.FullRowSelect = true;
-        _network.GridLines = true;
-        _network.Columns.Add("URL", 420);
-        _network.Columns.Add("Status", 180);
-        _network.Columns.Add("Time", 90);
-        _network.Columns.Add("Duration", 90);
-    }
-
-    private ContextMenuStrip BuildConsoleMenu()
-    {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Copy message", null, (s, e) =>
-        {
-            if (_console.SelectedItems.Count > 0)
-                SafeSetClipboard(string.Join(" ",
-                    _console.SelectedItems[0].SubItems.Cast<ListViewItem.ListViewSubItem>().Select(x => x.Text)));
-        });
-        menu.Items.Add("Clear console", null, (s, e) =>
-        {
-            lock (ConsoleLock) ConsoleLines.Clear();
-            RefreshConsole();
-        });
-        return Track(menu);
     }
 
     private ContextMenuStrip BuildTextMenu(SourceEditor textBox)
@@ -604,22 +525,6 @@ public class PageInspector : Form
         return Track(menu);
     }
 
-    private ContextMenuStrip BuildNetworkMenu()
-    {
-        var menu = new ContextMenuStrip();
-        menu.Items.Add("Copy URL", null, (s, e) =>
-        {
-            if (_network.SelectedItems.Count > 0)
-                SafeSetClipboard(_network.SelectedItems[0].SubItems[0].Text);
-        });
-        menu.Items.Add("Clear network", null, (s, e) =>
-        {
-            _canvas.ResourceLoader?.ClearHistory();
-            RefreshToolTab(3);
-        });
-        return Track(menu);
-    }
-
     private void RefreshToolTab(int tabIndex)
     {
         if (tabIndex == 1)
@@ -633,32 +538,20 @@ public class PageInspector : Form
         }
         else if (tabIndex == 3)
         {
-            _network.BeginUpdate();
-            _network.Items.Clear();
-            var history = _canvas.ResourceLoader?.History;
-            if (history != null)
-            {
-                foreach (var item in history)
-                {
-                    // FIX: in-flight requests have CompletedUtc = default
-                    // (year 0001) — the duration column used to show a huge
-                    // NEGATIVE millisecond value and the time column 00:00:00.
-                    bool finished = item.CompletedUtc > DateTime.MinValue;
-                    double duration = finished
-                        ? (item.CompletedUtc - item.StartedUtc).TotalMilliseconds
-                        : 0;
-                    DateTime stamp = finished ? item.CompletedUtc : item.StartedUtc;
-                    _network.Items.Add(new ListViewItem(new[]
-                    {
-                        item.Url,
-                        item.StatusCode.HasValue ? $"{item.StatusCode} {item.Status}" : item.Status,
-                        stamp.ToLocalTime().ToString("HH:mm:ss"),
-                        finished ? $"{duration:0} ms" : "…"
-                    }));
-                }
-            }
-            _network.EndUpdate();
+            _network.ShowRecords(_canvas.ResourceLoader?.History ?? Array.Empty<Engine.Network.ResourceLoader.FetchRecord>());
         }
+    }
+
+    private void ClearConsole()
+    {
+        lock (ConsoleLock) ConsoleLines.Clear();
+        RefreshConsole();
+    }
+
+    private void ClearNetwork()
+    {
+        _canvas.ResourceLoader?.ClearHistory();
+        RefreshToolTab(3);
     }
 
     private void RefreshFrameList()
@@ -754,23 +647,9 @@ public class PageInspector : Form
 
     private void RefreshConsole()
     {
-        string filter = _consoleFilter.Text.Trim();
         ConsoleLine[] lines;
         lock (ConsoleLock) lines = ConsoleLines.ToArray();
-        _console.BeginUpdate();
-        _console.Items.Clear();
-        foreach (var line in lines.Where(line => filter.Length == 0 ||
-                     line.Message.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-                     line.Level.Contains(filter, StringComparison.OrdinalIgnoreCase)))
-        {
-            var item = new ListViewItem(new[] { line.Timestamp.ToString("HH:mm:ss"), line.Level.ToUpperInvariant(), line.Message });
-            item.ForeColor = line.Level.Equals("error", StringComparison.OrdinalIgnoreCase) ? Color.FromArgb(176, 42, 42) :
-                             line.Level.Equals("warn", StringComparison.OrdinalIgnoreCase) ? Color.FromArgb(151, 92, 0) :
-                             _console.ForeColor;
-            _console.Items.Add(item);
-        }
-        _console.EndUpdate();
-        if (_console.Items.Count > 0) _console.Items[^1].EnsureVisible();
+        _console.ShowLines(lines);
     }
 
     private async void ApplySource()
