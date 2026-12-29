@@ -3846,17 +3846,26 @@ public class Renderer : IDisposable
     private static void FillSnappedSide(
         SkiaRenderContext g, RectangleF rect, float w, Color color, BorderSide side)
     {
-        float scale = DeviceScale;
-        float thickness = MathF.Max(1f, MathF.Floor(w * scale)) / scale;
+        // A border ends where its content's fill starts, so both edges are
+        // snapped. Scaling the width alone left a gap at 150% zoom.
+        float minimum = 1f / DeviceScale;
 
         using var brush = CreateFillPaint(color);
         if (side is BorderSide.Top or BorderSide.Bottom)
         {
+            float thickness = side == BorderSide.Top
+                ? SnapToDevice(rect.Top + w) - SnapToDevice(rect.Top)
+                : SnapToDevice(rect.Bottom) - SnapToDevice(rect.Bottom - w);
+            thickness = MathF.Max(minimum, thickness);
             float y = side == BorderSide.Top ? SnapToDevice(rect.Top) : SnapToDevice(rect.Bottom) - thickness;
             g.FillRectangle(brush, SnapToDevice(rect.Left), y, SnapToDevice(rect.Right) - SnapToDevice(rect.Left), thickness);
         }
         else
         {
+            float thickness = side == BorderSide.Left
+                ? SnapToDevice(rect.Left + w) - SnapToDevice(rect.Left)
+                : SnapToDevice(rect.Right) - SnapToDevice(rect.Right - w);
+            thickness = MathF.Max(minimum, thickness);
             float x = side == BorderSide.Left ? SnapToDevice(rect.Left) : SnapToDevice(rect.Right) - thickness;
             g.FillRectangle(brush, x, SnapToDevice(rect.Top), thickness, SnapToDevice(rect.Bottom) - SnapToDevice(rect.Top));
         }
