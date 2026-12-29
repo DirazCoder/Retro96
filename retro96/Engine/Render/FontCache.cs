@@ -93,7 +93,10 @@ public class FontCache : IDisposable
 
         foreach (string fallback in new[]
         {
-            // Era Windows CJK faces first, then the names seen on
+            // Symbols first: CJK faces also carry math signs, but draw them
+            // full-width. CJK text skips this face because it lacks the glyphs.
+            "Segoe UI Symbol",
+            // Era Windows CJK faces, then the names seen on
             // Linux/other hosts so kana/CJK text still renders when the
             // licensed originals are absent (FontCatalog maps unknown
             // names to the platform default, which has no CJK glyphs).
@@ -101,7 +104,7 @@ public class FontCache : IDisposable
             "Noto Sans JP", "Arial Unicode MS", "IPAGothic", "IPAPGothic",
             "Noto Sans SC", "Noto Serif SC", "WenQuanYi Zen Hei", "Unifont-JP",
             // Symbols the CJK faces lack (ceil/floor brackets).
-            "Segoe UI Symbol", "DejaVu Sans",
+            "DejaVu Sans",
             // Georgian list markers.
             "Sylfaen", "Noto Sans Georgian"
         })
