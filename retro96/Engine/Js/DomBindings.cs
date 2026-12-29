@@ -35,6 +35,11 @@ public sealed class DocumentBindingsState
 
     public JsInterpreter? Interpreter;
 
+    /// <summary>Set for frame documents only: who parent and top really are,
+    /// so their windows can be withheld from other origins.</summary>
+    public Func<(DomDocument? Document, JsInterpreter? Interpreter)>? ParentRealm, TopRealm;
+    internal readonly Dictionary<JsObject, JsObject> CrossOriginWindows = new();
+
     /// <summary>
     /// Frame-content resolver installed by the shell: maps a frame/iframe
     /// element to the DOCUMENT loaded inside it, or null when the frame is
@@ -875,6 +880,107 @@ public static class DomBindings
             w.Set("acceptCertRisk", fn);
     }
 
+    /// <summary>Scheme, host and port of where each document was loaded from
+    /// (DocumentUrl, so &lt;base&gt; cannot fake it). Unknown means no.</summary>
+    private static bool SameOrigin(DomDocument? a, DomDocument? b)
+    {
+        var x = a?.DocumentUrl;
+        var y = b?.DocumentUrl;
+        if (x == null || y == null ||
+            !x.Scheme.Equals(y.Scheme, StringComparison.OrdinalIgnoreCase))
+            return false;
+        // Local framesets routinely keep their pages in subfolders.
+        if (x.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return (x.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) ||
+                x.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) &&
+               string.Equals(x.Host, y.Host, StringComparison.OrdinalIgnoreCase) &&
+               x.Port == y.Port;
+    }
+
+    /// <summary>The window a frame script gets for parent or top: the real one
+    /// for its own origin, otherwise one that can only be navigated.</summary>
+    private static JsObject? VisibleWindow(JsScope scope, DomDocument? doc,
+        DocumentBindingsState? state, JsObject? real,
+        Func<(DomDocument? Document, JsInterpreter? Interpreter)>? realm)
+    {
+        if (real == null || realm == null || state == null)
+            return real;
+        var (targetDocument, targetInterpreter) = realm();
+        if (SameOrigin(doc, targetDocument))
+            return real;
+        if (state.CrossOriginWindows.TryGetValue(real, out var cached))
+            return cached;
+
+        void Navigate(string url)
+        {
+            // Relative URLs belong to the calling page, not the target.
+            try { url = Retro96.Engine.Render.ImageCache.ResolveUrl(url, doc?.BaseUrl?.ToAbsolute()); }
+            catch { /* navigate to the URL as written */ }
+            targetInterpreter?.Navigate(url);
+        }
+
+        var location = new CrossOriginLocation(Navigate);
+        location.Properties["replace"] = Fn(scope, "replace", (self, args) =>
+        {
+            if (args.Length > 0) Navigate(args[0].ToJsString());
+            return JsValue.Undefined;
+        });
+        var window = new CrossOriginWindow(location, Navigate);
+        state.CrossOriginWindows[real] = window;
+
+        window.Properties["window"] = JsValue.FromObject(window);
+        window.Properties["self"] = JsValue.FromObject(window);
+        window.Properties["parent"] = JsValue.FromObject(window);
+        window.Properties["top"] = JsValue.FromObject(window);
+        window.Properties["focus"] = Fn(scope, "focus", (self, args) => JsValue.Undefined);
+        window.Properties["blur"] = Fn(scope, "blur", (self, args) => JsValue.Undefined);
+        return window;
+    }
+
+    /// <summary>Another origin's window: no document, variables or functions.</summary>
+    private sealed class CrossOriginWindow : JsObject
+    {
+        private readonly JsObject _location;
+        private readonly Action<string> _navigate;
+
+        public CrossOriginWindow(JsObject location, Action<string> navigate)
+        {
+            Class = "Window";
+            _location = location;
+            _navigate = navigate;
+        }
+
+        public override JsValue Get(string name) =>
+            name == "location" ? JsValue.FromObject(_location)
+            : Properties.TryGetValue(name, out var value) ? value : JsValue.Undefined;
+
+        public override void Set(string name, JsValue value)
+        {
+            if (name != "location") return;
+            // top.location = self.location passes the object, not a string.
+            _navigate(value.Type == JsType.Object
+                ? value.GetObjectOrFunction().Get("href").ToJsString()
+                : value.ToJsString());
+        }
+    }
+
+    /// <summary>Another origin's location: it can be set but not read.</summary>
+    private sealed class CrossOriginLocation : JsObject
+    {
+        private readonly Action<string> _navigate;
+
+        public CrossOriginLocation(Action<string> navigate) => _navigate = navigate;
+
+        public override JsValue Get(string name) =>
+            name == "replace" && Properties.TryGetValue(name, out var value) ? value : JsValue.Undefined;
+
+        public override void Set(string name, JsValue value)
+        {
+            if (name == "href") _navigate(value.ToJsString());
+        }
+    }
+
     private static JsValue Fn(JsScope scope, string name,
                               Func<JsValue, JsValue[], JsValue> impl) =>
         JsValue.FromFunction(new JsFunction(impl, scope, name));
@@ -1193,8 +1299,10 @@ public static class DomBindings
         // Frame-ish self references
         w.Set("window", JsValue.FromObject(w));
         w.Set("self", JsValue.FromObject(w));
-        w.Set("top", JsValue.FromObject(state?.TopWindowObject ?? w));
-        w.Set("parent", JsValue.FromObject(state?.ParentWindowObject ?? w));
+        w.Set("top", JsValue.FromObject(
+            VisibleWindow(scope, doc, state, state?.TopWindowObject, state?.TopRealm) ?? w));
+        w.Set("parent", JsValue.FromObject(
+            VisibleWindow(scope, doc, state, state?.ParentWindowObject, state?.ParentRealm) ?? w));
 
         // Event handler slots (fired by the shell) — seeded once; a
         // re-registration must keep what a previous script assigned
@@ -3173,8 +3281,8 @@ public static class DomBindings
         /// store already uses); http(s) compares scheme/host/port.</summary>
         private bool SameOriginWith(DomDocument frameDoc)
         {
-            var parentUrl = _element.OwnerDocument()?.BaseUrl;
-            var childUrl = frameDoc.BaseUrl;
+            var parentUrl = _element.OwnerDocument()?.DocumentUrl;
+            var childUrl = frameDoc.DocumentUrl;
             if (parentUrl == null || childUrl == null)
                 return false;   // unknown origin -> blocked
             if (parentUrl.Scheme.Equals("file", StringComparison.OrdinalIgnoreCase))

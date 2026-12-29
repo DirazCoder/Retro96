@@ -646,6 +646,8 @@ public partial class Form1 : Form
         _canvas.BackRequested += NavigateBack;
         _canvas.FrameReloadRequested += view => OnUiThread(() => ReloadFrame(view));
         _canvas.FrameSourceApplier = ApplyFrameSourceAsync;
+        _canvas.ScriptNavigationAllowed = url =>
+            ScriptMayNavigate(url, _canvas.PageDocument?.BaseUrl?.ToAbsolute());
         _canvas.FileNavigationBlocked += () => OnUiThread(ReportFileBlocked);
         _canvas.ForwardRequested += NavigateForward;
         _canvas.ReloadRequested += Reload;
@@ -2479,6 +2481,12 @@ public partial class Form1 : Form
             Canvas = _canvas,
             TopWindowObject = view.TopWindowObject,
             ParentWindowObject = view.ParentWindowObject,
+            // Top-level page unless the frame sits inside another frame.
+            ParentRealm = () =>
+                _canvas.TryFindFrameHost(view, out var host, out _) && host != null
+                    ? (host.Document, host.Interpreter)
+                    : (_canvas.PageDocument, _jsInterpreter),
+            TopRealm = () => (_canvas.PageDocument, _jsInterpreter),
             LastModified = DocumentBindingsState.ResolveLastModified(view.Document?.BaseUrl),
             Referrer = "",
             EmbeddedScriptInfoResolver = _canvas.EmbeddedScriptInfoResolver,
@@ -2776,6 +2784,8 @@ public partial class Form1 : Form
                 if (result is HttpSuccess s && s.StatusCode == 200)
                 {
                     string html = DecodeBody(s);
+                    if (s.EffectiveUrl.Length > 0)
+                        parsed = ParsedUrl.Parse(s.EffectiveUrl);
                     var doc = HtmlParser.Parse(html, parsed, _cookieStore,
                         BrowserRuntime.ScriptingEnabled
                             ? (fdoc, scriptSrc, isVbScript) => RunFrameScript(fdoc, scriptSrc, isVbScript, interpreter, state)
@@ -3643,7 +3653,8 @@ public partial class Form1 : Form
     private Task ApplyMultipartResponseToFrameAsync(
         BrowserCanvas.FrameView view, HttpSuccess response, ParsedUrl responseUrl,
         CancellationToken ct) =>
-        InstallFrameHtmlAsync(view, DecodeBody(response), responseUrl,
+        InstallFrameHtmlAsync(view, DecodeBody(response),
+            response.EffectiveUrl.Length > 0 ? ParsedUrl.Parse(response.EffectiveUrl) : responseUrl,
             response.EffectiveUrl.Length > 0 ? response.EffectiveUrl : responseUrl.ToAbsolute(),
             response.Headers.TryGetValue("link", out string? linkHeader) ? linkHeader : null, ct);
 

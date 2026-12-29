@@ -3176,11 +3176,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                     _frame.Navigate(value.ToStringVariant());
                     return true;
                 }
-                if (_canvas.FindForm() is Form1 f)
-                {
-                    f.NavigateTo(value.ToStringVariant());
-                    return true;
-                }
+                _canvas.NavigateTo(value.ToStringVariant());
+                return true;
             }
             return false;
         }
@@ -3203,8 +3200,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 case "replace":
                     if (args.Length > 0 && _frame != null)
                         _frame.Navigate(args[0].ToStringVariant());
-                    else if (args.Length > 0 && _canvas.FindForm() is Form1 f2)
-                        f2.NavigateTo(args[0].ToStringVariant());
+                    else if (args.Length > 0)
+                        _canvas.NavigateTo(args[0].ToStringVariant());
                     return true;
             }
             return false;
@@ -15375,6 +15372,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
     }
 
     public event Action? FileNavigationBlocked;
+    public Func<string, bool>? ScriptNavigationAllowed;
 
     private void NavigateWithTarget(string absUrl, string? target, FrameView? sourceFrame,
                                     DomDocument initiator)
@@ -17570,8 +17568,20 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         StatusChanged?.Invoke(text);
     }
 
-    public void NavigateTo(string url) => NavigateRequested?.Invoke(url);
-    public void NavigateToReplace(string url) => NavigateRequested?.Invoke(url);
+    public void NavigateTo(string url)
+    {
+        if (ScriptNavigationAllowed?.Invoke(url) == false)
+            FileNavigationBlocked?.Invoke();
+        else
+            NavigateRequested?.Invoke(url);
+    }
+    public void NavigateToReplace(string url)
+    {
+        if (ScriptNavigationAllowed?.Invoke(url) == false)
+            FileNavigationBlocked?.Invoke();
+        else
+            NavigateRequested?.Invoke(url);
+    }
     public void OpenNewWindow(string url) => NewWindowRequested?.Invoke(url);
 
     public event Action<string>? NewWindowRequested;
