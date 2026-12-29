@@ -3936,7 +3936,9 @@ public class Renderer : IDisposable
         int state = g.Save();
         try
         {
-            g.SetClip(clip, SKClipOperation.Intersect);
+            // A 1px corner is one pixel on the miter, which both aliased clips
+            // can reject. Let the sides overlap there instead.
+            if (w > 1) g.SetClip(clip, SKClipOperation.Intersect);
 
             if (style is BorderStyleValue.Inset or BorderStyleValue.Outset)
             {
