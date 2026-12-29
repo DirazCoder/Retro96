@@ -5150,7 +5150,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             var rect = new RectangleF(box.X, box.Y,
                 Math.Max(0f, box.Width), Math.Max(0f, box.Height));
             int state = canvas.Save();
-            canvas.ClipRect(SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height));
+            canvas.ClipRect(FrameContentClip(rect, child.FrameBorder));
             canvas.Translate(rect.X - child.Scroll.X, rect.Y - child.Scroll.Y);
             RecordFrameTree(canvas, child, depth + 1);
             canvas.RestoreToCount(state);
@@ -5823,7 +5823,9 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             canvas.ClipRect(SKRect.Create(visible.X, visible.Y, visible.Width, visible.Height), SKClipOperation.Intersect);
             canvas.Translate(destRect.X, destRect.Y);
-            canvas.ClipRect(SKRect.Create(0, 0, frameBox.Width, frameBox.Height), SKClipOperation.Intersect);
+            canvas.ClipRect(FrameContentClip(
+                new RectangleF(0f, 0f, frameBox.Width, frameBox.Height), layer.HasBorder),
+                SKClipOperation.Intersect);
             int contentState = canvas.Save();
             try
             {
@@ -7715,6 +7717,15 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         int first = Math.Min(a, b);
         int last = Math.Max(a, b);
         return fieldIndex >= first && fieldIndex <= last;
+    }
+
+    // The bottom and right border lines sit a pixel inside the box, so content
+    // clipped to the box itself shows through underneath them.
+    private static SKRect FrameContentClip(RectangleF rect, bool border)
+    {
+        float inset = border ? 2f : 0f;
+        return SKRect.Create(rect.X, rect.Y,
+            Math.Max(0f, rect.Width - inset), Math.Max(0f, rect.Height - inset));
     }
 
     private static void PaintFrameBorder(Graphics g, RectangleF rect)
