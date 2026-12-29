@@ -5644,9 +5644,40 @@ public static class DomBindings
                 : (style?.Top, style?.TopPercent);
             if (pixels is { } value) return value;
 
-            var containing = _element.Box?.Parent;
-            float basis = (side == "left" ? containing?.Width : containing?.Height) ?? 0f;
-            return (percent ?? 0f) / 100f * basis;
+            if (percent is { } share)
+            {
+                var containing = _element.Box?.Parent;
+                float basis = (side == "left" ? containing?.Width : containing?.Height) ?? 0f;
+                return share / 100f * basis;
+            }
+
+            return LaidOutOffset(side);
+        }
+
+        // Where layout actually put a layer that has no offset anywhere,
+        // measured from the enclosing layer, or the page if there isn't one.
+        private double LaidOutOffset(string side)
+        {
+            if (_element.OwnerDocument() is { } document)
+                _state.Canvas?.EnsureLayoutForDomRead(document);
+            if (_element.Box is not { } box) return 0;
+
+            float origin = 0f;
+            for (var ancestor = _element.Parent as DomElement;
+                 ancestor != null;
+                 ancestor = ancestor.Parent as DomElement)
+            {
+                if (ancestor.Style?.Position is null or Css.PositionValue.Static ||
+                    ancestor.Box is not { } parentLayer)
+                    continue;
+                origin = side == "left"
+                    ? parentLayer.X + parentLayer.BorderLeft
+                    : parentLayer.Y + parentLayer.BorderTop;
+                break;
+            }
+
+            float edge = side == "left" ? box.X - box.MarginLeft : box.Y - box.MarginTop;
+            return Math.Round(edge - origin);
         }
 
         private int StackLevel => StyleDecls().TryGetValue("z-index", out var z)
