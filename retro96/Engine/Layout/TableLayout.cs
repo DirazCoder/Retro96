@@ -570,16 +570,17 @@ public static class TableLayout
             }
         }
 
-        // Table HEIGHT attribute — distribute surplus evenly over rows
+        // Table HEIGHT attribute: taller rows take more of the surplus, as in other browsers.
         float naturalGrid = nRows > 0
             ? rowH.Sum() + cellSpacingY * (nRows - 1)
             : 0f;
         float tableHAttr = GetPx(tableElem, "height", 0f);
         if (tableHAttr > naturalGrid + tableFrameHeight + 2f * cellSpacingY && nRows > 0)
         {
-            float extra = (tableHAttr - naturalGrid - tableFrameHeight - 2f * cellSpacingY) / nRows;
+            float surplus = tableHAttr - naturalGrid - tableFrameHeight - 2f * cellSpacingY;
+            float contentH = rowH.Sum();
             for (int r = 0; r < nRows; r++)
-                rowH[r] += extra;
+                rowH[r] += contentH > 0f ? surplus * (rowH[r] / contentH) : surplus / nRows;
         }
 
         if (fixedLayout)
