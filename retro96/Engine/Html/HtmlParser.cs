@@ -310,6 +310,11 @@ public static class HtmlParser
                     PopUpTo(name, extraStop: "ul ol dir menu");
                     break;
 
+                case "rt":
+                case "rp":
+                    PopUpTo("rt", "rp", stop: "ruby");
+                    break;
+
                 case "dt":
                 case "dd":
                     PopUpTo("dt", "dd", stop: "dl");

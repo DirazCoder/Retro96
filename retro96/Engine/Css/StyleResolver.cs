@@ -1637,9 +1637,8 @@ public static class StyleResolver
                 };
                 break;
 
-            // Ruby (IE5, §14a): ruby text renders inline after the base
-            // at half size; rp fallback punctuation is hidden because
-            // ruby IS supported.
+            // Ruby (IE5, §14a): InlineLayout stacks the half-size rt over its
+            // base, so the rp fallback punctuation is hidden.
             case "ruby":
                 style.Display = DisplayValue.Inline;
                 break;
