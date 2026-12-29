@@ -13056,6 +13056,10 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         if (textBoxes.Count == 0 && IsSelectionEligibleBox(word))
             textBoxes.Add(word);
 
+        // Painting looks both endpoints up among range boxes, which skip bare
+        // whitespace. A line opening with the space after an <img> bullet would
+        // otherwise be selected but never highlighted.
+        textBoxes.RemoveAll(b => !IsSelectionRangeBox(b));
         if (textBoxes.Count == 0) return;
 
         _selAnchor = textBoxes[0];
