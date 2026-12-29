@@ -2427,7 +2427,14 @@ public static class LayoutEngine
         if (total <= 0f) return;
         float sum = 0f;
         foreach (var s in sizes) sum += s;
-        if (sum > total + 0.5f && sum > 0f)
+        if (sum <= 0f)
+        {
+            for (int i = 0; i < sizes.Count; i++)
+                sizes[i] = total / sizes.Count;
+        }
+        // Framesets always fill their area: shrink oversized tracks and
+        // stretch undersized ones (e.g. cols="25%,25%").
+        else if (MathF.Abs(sum - total) > 0.5f)
         {
             float scale = total / sum;
             for (int i = 0; i < sizes.Count; i++)

@@ -797,6 +797,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         public FrameScrollMode ScrollMode = FrameScrollMode.Auto;
         public bool ScrollingEnabled = true;
         public bool FrameBorder = true;
+        /// <summary>Bumped per navigation so a slower, older load is discarded.</summary>
+        public long LoadSequence;
         public bool NoResize;
         public int MarginWidth = -1;
         public int MarginHeight = -1;

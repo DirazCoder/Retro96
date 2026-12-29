@@ -2266,6 +2266,20 @@ public partial class Form1 : Form
             _ => BrowserCanvas.FrameScrollMode.Auto
         };
 
+    /// <summary>FRAMEBORDER on the frame, else inherited from an enclosing
+    /// frameset. Both "0" and "no" turn it off.</summary>
+    private static bool HasFrameBorder(DomElement frameElem)
+    {
+        for (DomElement? e = frameElem; e != null; e = e.Parent as DomElement)
+        {
+            if (e != frameElem && e.TagName != "frameset") break;
+            string? value = e.GetAttr("frameborder")?.Trim();
+            if (!string.IsNullOrEmpty(value))
+                return value != "0" && !value.Equals("no", StringComparison.OrdinalIgnoreCase);
+        }
+        return true;
+    }
+
     private FrameContent ApplyFramePresentation(DomElement frameElem, FrameContent content,
                                                 int frameW, int frameH)
     {
@@ -2315,7 +2329,7 @@ public partial class Form1 : Form
                 ScrollMode = ParseFrameScrollMode(frameElem.GetAttrOrDefault("scrolling", "auto")),
                 ScrollingEnabled = !frameElem.GetAttrOrDefault("scrolling", "auto")
                     .Equals("no", StringComparison.OrdinalIgnoreCase),
-                FrameBorder = frameElem.GetAttrOrDefault("frameborder", "1") != "0",
+                FrameBorder = HasFrameBorder(frameElem),
                 NoResize = frameElem.HasAttr("noresize"),
                 MarginWidth = frameElem.GetAttrInt("marginwidth", -1),
                 MarginHeight = frameElem.GetAttrInt("marginheight", -1)
@@ -2327,6 +2341,7 @@ public partial class Form1 : Form
             // frames used to be parsed with NO scripting at all.
             ConfigureFrameWindowHierarchy(view, parentView);
             var (frameInterpreter, frameState) = CreateFrameContext(view);
+            long seq = view.LoadSequence;
 
             try
             {
@@ -2357,7 +2372,7 @@ public partial class Form1 : Form
                     BrowserRuntime.ScriptingEnabled && BrowserRuntime.ExternalScriptsEnabled
                         ? LoadExternalScript : null,
                     FetchStylesheetsAsync);
-                if (gen != _navGeneration) return;
+                if (gen != _navGeneration || seq != view.LoadSequence) return;
 
                 if (content != null)
                 {
@@ -2582,7 +2597,7 @@ public partial class Form1 : Form
 
         await PrefetchImagesAsync(content.Document, baseUrl,
             CancellationToken.None, reflowWhenLoaded: false, gen);
-        if (gen != _navGeneration) return;
+        if (gen != _navGeneration || !ReferenceEquals(view.Document, content.Document)) return;
 
         bool changed = false;
         foreach (var elem in content.Document.ElementDescendants()
@@ -2671,11 +2686,21 @@ public partial class Form1 : Form
             if (!_canvas.TryFindFrameHost(view, out var parentView, out var frameBox) || frameBox == null)
                 return;
 
+            long seq = ++view.LoadSequence;
             ConfigureFrameWindowHierarchy(view, parentView);
             var (interpreter, state) = CreateFrameContext(view);
             int frameW = Math.Max(1, (int)frameBox.Width);
             int frameH = Math.Max(1, (int)frameBox.Height);
-            string baseUrl = string.IsNullOrWhiteSpace(view.Url) ? url : view.Url;
+            // Never use the requested URL as its own base: a blank frame on a
+            // web page would then pass the file: access check.
+            string parentUrl = (parentView?.Document ?? _canvas.PageDocument)?
+                .BaseUrl?.ToAbsolute() ?? "about:blank";
+            string baseUrl = string.IsNullOrWhiteSpace(view.Url) ? parentUrl : view.Url;
+            // A refused file: load leaves the frame showing that file: URL, so
+            // the containing page has to be local too.
+            if (url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) &&
+                !parentUrl.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+                baseUrl = parentUrl;
 
             FrameContent? content = null;
             if (postData == null)
@@ -2716,6 +2741,8 @@ public partial class Form1 : Form
                 }
             }
 
+            if (seq != view.LoadSequence) return;
+
             if (gen != _navGeneration || content == null)
             {
                 if (gen == _navGeneration)
@@ -2749,6 +2776,7 @@ public partial class Form1 : Form
             // navigations must do the same or pages such as 1996-corporate
             // and frames-main#geometry appear blank inside the target frame.
             await LoadFrameLevelAsync(content.Document, content.RootBox, view, gen);
+            if (seq != view.LoadSequence) return;
 
             // Targeted frame navigation may include a fragment, e.g.
             // frames-main.html#geometry or #help.  The frame document itself
