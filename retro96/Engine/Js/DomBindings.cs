@@ -5633,6 +5633,24 @@ public static class DomBindings
 
         private double ReadPx(string property) => PxOf(StyleDecls().TryGetValue(property, out var raw) ? raw : null);
 
+        // A layer nobody has moved yet keeps its position in the stylesheet,
+        // not in the inline style.
+        private double ReadOffset(Dictionary<string, string> decls, string side)
+        {
+            if (decls.TryGetValue(side, out var raw) && !raw.TrimEnd().EndsWith('%'))
+                return PxOf(raw);
+
+            var style = _element.Style;
+            var (pixels, percent) = side == "left"
+                ? (style?.Left, style?.LeftPercent)
+                : (style?.Top, style?.TopPercent);
+            if (pixels is { } value) return value;
+
+            var containing = _element.Box?.Parent;
+            float basis = (side == "left" ? containing?.Width : containing?.Height) ?? 0f;
+            return (percent ?? 0f) / 100f * basis;
+        }
+
         private int StackLevel => StyleDecls().TryGetValue("z-index", out var z)
             ? (int)PxOf(z)
             : _element.Style?.ZIndex ?? 0;
@@ -5752,8 +5770,9 @@ public static class DomBindings
         {
             switch (name)
             {
-                case "left": return JsValue.From(ReadPx("left"));
-                case "top": return JsValue.From(ReadPx("top"));
+                case "left":
+                case "top":
+                    return JsValue.From(ReadOffset(StyleDecls(), name));
                 case "zIndex":
                     return JsValue.From(StackLevel);
                 case "visibility":
@@ -5797,8 +5816,11 @@ public static class DomBindings
                         cachedClip.Type == JsType.Object)
                         return cachedClip;
                     var clip = new LayerClipObject { Class = "LayerClip" };
-                    double width = _element.Box?.BorderRect.Width ?? _element.Style?.Width ?? 0;
-                    double height = _element.Box?.BorderRect.Height ?? _element.Style?.Height ?? 0;
+                    // NS4 dealt in whole pixels; snapped borders leave fractions.
+                    double width = Math.Round(
+                        _element.Box?.BorderRect.Width ?? _element.Style?.Width ?? 0);
+                    double height = Math.Round(
+                        _element.Box?.BorderRect.Height ?? _element.Style?.Height ?? 0);
                     string? raw = StyleDecls().TryGetValue("clip", out var c) ? c : null;
                     clip.Set("left", JsValue.From(0));
                     clip.Set("top", JsValue.From(0));
@@ -5842,8 +5864,8 @@ public static class DomBindings
                         double dy = args.Length > 1 ? args[1].ToNumber() : 0;
                         WriteStyle(d =>
                         {
-                            double x = PxOf(d.TryGetValue("left", out var l) ? l : null) + dx;
-                            double y = PxOf(d.TryGetValue("top", out var t) ? t : null) + dy;
+                            double x = ReadOffset(d, "left") + dx;
+                            double y = ReadOffset(d, "top") + dy;
                             d["left"] = x.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "px";
                             d["top"] = y.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture) + "px";
                         });
