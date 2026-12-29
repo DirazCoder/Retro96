@@ -8967,7 +8967,16 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // Ordinary wheel scrolling is completely independent of the temporary
         // gesture. In particular, do NOT commit/promote gesture scale here: doing
         // so makes a later toolbar click appear to inherit the gesture zoom.
+        _inputModifiers = Control.ModifierKeys;
         var pointer = PointToClient(Cursor.Position);
+        base.OnMouseWheel(e);
+        // Routing the wheel walks the box tree, which only the engine thread
+        // may touch: a relayout can clear Children in the middle of the walk.
+        RunOnEngine(() => RunMouseWheelBatch(e, pointer));
+    }
+
+    private void RunMouseWheelBatch(MouseEventArgs e, System.Drawing.Point pointer)
+    {
         float px = pointer.X / EffectiveZoom + PaintScrollX;
         float py = pointer.Y / EffectiveZoom + PaintScrollY;
         if (_focusedInput?.TagName == "textarea" &&
@@ -8990,12 +8999,11 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
                 int delta = e.Delta > 0 ? -3 : 3;
                 _textareaScrollLine = Math.Clamp(_textareaScrollLine + delta, 0, maxLine);
                 PersistFocusedTextareaScrollState();
-                Invalidate();
+                InvalidateFromBatch();
                 return;
             }
         }
 
-        base.OnMouseWheel(e);
         if (_focusedEmbeddedElement != null && TryGetEmbeddedBox(_focusedEmbeddedElement, out var feb) &&
             feb.HitTest(px, py))
         {
@@ -9035,9 +9043,8 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             CloseMenusOnScroll();
             if (!TryScrollSelectionBox(step))
                 ScrollBy(0f, step * 2f);
-            var held = PointToClient(Cursor.Position);
-            OnMouseMove(new MouseEventArgs(MouseButtons.Left, 0, held.X, held.Y, 0));
-            Invalidate();
+            RunMouseMoveBatch(new MouseEventArgs(MouseButtons.None, 0, pointer.X, pointer.Y, 0));
+            InvalidateFromBatch();
             return;
         }
 
@@ -9049,7 +9056,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         {
             ScrollOverflowViaFrame(x, y, e.Delta, sideways);
             CloseMenusOnScroll();
-            Invalidate();
+            InvalidateFromBatch();
             return;
         }
 
@@ -9098,7 +9105,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
         // engine side so the next publish keeps the user's position instead
         // of snapping back to the pre-wheel offset.
         _scrollSync.PostUiOffset(_publisher.CurrentVersion, _scrollOffset.X, _scrollOffset.Y);
-        Invalidate();
+        InvalidateFromBatch();
     }
 
     // ── Dragging the scrollbars of overflow:auto/scroll boxes ────────────
