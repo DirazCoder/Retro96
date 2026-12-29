@@ -401,7 +401,8 @@ public sealed class Font : IDisposable
             SkFont.SkewX = -0.20f;
 
         var m = SkFont.Metrics;
-        _ascent = -m.Ascent;
+        // Chromium snaps the baseline to a whole pixel.
+        _ascent = MathF.Round(-m.Ascent);
         _lineHeight = m.Descent - m.Ascent + m.Leading;
     }
 
