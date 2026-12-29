@@ -71,7 +71,7 @@ public static class TableLayout
             ? 0f
             : Math.Max(0f, GetPx(tableElem, "cellpadding", 1f));   // NN default 1
         // With RULES the frame comes from the computed style, which may be hidden.
-        bool hasRules = tableElem != null && StyleResolver.HasTableRules(tableElem);
+        bool hasRules = StyleResolver.HasTableRules(tableElem);
         float borderWidth = isCssTable || hasRules ? 0f : ResolveBorderWidth(tableElem);
         float tableFrameLeft = tableBox.BorderLeft > 0f ? tableBox.BorderLeft : borderWidth;
         float tableFrameRight = tableBox.BorderRight > 0f ? tableBox.BorderRight : borderWidth;
