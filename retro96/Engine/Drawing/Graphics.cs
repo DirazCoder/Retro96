@@ -434,7 +434,7 @@ public sealed class Graphics : IDisposable
         int start = 0;
         float lineHeight = font.GetHeight();
         float bulletAdvance = Math.Max(1f, MeasureAdvance(font, "·"));
-        float diameter = Math.Clamp(lineHeight * 0.30f, 2.5f, 5.5f);
+        float diameter = Math.Max(2.5f, lineHeight * 0.22f);
         float centerY = baseline - font.AscentPx + lineHeight * 0.52f;
 
         for (int i = 0; i <= text.Length; i++)
