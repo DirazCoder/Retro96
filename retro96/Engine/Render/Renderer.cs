@@ -201,7 +201,9 @@ public class Renderer : IDisposable
         public void SetClip(Region region, SKClipOperation operation = SKClipOperation.Intersect)
         {
             if (region == null) throw new ArgumentNullException(nameof(region));
-            Canvas.ClipPath(region.Path, operation, antialias: true);
+            // Aliased on purpose: two antialiased clips sharing a miter each
+            // cover the diagonal partially and the background shows through.
+            Canvas.ClipPath(region.Path, operation, antialias: false);
         }
 
         public void FillRectangle(SKPaint paint, RectangleF rect) =>
