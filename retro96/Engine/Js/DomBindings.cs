@@ -5631,8 +5631,6 @@ public static class DomBindings
                 System.Globalization.CultureInfo.InvariantCulture, out double n) ? n : 0;
         }
 
-        private double ReadPx(string property) => PxOf(StyleDecls().TryGetValue(property, out var raw) ? raw : null);
-
         // A layer nobody has moved yet keeps its position in the stylesheet,
         // not in the inline style.
         private double ReadOffset(Dictionary<string, string> decls, string side)
