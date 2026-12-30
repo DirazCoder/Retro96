@@ -3156,7 +3156,7 @@ public class Renderer : IDisposable
     {
         for (DomElement? e = cell; e != null; e = e.Parent as DomElement)
         {
-            if (ParseHtmlColor(e.GetAttr("bordercolor")) != Color.Empty) return true;
+            if (e.GetAttr("bordercolor") is { } value && ParseHtmlColor(value) != Color.Empty) return true;
             if (e.TagName == "table") break;
         }
         return false;
