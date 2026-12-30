@@ -1696,6 +1696,13 @@ public static class TableLayout
     private static float MeasureMin(LayoutBox box, bool includePercentageWidth = false,
         bool includeOwnWidth = true)
     {
+        // A sideways marquee scrolls its content inside whatever width it gets, so the
+        // text must not stretch the table around it even though it never wraps.
+        if (box.Element?.TagName == "marquee" &&
+            box.Element.GetAttrOrDefault("direction", "left").Trim().ToLowerInvariant()
+                is not ("up" or "down"))
+            return includeOwnWidth ? MeasureSpecifiedOuterWidth(box, includePercentageWidth) : 0f;
+
         // Nowrap content has no break points, so its narrowest is its unwrapped width.
         if (box.BoxType != BoxType.Table && box.Element?.Style?.WhiteSpace == WhiteSpaceValue.Nowrap)
             return MeasurePref(box, includePercentageWidth, includeOwnWidth);
