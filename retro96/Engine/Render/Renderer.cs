@@ -2971,6 +2971,7 @@ public class Renderer : IDisposable
 
         bool isTableCell = elem.TagName is "td" or "th";
         Color localBackground = ResolveLocalBackground(elem, Color.White);
+        bool exactColor = isTableCell && HasCellBorderColor(elem);
         var borderRect = GetTableGridBorderRect(box);
         bool sunken = isTableCell && IsInBevelledTable(box);
         BorderStyleValue CellStyle(BorderStyleValue side, bool authored) =>
@@ -2983,13 +2984,13 @@ public class Renderer : IDisposable
         // Paint from the box's layout-resolved widths — they include HTML
         // border attributes the CSS style may know nothing about.
         Color topColor = BorderColorFor(BorderColorOrBlack(style.BorderTopColor),
-            topStyle, style.OwnBorderTopStyle, isTableCell, localBackground);
+            topStyle, style.OwnBorderTopStyle, isTableCell, localBackground, exactColor);
         Color rightColor = BorderColorFor(BorderColorOrBlack(style.BorderRightColor),
-            rightStyle, style.OwnBorderRightStyle, isTableCell, localBackground);
+            rightStyle, style.OwnBorderRightStyle, isTableCell, localBackground, exactColor);
         Color bottomColor = BorderColorFor(BorderColorOrBlack(style.BorderBottomColor),
-            bottomStyle, style.OwnBorderBottomStyle, isTableCell, localBackground);
+            bottomStyle, style.OwnBorderBottomStyle, isTableCell, localBackground, exactColor);
         Color leftColor = BorderColorFor(BorderColorOrBlack(style.BorderLeftColor),
-            leftStyle, style.OwnBorderLeftStyle, isTableCell, localBackground);
+            leftStyle, style.OwnBorderLeftStyle, isTableCell, localBackground, exactColor);
 
         if (box.BorderTop >= 3f &&
             box.BorderTop.Equals(box.BorderRight) &&
@@ -3129,8 +3130,11 @@ public class Renderer : IDisposable
     /// Keep that default and adapt bevel and attribute borders that are too
     /// close to their local background.</summary>
     private static Color BorderColorFor(Color cssColor, BorderStyleValue borderStyle,
-        bool authoredStyle, bool isTableCell, Color background)
+        bool authoredStyle, bool isTableCell, Color background, bool exactColor = false)
     {
+        // BORDERCOLOR is taken literally, even black or the same as the background.
+        if (exactColor) return cssColor;
+
         // Flat CSS borders keep the authored colour, however faint. The
         // contrast boost is for bevels and HTML attribute borders.
         if (authoredStyle && borderStyle is BorderStyleValue.Solid or BorderStyleValue.Dashed
@@ -3145,6 +3149,17 @@ public class Renderer : IDisposable
             ? color
             : EnsureBevelContrast(color, background,
                 preferLighter: RelativeLuminance(color) >= RelativeLuminance(background));
+    }
+
+    // Cells take BORDERCOLOR from themselves, their row or their own table.
+    private static bool HasCellBorderColor(DomElement cell)
+    {
+        for (DomElement? e = cell; e != null; e = e.Parent as DomElement)
+        {
+            if (ParseHtmlColor(e.GetAttr("bordercolor")) != Color.Empty) return true;
+            if (e.TagName == "table") break;
+        }
+        return false;
     }
 
     /// <summary>An unset border colour paints black (an Empty colour makes an invisible pen).</summary>
