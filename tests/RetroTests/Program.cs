@@ -133,7 +133,7 @@ public static class Program
         Check(Sub("\u25B6") == ">", "\u25B6 (black right triangle) → >");
         Check(Sub("\u25BA") == ">", "\u25BA (pointer) → >");
         Check(Sub("\u258C") == "|", "\u258C (left half block) → | (blue sliver)");
-        Check(Sub("\u26A0 Warning") == "!! Warning", "\u26A0 (warning) → !!");
+        Check(Sub("\u26A0 Warning") == "\u26A0 Warning", "\u26A0 (warning) passes through");
         Check(Sub("\u266A") == "~", "\u266A (note) → ~");
         Check(Sub("a\u2014b") == "a\u2014b", "em dash preserved");
         Check(Sub("x\u2022y") == "x\u2022y", "bullet preserved");

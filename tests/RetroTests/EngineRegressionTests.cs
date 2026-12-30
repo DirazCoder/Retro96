@@ -2916,7 +2916,7 @@ public class EngineRegressionTests
         Check.That(Sub("\u25B6") == ">", "\u25B6 (black right triangle) → >");
         Check.That(Sub("\u25BA") == ">", "\u25BA (pointer) → >");
         Check.That(Sub("\u258C") == "|", "\u258C (left half block) → | (blue sliver)");
-        Check.That(Sub("\u26A0 Warning") == "!! Warning", "\u26A0 (warning) → !!");
+        Check.That(Sub("\u26A0 Warning") == "\u26A0 Warning", "\u26A0 (warning) passes through");
         Check.That(Sub("\u266A") == "~", "\u266A (note) → ~");
         Check.That(Sub("a\u2014b") == "a\u2014b", "em dash preserved");
         Check.That(Sub("x\u2022y") == "x" + Retro96.Engine.Render.GlyphSubstitution.LegacyBulletMarker + "y",

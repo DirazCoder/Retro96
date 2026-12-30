@@ -285,7 +285,7 @@ public static class StyleResolver
     private static bool IsPaintOnlyHoverProperty(string property) =>
         property.Trim().ToLowerInvariant() is
             "color" or "background" or "background-color" or "background-image" or
-            "background-repeat" or "background-position" or "background-attachment" or
+            "background-repeat" or "background-position" or "background-size" or "background-attachment" or
             "text-decoration" or "text-shadow" or "cursor" or "outline" or
             "outline-color" or "outline-style" or "outline-width" or
             "border-color" or "border-top-color" or "border-right-color" or

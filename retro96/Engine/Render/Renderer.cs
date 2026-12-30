@@ -757,11 +757,15 @@ public class Renderer : IDisposable
     private void PaintBodyBackgroundImage(DomDocument? doc,
         ImageCache images, SkiaRenderContext g, float w, float h)
     {
-        if (!BrowserRuntime.ImagesEnabled ||
-            BrowserRuntime.Settings.BackgroundMode == BackgroundMode.Force) return;
+        if (BrowserRuntime.Settings.BackgroundMode == BackgroundMode.Force) return;
 
         var source = ResolveCanvasBackgroundElement(doc);
         if (source == null) return;
+
+        // Gradients need no download, so the image setting does not apply.
+        if (source.Style != null)
+            GradientPainter.Paint(g.Canvas, SKRect.Create(0, 0, w, h), source.Style);
+        if (!BrowserRuntime.ImagesEnabled) return;
 
         string? bgAttr = source.GetAttr("background");
         string? bgImg = !string.IsNullOrEmpty(bgAttr) ? bgAttr
@@ -801,7 +805,8 @@ public class Renderer : IDisposable
                rootStyle.BackgroundColor != Color.Transparent &&
               rootStyle.BackgroundColor != Color.Empty ||
               !string.IsNullOrEmpty(rootStyle.BackgroundImage) &&
-              rootStyle.BackgroundImage != "none")));
+              rootStyle.BackgroundImage != "none" ||
+              rootStyle.BackgroundGradient != null)));
         if (rootHasBackground)
             return root;
 
@@ -1301,7 +1306,8 @@ public class Renderer : IDisposable
             positions.TryAdd(child, position);
             var style = child.Element?.Style ?? child.StyleOverride;
             if (style != null &&
-                (style.BackgroundColor.A != 0 || !string.IsNullOrEmpty(style.BackgroundImage)))
+                (style.BackgroundColor.A != 0 || !string.IsNullOrEmpty(style.BackgroundImage) ||
+                 style.BackgroundGradient != null))
                 backgrounds.Add((position, child.BorderRect));
             position++;
         }
@@ -1619,7 +1625,7 @@ public class Renderer : IDisposable
                 (style.Position != PositionValue.Static ||
                  style.Overflow != OverflowValue.Visible ||
                  style.Filters.Count > 0 || style.TransitionDuration > 0f ||
-                 !string.IsNullOrEmpty(style.BackgroundImage)))
+                 !string.IsNullOrEmpty(style.BackgroundImage) || style.BackgroundGradient != null))
                 return null;
 
             // A restyle hands the element a new style object.
@@ -1689,7 +1695,7 @@ public class Renderer : IDisposable
             // line; filling per word again paints over the previous glyphs.
             if (!(box.BoxType == BoxType.Inline && box.TextRun != null &&
                   box.Element is { } owner && IsFilledInline(owner) &&
-                  owner.Style!.BackgroundImage == null))
+                  owner.Style!.BackgroundImage == null && owner.Style.BackgroundGradient == null))
                 PaintBackground(g, box, images);
             PaintBorder(g, box);
             // CSS2 outline (Task 9) — drawn after the border, out of flow
@@ -2794,6 +2800,9 @@ public class Renderer : IDisposable
 
             g.FillRectangle(FillPaintFor(bg), rect.X, rect.Y, rect.Width, rect.Height);
         }
+
+        GradientPainter.Paint(g.Canvas,
+            SKRect.Create(rect.X, rect.Y, rect.Width, rect.Height), style);
 
         // Background image
         if (!BrowserRuntime.ImagesEnabled) return;

@@ -533,6 +533,7 @@ public sealed class CompositedPageCache : IDisposable
             if (style != null)
             {
                 key = key * 31 + style.BackgroundColor.GetHashCode();
+                key = key * 31 + (style.BackgroundGradient?.GetHashCode(StringComparison.Ordinal) ?? 0);
                 key = key * 31 + (int)style.Visibility;
                 key = key * 31 + style.Color.GetHashCode();
             }
@@ -568,6 +569,7 @@ public sealed class CompositedPageCache : IDisposable
             {
                 key = key * 31 + style.BackgroundColor.GetHashCode();
                 key = key * 31 + (style.BackgroundImage?.GetHashCode(StringComparison.Ordinal) ?? 0);
+                key = key * 31 + (style.BackgroundGradient?.GetHashCode(StringComparison.Ordinal) ?? 0);
                 key = key * 31 + (int)style.Visibility;
                 key = key * 31 + style.ZIndex;
                 key = key * 31 + (int)style.Position;

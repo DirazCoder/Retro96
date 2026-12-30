@@ -65,6 +65,10 @@ public class ComputedStyle
     public BackgroundRepeat BackgroundRepeat { get; set; } = BackgroundRepeat.Repeat;
     public bool BackgroundFixed { get; set; }
     public PointF BackgroundPosition { get; set; } = new PointF(0, 0);
+    // Raw CSS text, read only by GradientPainter.
+    public string? BackgroundGradient { get; set; }
+    public string? BackgroundSize { get; set; }
+    public string? BackgroundPositionList { get; set; }
     public float? BackgroundPositionXLength { get; set; }
     public float? BackgroundPositionYLength { get; set; }
 
@@ -420,10 +424,17 @@ public class ComputedStyle
                 if (TryParseColor(value, out var backgroundColor))
                 { BackgroundColor = backgroundColor; OwnBackground = true; }
                 break;
-            case "background-image": BackgroundImage = ParseUrl(value); break;
+            case "background-image":
+                BackgroundImage = ParseUrl(value);
+                BackgroundGradient = ParseGradient(value);
+                break;
+            case "background-size": BackgroundSize = value; break;
             case "background-repeat": BackgroundRepeat = ParseBackgroundRepeat(value); break;
             case "background-attachment": BackgroundFixed = value.Equals("fixed", StringComparison.OrdinalIgnoreCase); break;
-            case "background-position": ParseAndSetBackgroundPosition(value, lengthFontSize, viewportWidth); break;
+            case "background-position":
+                BackgroundPositionList = value;
+                ParseAndSetBackgroundPosition(value, lengthFontSize, viewportWidth);
+                break;
             case "background": ParseBackgroundShorthand(value, lengthFontSize, viewportWidth); OwnBackground = true; break;
 
             // === BOX MODEL ===
@@ -1043,7 +1054,7 @@ public class ComputedStyle
         return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
     }
 
-    private static bool TryParseColor(string value, out Color color)
+    internal static bool TryParseColor(string value, out Color color)
     {
         color = ParseColor(value, Color.Empty);
         return color != Color.Empty;
@@ -1420,6 +1431,9 @@ public class ComputedStyle
         return null;
     }
 
+    private static string? ParseGradient(string value) =>
+        value.Contains("-gradient(", StringComparison.OrdinalIgnoreCase) ? value.Trim() : null;
+
     private static BackgroundRepeat ParseBackgroundRepeat(string value)
     {
         return value.Trim().ToLowerInvariant() switch
@@ -1489,6 +1503,9 @@ public class ComputedStyle
         // CSS shorthand resets omitted subproperties to their initial values.
         BackgroundColor = Color.Transparent;
         BackgroundImage = null;
+        BackgroundGradient = null;
+        BackgroundSize = null;
+        BackgroundPositionList = null;
         BackgroundRepeat = BackgroundRepeat.Repeat;
         BackgroundFixed = false;
         BackgroundPosition = new PointF(0f, 0f);
@@ -1499,7 +1516,9 @@ public class ComputedStyle
         foreach (var part in SplitTopLevel(value))
         {
             var lower = part.ToLowerInvariant();
-            if (lower.StartsWith("url(") || lower == "none")
+            if (ParseGradient(part) is { } gradient)
+                BackgroundGradient = gradient;
+            else if (lower.StartsWith("url(") || lower == "none")
                 BackgroundImage = ParseUrl(part);
             else if (lower is "repeat" or "repeat-x" or "repeat-y" or "no-repeat")
                 BackgroundRepeat = ParseBackgroundRepeat(part);
@@ -2372,17 +2391,25 @@ public class ComputedStyle
 
             // === BACKGROUND ===
             case "background-color": BackgroundColor = parent.BackgroundColor; OwnBackground = true; break;
-            case "background-image": BackgroundImage = parent.BackgroundImage; break;
+            case "background-image":
+                BackgroundImage = parent.BackgroundImage;
+                BackgroundGradient = parent.BackgroundGradient;
+                break;
+            case "background-size": BackgroundSize = parent.BackgroundSize; break;
             case "background-repeat": BackgroundRepeat = parent.BackgroundRepeat; break;
             case "background-attachment": BackgroundFixed = parent.BackgroundFixed; break;
             case "background-position":
                 BackgroundPosition = parent.BackgroundPosition;
+                BackgroundPositionList = parent.BackgroundPositionList;
                 BackgroundPositionXLength = parent.BackgroundPositionXLength;
                 BackgroundPositionYLength = parent.BackgroundPositionYLength;
                 break;
             case "background":
                 BackgroundColor = parent.BackgroundColor; OwnBackground = true;
                 BackgroundImage = parent.BackgroundImage;
+                BackgroundGradient = parent.BackgroundGradient;
+                BackgroundSize = parent.BackgroundSize;
+                BackgroundPositionList = parent.BackgroundPositionList;
                 BackgroundRepeat = parent.BackgroundRepeat;
                 BackgroundFixed = parent.BackgroundFixed;
                 BackgroundPosition = parent.BackgroundPosition;

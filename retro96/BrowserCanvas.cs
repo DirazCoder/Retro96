@@ -2085,6 +2085,7 @@ public partial class BrowserCanvas : SKGLControl, IVbsScriptHost
             style.ZIndex != 0 ||
             style.BackgroundColor.A != 0 ||
             style.BackgroundImage != null ||
+            style.BackgroundGradient != null ||
             style.BorderTopWidth != 0 || style.BorderRightWidth != 0 ||
             style.BorderBottomWidth != 0 || style.BorderLeftWidth != 0 ||
             style.OutlineStyle != BorderStyleValue.None ||
