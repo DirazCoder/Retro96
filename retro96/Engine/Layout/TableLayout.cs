@@ -1766,6 +1766,8 @@ public static class TableLayout
         string? previousText = null;
         foreach (var child in box.Children)
         {
+            if (IsOutOfFlowChild(box, child)) continue;
+
             // An earlier layout pass may already have split a hyphenated word
             // into sibling fragments; don't glue them back into one run.
             if (previousText is [.., var letter, '-'] && char.IsLetter(letter) &&
@@ -1820,6 +1822,11 @@ public static class TableLayout
 
         return Math.Max(m, run);
     }
+
+    // Absolute and fixed boxes take no room in their parent. Text inside one shares
+    // its element, and must still count when that box itself is being measured.
+    private static bool IsOutOfFlowChild(LayoutBox parent, LayoutBox child) =>
+        child.IsAbsolutelyPositioned && child.TextRun == null && child.Element != parent.Element;
 
     private static string? EdgeText(LayoutBox b, bool leading)
     {
@@ -1898,6 +1905,8 @@ public static class TableLayout
 
         foreach (var child in box.Children)
         {
+            if (IsOutOfFlowChild(box, child)) continue;
+
             if (IsBlockLevelBox(child))
             {
                 p = Math.Max(p, run);
